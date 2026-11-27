@@ -1,0 +1,17 @@
+# 同传小译 — 开发/运行产物忽略
+.venv/
+.venv_*/
+__pycache__/
+*.py[cod]
+logs/
+*.log
+docs/shots/
+docs/shots-*/
+docs/img/_*
+config.json
+models/
+*.onnx
+*.onnx_data
+*.bin
+*.gguf
+.tmp*

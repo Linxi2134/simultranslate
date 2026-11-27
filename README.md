@@ -1,0 +1,235 @@
+# 同传小译 SimulTranslate
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D4.svg)](#系统要求)
+[![Python](https://img.shields.io/badge/python-3.10--3.12-3776AB.svg)](#安装与启动)
+
+> 纯本地、CPU 推理的 Windows 桌面软件：**实时同声传译** + **屏幕小范围翻译**，全部使用 0.xB 级小模型，无需联网、无独显也能跑。
+
+GitHub: <https://github.com/Linxi2134/simultranslate>
+
+![主界面](docs/img/main.png)
+
+## 功能
+
+### 1. 实时同声传译
+- 采集 **系统声音**（WASAPI loopback，会议 / 视频 / 网课都能译）或 **麦克风**
+- 真流式语音识别（sherpa-onnx Zipformer 中英双语，RTF≈0.06）
+- 局部一致性增量切分：连续讲话每 1.5~2.5 秒提交一段并立即翻译
+- **双翻译引擎可切换**：默认 NLLB-600M（片段约 0.3s/句，译准）；低配机器可选 Opus-MT（40~70ms/句，省 CPU，但片段译文更粗糙）
+- 屏幕底部悬浮**双语字幕**：原文灰色、译文高亮；点击穿透、始终置顶、空闲淡出
+- 可选 **语音朗读**（MeloTTS 中英混读）
+- 支持 中/英/日/韩/法/德/西/俄/葡/意/阿/粤/越/泰/印尼 等 16+ 语言（非中英方向自动用 NLLB）
+
+![同传字幕](docs/img/live_translate.png)
+
+![实时字幕演示（GIF）](docs/img/demo_live.gif)
+
+### 2. 屏幕小范围翻译
+- 快捷键框选任意屏幕区域（视频字幕、PDF、游戏、软件界面）
+- 截图 → OCR → **按段落合并后翻译** → 悬浮面板贴边显示，默认 1 秒刷新
+- **英文区域走 Windows 自带 OCR**：保留单词空格（RapidOCR 会吞空格），约 90~100ms；中文/混排自动用 RapidOCR
+- 默认使用 NLLB 高质量引擎，译文更准确；也可切到快速引擎降低 CPU 占用
+- **覆盖模式**：译文直接盖在原文位置，看外语视频像看母语视频
+- 原文/译文对照、字号/透明度可调、区域记忆
+
+![屏幕翻译](docs/img/screen_translate.png)
+
+### 3. 其它
+- 全局热键：`Ctrl+Alt+S` 框选、`Ctrl+Alt+T` 立即翻译、`Ctrl+Alt+H` 字幕开关、`Ctrl+Alt+L` 同传开始/停止、`Ctrl+Alt+P` 面板开关、`Ctrl+Alt+Q` 退出
+- 主窗口：模型状态（含「快译」）、运行时长、已翻译句数、平均延迟、RTF、字幕表、日志、GPU 状态
+- 启动时后台预热模型，第一次点「开始」几乎无等待
+- 配置持久化（`%APPDATA%\SimulTranslate\config.json`），最小化到托盘
+- 全部离线、模型本地、无隐私上传
+
+![字幕窗](docs/img/subtitle.png)
+
+## GPU 加速
+
+程序启动时自动检测 GPU，并在「设置 → 模型与目录」显示状态（也可在日志里看到）。
+
+| 模块 | 本机（AMD RX 7650 GRE） | 说明 |
+|---|---|---|
+| 屏幕 OCR | ✅ **DirectML** | PP-OCRv4：中英混排 **156ms → 90ms**；纯英文走 Windows OCR，稳定后 **约 12ms/帧** |
+| 翻译（NLLB/Opus） | ❌ 仍用 CPU | CTranslate2 只支持 NVIDIA CUDA；AMD 无可用后端 |
+| 语音识别 | ❌ 仍用 CPU | sherpa-onnx 只支持 CUDA；当前 RTF 0.056 已足够 |
+| 翻译/识别（NVIDIA） | ✅ 自动启用 CUDA | 代码已支持，`ctranslate2` / `sherpa-onnx` 检测到 CUDA 时自动切 GPU |
+
+为什么 AMD 上翻译不能上 GPU：CTranslate2 没有 DirectML/ROCm 后端；实测用 ONNX Runtime DirectML 跑 int8 NLLB，算子大量回退到 CPU，比 CPU 慢 4~5 倍；fp32/fp16 ONNX 模型合计 3.7~7.4GB，做单步解码的收益也很有限。所以本机采用「OCR 上 GPU、翻译留在 CPU」的组合。
+
+启用 / 关闭：
+- 启用：双击 `安装GPU加速.bat`（安装 `onnxruntime-directml`），重启程序
+- 关闭：设置环境变量 `SIMULTRANS_GPU=0`
+- 没有安装 DirectML 时程序自动回退 CPU OCR，不影响使用
+
+## 模型（0.xB 小模型，CPU 可跑）
+
+| 环节 | 模型 | 参数量 | 磁盘 | 说明 |
+|---|---|---|---|---|
+| 语音识别 | sherpa-onnx streaming Zipformer bilingual zh-en (int8) | ~0.1B | ~190 MB | 真流式，中英混合，内置端点检测 |
+| 翻译·默认 | NLLB-200-distilled-600M（CT2 int8） | **0.6B** | ~612 MB | 200 语种，同传片段约 0.3s/句 |
+| 翻译·快速（可选） | Opus-MT zh↔en（CTranslate2 int8） | **~0.08B** | 152 MB | 中英双向，40~70ms/句，省 CPU |
+| OCR | PP-OCRv4 mobile（RapidOCR）+ Windows OCR | ~10M | ~16 MB | 中英混排 / 英文保留空格 |
+| 语音合成 | MeloTTS vits-zh_en（可选） | ~0.05B | ~163 MB | 中英混读，RTF≈0.4 |
+
+模型总计约 **1.1 GB**，全部放在 ASCII 路径 `%LOCALAPPDATA%\SimulTranslate\models`。
+内存：默认引擎 + ASR + OCR + TTS 约 **1.5 GB**；只用快速引擎约 **0.55 GB**。
+
+> ⚠️ 模型许可：NLLB-200 为 **CC-BY-NC-4.0（仅限非商业）**，Opus-MT 为 CC-BY-4.0。
+> 商业使用请切换到可商用模型。完整清单见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+## 系统要求
+- Windows 10/11 x64，4 核 CPU 以上，内存 8 GB 以上；无独显可用
+- Python 3.10 ~ 3.12（推荐 3.12）
+- 可选 GPU：NVIDIA 走 CUDA；AMD/Intel 的屏幕 OCR 走 DirectML
+
+## 安装与启动
+
+```bat
+:: 0) 获取代码
+git clone https://github.com/Linxi2134/simultranslate.git
+cd simultranslate
+
+:: 1) 安装依赖
+python -m venv .venv
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+
+:: 2) 下载模型（约 1.1 GB，支持断点续传与 hf-mirror 镜像回退）
+.venv\Scripts\python.exe tools\fetch_models.py --all
+::    只补快速翻译模型： tools\fetch_models.py --fast
+
+:: 3) 启动
+启动同传小译.bat
+```
+
+也可以双击 `安装依赖.bat` / `下载模型.bat`。首次启动会检查模型并后台预热。
+
+### 命令行（调试/演示）
+```bat
+.venv\Scripts\python.exe -X utf8 -m app.main                     :: 正常启动
+.venv\Scripts\python.exe -X utf8 -m app.main --live --tgt zh      :: 启动即开始同传
+.venv\Scripts\python.exe -X utf8 -m app.main --file assets\demo_en.wav --src en --tgt zh
+.venv\Scripts\python.exe -X utf8 -m app.main --region 40,110,860,300 --screen --src en --tgt zh --hide-main
+.venv\Scripts\python.exe -X utf8 -m app.main --offscreen          :: 无界面自检
+```
+`--mt-mode fast|quality` 可强制覆盖两个页面的翻译引擎。
+
+## 使用
+
+### 实时同传
+1. 「同传」页选择音源：**系统声音**（默认）或 **麦克风**
+2. 选择源语言（`自动检测` 可判中英）与目标语言
+3. 翻译引擎默认「高质量：NLLB」；CPU 较弱可选「快速：Opus-MT」（延迟 -0.25s，译文更粗）
+4. 点「开始同传」或按 `Ctrl+Alt+L`；底部出现双语字幕
+5. 需要语音朗读时勾选「语音朗读」
+
+> loopback 会采集系统全部声音（含音乐、提示音）。正式会议建议关闭其它音频源；启用朗读时程序会在朗读期间暂停采集，避免回环。
+
+### 屏幕翻译
+1. 按 `Ctrl+Alt+S` 或点「框选区域」，拖住字幕/文档区域松开，自动开始翻译
+2. 译文悬浮在选区旁边；可开启「覆盖原文」、调刷新间隔（默认 1.0s）与字号
+3. 翻译引擎默认 NLLB（质量优先），可改 Opus-MT 降低 CPU 占用4. `Ctrl+Alt+T` 立即翻译一次；`Ctrl+Alt+P` 显示/隐藏面板
+
+![屏幕面板](docs/img/screen_panel.png)
+
+## 性能实测（本机 Ryzen 5 5600 / 16GB / 无独显）
+
+| 指标 | 结果 |
+|---|---|
+| 流式识别 RTF | **0.056** |
+| 翻译·默认（NLLB，同传片段） | 平均 **302 ms**，p95 401 ms |
+| 翻译·快速（Opus，可选） | p50 **38~51 ms**，p95 54~71 ms |
+| 端到端（提交→译文，默认） | 平均 **302 ms**；听感延迟约 **1.0~1.1 s** |
+| 听感延迟（快速模式） | 约 **0.8~0.9 s**（含 0.7s 端点判定） |
+| 屏幕翻译单次刷新 | 默认 **0.55~0.9 s** / 快速 **0.15~0.25 s** |
+| 内存（默认引擎） | 约 **1.5 GB**；仅快速引擎约 **0.55 GB** |
+
+完整数据见 [docs/PERF.md](docs/PERF.md)。
+
+## 架构
+
+```
+系统声音 / 麦克风 ─► WASAPI 采集(16k) ─► 流式 ASR(Zipformer int8)
+                                              │ partial / endpoint(0.7s)
+                                              ▼
+                                  局部一致性增量切分（10~12 字/片）
+                                              │ 提交片段
+                                              ▼
+                     HybridTranslator（默认 NLLB-600M；可选 Opus-MT 快速引擎）
+                                              │
+                        ┌─────────────────────┴──────────────┐
+                        ▼                                    ▼
+               双语字幕悬浮窗(置顶/穿透)               MeloTTS 语音朗读
+
+屏幕区域 ─► mss 截图 ─► OCR(Windows英文/RapidOCR中文) ─► 段落合并
+         ─► HybridTranslator(默认 NLLB) ─► 悬浮面板 / 覆盖原文
+```
+
+设计要点与接口见 [docs/ARCH.md](docs/ARCH.md)，NLLB 踩坑记录见 [docs/MT.md](docs/MT.md)。
+
+## 目录结构
+```
+app/
+  main.py                 入口（窗口/热键/DPI/模型预热/命令行）
+  config.py               配置、路径、模型状态
+  models.py               共享数据类
+  engine/
+    asr.py                流式识别（端点 0.7s 可调）
+    audio.py              采集（loopback / 麦克风 / wav）
+    segmenter.py          增量切分（局部一致性）
+    mt.py                 NLLB-600M 高质量翻译
+    mt_fast.py            Opus-MT 快速翻译
+    mt_hybrid.py          翻译引擎路由（fast/quality + 语言回退）
+    model_cache.py        ASR/MT/OCR/TTS 单例与后台预热
+    lang.py               语言码与自动检测
+    tts.py                语音合成（可选）
+    ocr.py                OCR（RapidOCR + Windows OCR，行聚类）
+    screen.py             截图 / 多屏 / DPI
+    live_pipeline.py      同传流水线
+    screen_pipeline.py    屏幕翻译流水线（段落合并、去噪）
+  controllers/            Qt 控制器
+  ui/                     主窗口、字幕窗、屏幕面板、框选、热键、主题
+tools/
+  fetch_models.py         模型下载 / 校验（--all / --fast）
+  fetch_fast_mt.py        只下载 Opus-MT
+  make_demo_audio.py      生成演示音频
+  demo_screen_window.py   屏幕翻译演示窗口
+  play_wav.py / capture_demo.py
+tests/                    模块自测、端到端、性能基准
+docs/                     架构、性能、模型踩坑、截图
+```
+
+## 已知限制
+- Opus-MT 更直译，专有名词/习语不如 NLLB；需要更高质量时切「高质量」引擎。
+- 流式 ASR 不输出标点，字幕按短语切分；长句连贯性弱于整句翻译。
+- OCR 对极小字号/艺术字仍有误差；Windows OCR 仅用于纯英文区域。
+- 朗读 RTF≈0.4，长段朗读会滞后于字幕。
+- 全局热键可能被其它软件占用（设置页可改键）。
+- 模型目录需保持 ASCII 路径（默认已是）。
+
+## 开发自测
+```bat
+.venv\Scripts\python.exe -X utf8 tests\test_mt.py           :: NLLB 质量/延迟
+.venv\Scripts\python.exe -X utf8 tests\test_mt_fast.py      :: Opus-MT 快速引擎
+.venv\Scripts\python.exe -X utf8 tests\test_asr.py          :: 流式识别
+.venv\Scripts\python.exe -X utf8 tests\test_segmenter.py    :: 切分策略
+.venv\Scripts\python.exe -X utf8 tests\test_audio.py        :: 采集（含 loopback）
+.venv\Scripts\python.exe -X utf8 tests\test_loopback_e2e.py :: 系统声音→识别
+.venv\Scripts\python.exe -X utf8 tests\test_ocr.py          :: OCR
+.venv\Scripts\python.exe -X utf8 tests\test_screen.py       :: 截图/坐标/DPI
+.venv\Scripts\python.exe -X utf8 tests\test_tts.py          :: 语音合成
+.venv\Scripts\python.exe -X utf8 tests\test_e2e.py          :: 同传端到端
+.venv\Scripts\python.exe -X utf8 tests\test_screen_e2e.py   :: 屏幕翻译端到端
+.venv\Scripts\python.exe -X utf8 tests\smoke_ui.py          :: 界面冒烟
+.venv\Scripts\python.exe -X utf8 tests\bench.py             :: 性能基准
+```
+
+## 贡献
+欢迎 Issue / PR，开发与提交约定见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
+## 许可
+- 代码：[MIT License](LICENSE)
+- 第三方模型与依赖：[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
+- 使用 NLLB-200 模型需遵守 CC-BY-NC-4.0（非商业）；商业场景请更换翻译模型
+
+如果这个项目对你有帮助，欢迎 Star ⭐

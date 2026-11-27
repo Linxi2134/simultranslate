@@ -1,0 +1,201 @@
+# 架构与接口契约
+
+目标：Windows 桌面应用「同传小译」，纯本地、CPU 推理、0.xB 小模型：
+- 实时同声传译：系统声音/麦克风 → 流式 ASR → 增量切分 → 翻译 → 双语字幕（可选语音朗读）
+- 屏幕小范围翻译：框选屏幕区域 → 周期截图 → OCR → 翻译 → 悬浮面板（可覆盖原文）
+- 模型：ASR = sherpa-onnx streaming Zipformer 中英双语（约 0.1B 量级）；MT = NLLB-200-distilled-600M CTranslate2 int8（0.6B）；OCR = PP-OCRv4 mobile（~10MB）；TTS = MeloTTS zh_en（可选）
+
+## 运行环境
+- 项目根：任意可写目录（建议纯 ASCII 路径；代码可放任意位置）
+- venv：`.venv\Scripts\python.exe`（Python 3.12），依赖见 `requirements.txt`
+- **模型目录必须是纯 ASCII 路径**：`%LOCALAPPDATA%\SimulTranslate\models`（由 `app.config.MODELS_DIR` 解析，环境变量 `SIMULTRANS_MODELS` 可覆盖）。不要把模型放到项目目录内。
+- 无独显也可用；有 GPU 时 NVIDIA 走 CUDA，AMD/Intel 的 OCR 走 DirectML（见 `app/engine/gpu.py`）。CPU 推理优先 int8。
+- 显示：任意分辨率；WASAPI loopback 可用（`soundcard`）。
+
+## 目录结构 / 写权限划分（开发期）
+```
+app/config.py           配置、路径、模型状态
+app/models.py           共享数据类
+app/controllers/*.py    控制器（Qt 信号，串联 pipeline 与 UI）
+app/engine/mt.py        NLLB 翻译
+app/engine/lang.py      语言码映射
+app/engine/asr.py       流式识别封装
+app/engine/audio.py     音频采集（loopback/mic/wav）
+app/engine/segmenter.py 增量切分（提交片段）
+app/engine/tts.py       可选 TTS
+app/engine/ocr.py       OCR
+app/engine/screen.py    截图/区域
+app/engine/live_pipeline.py    同传流水线
+app/engine/screen_pipeline.py  屏幕翻译流水线
+app/ui/main_window.py   主窗口
+app/ui/subtitle_window.py 同传字幕悬浮窗
+app/ui/screen_panel.py  屏幕翻译悬浮面板
+app/ui/region_picker.py 框选
+app/ui/hotkeys.py       全局热键
+app/ui/theme.py         样式
+tools/fetch_models.py   模型下载
+tests/                  各模块自测
+docs/                   架构与性能报告
+```
+
+## 关键数据类（app/models.py）
+```python
+@dataclass
+class OcrLine:      text: str; box: tuple[int,int,int,int]; score: float
+@dataclass
+class TranslatedLine: src: str; dst: str; box: tuple[int,int,int,int]; y: int; height: int
+@dataclass
+class AudioDeviceInfo: id: str; name: str; is_loopback: bool; is_default: bool; channels: int
+@dataclass
+class ScreenRegion: left:int; top:int; width:int; height:int; dpr:float=1.0; screen_name:str=""
+                    # 物理像素坐标（mss 截图用）；logical_rect() 返回 Qt 逻辑坐标
+@dataclass
+class LiveConfig:  source:str="loopback"; device_id:str=""; file_path:str="";
+                   src_lang:str="auto"; tgt_lang:str="zh"; tts:bool=False
+@dataclass
+class ScreenConfig: region:ScreenRegion|None=None; interval_s:float=1.2;
+                    src_lang:str="auto"; tgt_lang:str="zh"; cover:bool=False
+```
+
+## 引擎接口
+
+### MT（app/engine/mt.py）
+```python
+class Translator:
+    def __init__(self, model_dir: Path | None = None, threads: int = 4,
+                 compute_type: str = "int8", beam_size: int = 2, max_batch: int = 4)
+    is_ready: bool          # 模型已加载
+    models_present: bool    # 模型文件存在
+    def load(self) -> None  # 懒加载；线程安全
+    def warmup(self) -> None
+    def translate(self, text: str, src_lang: str, tgt_lang: str) -> str
+    def translate_many(self, texts: list[str], src_lang: str, tgt_lang: str) -> list[str]
+    def close(self) -> None
+```
+- 短码 `zh/en/ja/ko…`；`auto` 源语言用 `detect_lang()`（zh|en，内部 `detect_lang_ext` 还会判 ja/ko）。
+- NLLB 语言码映射在 `app/engine/lang.py`：`SUPPORTED`, `nllb_code(code)`, `display_name(code)`。
+- 用 `tokenizers.Tokenizer.from_file(model_dir/"tokenizer.json")`，源端前置源语言 token 并补 `</s>`，`target_prefix=[[tgt_token]]`；`ctranslate2.Translator(..., compute_type="int8")`。
+
+### ASR（app/engine/asr.py）
+```python
+class StreamingASR:
+    def __init__(self, model_dir: Path | None = None, num_threads: int = 2)
+    is_ready: bool
+    def load(self) -> None
+    def new_stream(self) -> "AsrStream"
+class AsrStream:
+    def accept(self, samples: np.ndarray) -> None   # float32 mono 16kHz
+    def decode(self) -> str
+    def text(self) -> str
+    def is_endpoint(self) -> bool
+    def reset(self) -> None
+    def finish(self) -> str
+```
+`OnlineRecognizer.from_transducer(...)`，int8 优先；端点：rule1=2.0s、rule2=1.0s、rule3=15.0s。
+
+### 音频（app/engine/audio.py）
+```python
+def list_devices(include_loopback=True) -> list[AudioDeviceInfo]
+def default_loopback() -> AudioDeviceInfo | None
+def find_device(device_id) -> AudioDeviceInfo | None
+class AudioSource:  start()/stop()/read(timeout=0.2) -> np.ndarray|None
+class LoopbackSource(device=None, block_ms=100)
+class MicSource(device=None, block_ms=100)
+class WavFileSource(path, realtime=True, block_ms=100)   # .finished 属性表示结束
+```
+- soundcard 采集线程 + 队列；16k 单声道 float32；设备原生采样率非 16k 时 numpy 线性重采样。
+
+### 切分（app/engine/segmenter.py）
+```python
+class LiveSegmenter:
+    def __init__(self, min_commit_chars=4, max_chars=80, stability_ms=700,
+                 min_chunk_chars=10, min_chunk_words=4, cjk_backoff=2)
+    def update(self, partial: str, now: float, endpoint: bool) -> list[str]
+    def flush(self, now: float) -> str
+    def reset(self) -> None
+```
+策略：端点全提交；标点切分；**局部一致性**（相邻 partial 公共前缀 - 2 字/1 词，累计 ≥10 字/4 词即提交）；稳定 ≥700ms；超 `max_chars` 强制切。已提交内容不重复。
+
+### TTS（app/engine/tts.py，可选）
+```python
+class Speaker:
+    is_ready: bool
+    def load(self) -> None
+    def synthesize(self, text, lang="zh", speed=None) -> (samples, sr)
+    def say(self, text: str, lang: str = "zh") -> bool   # 异步队列
+    def stop(self) -> None
+    def wait(self, timeout=5.0) -> bool
+    playing: bool
+```
+sherpa-onnx `OfflineTts` + `vits-melo-tts-zh_en`，soundcard 播放到默认扬声器；模型缺失降级为不朗读。
+
+### OCR / 截图（app/engine/ocr.py、screen.py）
+```python
+class OcrEngine:
+    def __init__(self, min_score=0.5, *, det_limit_side_len=1280, det_limit_type="max",
+                 num_threads=None, use_cls=False, word_spacing=False, ...)
+    def recognize(self, img_rgb: np.ndarray) -> list[OcrLine]
+def grab(region: ScreenRegion) -> np.ndarray          # RGB uint8
+def screens() -> list[ScreenRegion]                    # 物理像素 + dpr + screen_name
+def virtual_screen() -> ScreenRegion
+def region_from_logical_rect(x, y, w, h) -> ScreenRegion
+def ensure_dpi_awareness() -> bool
+```
+- OCR 用 RapidOCR，输入 BGR；行聚类、置信度过滤。
+- 截图用 mss（每线程实例）；DPI 感知必须在 QApplication 之前声明。
+
+## UI 接口（Qt）
+
+### app/controllers/live_controller.py
+```python
+class LiveController(QObject):
+    partial = Signal(int, str)
+    committed = Signal(int, str)
+    translated = Signal(int, str, str, float)   # seg_id, 原文, 译文, 延迟秒
+    status = Signal(str); error = Signal(str)
+    runningChanged = Signal(bool); statsUpdated = Signal(dict)
+    def start(self, cfg: LiveConfig); def stop(self); is_running; stats()
+```
+### app/controllers/screen_controller.py
+```python
+class ScreenController(QObject):
+    lines = Signal(list); status = Signal(str); error = Signal(str)
+    runningChanged = Signal(bool)
+    def start(self, cfg: ScreenConfig); def stop()
+    def translate_once(self, region: ScreenRegion | None = None)
+    def update_region(self, region); def set_interval(self, s)
+```
+### app/ui/*
+- `MainWindow(live_controller, screen_controller, settings)`：主控制面板（深色）；内部创建字幕窗/悬浮面板并 `bind_controllers()`；信号 `start_live/stop_live/select_region/start_screen/stop_screen`；`bind_hotkeys(hotkeys)`；`set_model_status()`、`log()`、`set_region()`（默认自动开始屏幕翻译）。
+- `SubtitleWindow`：`set_partial/add_line/clear/apply_style/toggle/show_/hide_/set_click_through`；无边框、置顶、点击穿透、双语、空闲淡出。
+- `ScreenPanel`：`set_lines/show_at_region/set_cover/set_style/close_panel`。
+- `RegionPicker`：`start()`，信号 `selected(ScreenRegion)` / `cancelled`。
+- `Hotkeys`：`register(hwnd)` / `reload(mapping)`，信号 `toggle_live/select_region/screen_once/toggle_subtitle/toggle_panel/quit`。
+
+## 性能与验收（实测见 docs/PERF.md）
+- ASR RTF 0.056；MT 单句 p50 405~511 ms；端到端提交→译文平均 338 ms。
+- 连续讲话每 1.5~2.5 s 出字幕；全部模型内存约 1.3 GB。
+
+---
+
+## 附录：最终实现与初版契约的差异
+
+1. **切分器**新增局部一致性（local agreement），参数 `min_chunk_chars=10, min_chunk_words=4, cjk_backoff=2`。
+2. **Translator.is_ready 语义**：= “模型已加载”；`models_present` 才是“文件存在”。
+3. **NLLB 关键实现细节**：源端需手工追加 `</s>`；编码用 `add_special_tokens=False`；只传 token 字符串不传 id；长文本按句切块；`translate_many` 批量 + LRU 缓存。
+4. **延迟计时**：`time.monotonic()` 在 Windows 上分辨率约 15.6 ms，会导致同语种路径延迟为 0；已改用 `time.perf_counter()`。
+5. **TTS 回环保护**：朗读期间采集线程丢弃音频并在恢复时重置 ASR 流，避免把译文录回形成循环。
+6. **DPI**：`ensure_dpi_awareness()` 必须在创建 `QApplication` 之前调用（已放在 `app/main.py` 开头）。
+7. **OCR**：`det_limit_type="max"` 避免小区域被放大 3~5 倍；`return_word_box` 在 1.4.4 宽行上会截断行尾，默认关闭。
+8. **主窗口**：`MainWindow` 内部已创建字幕窗/悬浮面板并 `bind_controllers()`；`app/main.py` 只负责控制器、热键、自动启动与退出清理。
+9. **屏幕翻译**：一次 OCR 的所有行用 `translate_many` 批量翻译；画面哈希不变时跳过 OCR/翻译。
+10. **日志/配置**：`%APPDATA%\SimulTranslate\logs\app.log`、`%APPDATA%\SimulTranslate\config.json`。
+
+11. **快速翻译引擎**：新增 pp/engine/mt_fast.py（Opus-MT zh↔en，CT2 int8，源端需补 </s>）与 pp/engine/mt_hybrid.py 路由（fast/quality + 非中英语言回退 NLLB）。同传与屏幕翻译默认均为 quality（NLLB），可在界面切换 fast（Opus-MT）。
+12. **模型单例缓存**：pp/engine/model_cache.py 统一管理 ASR/MT/OCR/TTS，同传与屏幕翻译共享实例；启动时后台 preload() 预热。
+13. **端点判定**：StreamingASR(endpoint_rule1=1.6, endpoint_rule2=0.7, endpoint_rule3=12.0)，把「说完→出字幕」从 ~1.4s 压到 ~0.8s。
+14. **屏幕 OCR 双后端**：纯英文区域优先 Windows OCR（en-US，保留空格，~90ms），中文/混排用 RapidOCR；OcrEngine.last_backend 可查。OCR 结果先按段落合并（垂直相邻 + 水平重叠）再整段翻译，并过滤窗口控件符号等噪声。
+15. **UI 引擎选择**：同传页「翻译引擎」默认快速，屏幕页默认高质量；设置随 AppSettings.live_mt_mode / screen_mt_mode 持久化。
+
+16. **GPU**：pp/engine/gpu.py 探测 DirectML/CUDA。AMD/Intel 下 OCR 走 DirectML（RapidOCR det_use_dml/rec_use_dml，实测 156→90ms）；CTranslate2/sherpa-onnx 无 AMD 后端，翻译/识别保持 CPU；NVIDIA 平台自动 device=cuda / provider=cuda。SIMULTRANS_GPU=0 可关闭。
+17. **屏幕 OCR 自适应**：纯英文区域第一次走 Windows OCR，之后直接走 Windows OCR（稳定后约 12ms/帧），中文/混排走 RapidOCR+DirectML。

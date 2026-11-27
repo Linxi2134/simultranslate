@@ -1,0 +1,117 @@
+"""共享数据类（引擎、控制器、UI 共用）。"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+
+@dataclass
+class OcrLine:
+    text: str
+    box: tuple[int, int, int, int]  # x1, y1, x2, y2（相对截图区域，物理像素）
+    score: float = 1.0
+
+
+@dataclass
+class TranslatedLine:
+    src: str
+    dst: str
+    box: tuple[int, int, int, int] = (0, 0, 0, 0)
+    y: int = 0
+    height: int = 0
+
+
+@dataclass
+class AudioDeviceInfo:
+    id: str
+    name: str
+    is_loopback: bool = False
+    is_default: bool = False
+    channels: int = 1
+
+    def label(self) -> str:
+        tags = []
+        if self.is_default:
+            tags.append("默认")
+        if self.is_loopback:
+            tags.append("系统声音")
+        else:
+            tags.append("麦克风")
+        return f"{self.name} [{'/'.join(tags)}]"
+
+
+@dataclass
+class ScreenRegion:
+    """屏幕区域，坐标为物理像素（mss 直接使用）。"""
+
+    left: int
+    top: int
+    width: int
+    height: int
+    dpr: float = 1.0
+    screen_name: str = ""
+
+    def logical_rect(self) -> tuple[float, float, float, float]:
+        """Qt 逻辑坐标 (x, y, w, h)。"""
+        d = self.dpr or 1.0
+        return (self.left / d, self.top / d, self.width / d, self.height / d)
+
+    def as_tuple(self) -> tuple[int, int, int, int]:
+        return (self.left, self.top, self.width, self.height)
+
+    def to_dict(self) -> dict:
+        return {
+            "left": self.left,
+            "top": self.top,
+            "width": self.width,
+            "height": self.height,
+            "dpr": self.dpr,
+            "screen_name": self.screen_name,
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "ScreenRegion":
+        return cls(
+            int(d.get("left", 0)),
+            int(d.get("top", 0)),
+            int(d.get("width", 0)),
+            int(d.get("height", 0)),
+            float(d.get("dpr", 1.0) or 1.0),
+            str(d.get("screen_name", "")),
+        )
+
+    @property
+    def is_valid(self) -> bool:
+        return self.width >= 8 and self.height >= 8
+
+
+@dataclass
+class LiveConfig:
+    source: str = "loopback"  # loopback | mic | file
+    device_id: str = ""
+    file_path: str = ""
+    src_lang: str = "auto"
+    tgt_lang: str = "zh"
+    tts: bool = False
+    num_threads: int = 2
+    mt_mode: str = "quality"  # quality | fast
+
+
+@dataclass
+class ScreenConfig:
+    region: ScreenRegion | None = None
+    interval_s: float = 1.0
+    src_lang: str = "auto"
+    tgt_lang: str = "zh"
+    cover: bool = False
+    min_score: float = 0.5
+    mt_mode: str = "quality"  # quality | fast
+
+
+@dataclass
+class LiveSegment:
+    id: int
+    src: str
+    dst: str = ""
+    latency: float = 0.0
+    started_at: float = 0.0
+    committed_at: float = 0.0

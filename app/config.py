@@ -1,0 +1,174 @@
+"""全局配置与路径解析。
+
+模型必须放在纯 ASCII 路径下（部分 C++ 推理库在 Windows 上无法正确处理中文路径）：
+默认 %LOCALAPPDATA%\\SimulTranslate\\models，可用环境变量 SIMULTRANS_MODELS 覆盖。
+用户配置存于 %APPDATA%\\SimulTranslate\\config.json。
+"""
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import asdict, dataclass, field, fields
+from pathlib import Path
+
+APP_NAME = "SimulTranslate"
+APP_NAME_CN = "同传小译"
+VERSION = "1.0.0"
+
+ASR_MODEL_NAME = "sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20"
+MT_MODEL_NAME = "nllb-200-distilled-600M-ct2-int8"
+TTS_MODEL_NAME = "vits-melo-tts-zh_en"
+FAST_MT_MODEL_NAMES = ("opus-mt-en-zh-ct2-int8", "opus-mt-zh-en-ct2-int8")
+
+
+def _local_appdata() -> Path:
+    base = os.environ.get("LOCALAPPDATA")
+    if base:
+        return Path(base)
+    return Path.home() / "AppData" / "Local"
+
+
+def _roaming_appdata() -> Path:
+    base = os.environ.get("APPDATA")
+    if base:
+        return Path(base)
+    return Path.home() / "AppData" / "Roaming"
+
+
+def resolve_models_dir() -> Path:
+    env = os.environ.get("SIMULTRANS_MODELS")
+    if env:
+        return Path(env)
+    return _local_appdata() / APP_NAME / "models"
+
+
+MODELS_DIR: Path = resolve_models_dir()
+ASR_DIR: Path = MODELS_DIR / ASR_MODEL_NAME
+MT_DIR: Path = MODELS_DIR / MT_MODEL_NAME
+TTS_DIR: Path = MODELS_DIR / TTS_MODEL_NAME
+FAST_MT_DIRS: tuple[Path, ...] = tuple(MODELS_DIR / n for n in FAST_MT_MODEL_NAMES)
+
+CONFIG_DIR: Path = _roaming_appdata() / APP_NAME
+CONFIG_PATH: Path = CONFIG_DIR / "config.json"
+LOG_DIR: Path = CONFIG_DIR / "logs"
+
+AUDIO_SAMPLE_RATE = 16000
+
+
+@dataclass
+class LiveSettings:
+    source: str = "loopback"  # loopback | mic | file
+    device_id: str = ""
+    file_path: str = ""
+    src_lang: str = "auto"
+    tgt_lang: str = "zh"
+    tts: bool = False
+
+
+@dataclass
+class SubtitleSettings:
+    font_size: int = 32
+    opacity: float = 0.82
+    position: str = "bottom"  # bottom | center | top
+    show_original: bool = True
+    max_lines: int = 3
+    idle_hide_s: float = 12.0
+    width: int = 1100
+
+
+@dataclass
+class ScreenSettings:
+    interval_s: float = 1.0
+    src_lang: str = "auto"
+    tgt_lang: str = "zh"
+    cover: bool = False
+    font_size: int = 20
+    opacity: float = 0.95
+    show_original: bool = False
+
+
+@dataclass
+class HotkeySettings:
+    toggle_live: str = "Ctrl+Alt+L"
+    select_region: str = "Ctrl+Alt+S"
+    screen_once: str = "Ctrl+Alt+T"
+    toggle_subtitle: str = "Ctrl+Alt+H"
+    toggle_panel: str = "Ctrl+Alt+P"
+    quit: str = "Ctrl+Alt+Q"
+
+
+@dataclass
+class AppSettings:
+    live: LiveSettings = field(default_factory=LiveSettings)
+    subtitle: SubtitleSettings = field(default_factory=SubtitleSettings)
+    screen: ScreenSettings = field(default_factory=ScreenSettings)
+    hotkeys: HotkeySettings = field(default_factory=HotkeySettings)
+    live_mt_mode: str = "quality"   # 同传：NLLB（质量优先，单句约 0.3s）
+    screen_mt_mode: str = "quality"  # 屏幕翻译：NLLB（质量优先）
+    last_region: dict | None = None
+
+    def save(self, path: Path | None = None) -> None:
+        p = path or CONFIG_PATH
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(
+            json.dumps(asdict(self), ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+
+    @classmethod
+    def load(cls, path: Path | None = None) -> "AppSettings":
+        p = path or CONFIG_PATH
+        cfg = cls()
+        if not p.exists():
+            return cfg
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001 - 配置损坏时回退默认值
+            return cfg
+        for key, sub in (
+            ("live", cfg.live),
+            ("subtitle", cfg.subtitle),
+            ("screen", cfg.screen),
+            ("hotkeys", cfg.hotkeys),
+        ):
+            raw = data.get(key) or {}
+            valid = {f.name for f in fields(sub)}
+            for k, v in raw.items():
+                if k in valid and v is not None:
+                    setattr(sub, k, v)
+        cfg.last_region = data.get("last_region")
+        for key, attr in (("live_mt_mode", "live_mt_mode"), ("screen_mt_mode", "screen_mt_mode")):
+            if data.get(key) in ("fast", "quality"):
+                setattr(cfg, attr, data[key])
+        # 兼容旧配置的单一 mt_mode
+        if data.get("mt_mode") in ("fast", "quality"):
+            cfg.live_mt_mode = data["mt_mode"]
+            cfg.screen_mt_mode = data["mt_mode"]
+        return cfg
+
+
+def model_status() -> dict[str, bool]:
+    """返回各模型是否就绪，UI 用。"""
+    ocr_ok = False
+    try:
+        import rapidocr_onnxruntime  # noqa: F401
+
+        ocr_ok = True
+    except Exception:  # noqa: BLE001
+        pass
+    return {
+        "asr": (ASR_DIR / "tokens.txt").exists() and any(ASR_DIR.glob("*.onnx")),
+        "mt": (MT_DIR / "model.bin").exists() and (MT_DIR / "tokenizer.json").exists(),
+        "mt_fast": any(
+            (d / "model.bin").exists() and (d / "source.spm").exists() for d in FAST_MT_DIRS
+        ),
+        "tts": (TTS_DIR / "model.onnx").exists(),
+        "ocr": ocr_ok,
+    }
+
+
+def ensure_dirs() -> None:
+    for d in (MODELS_DIR, CONFIG_DIR, LOG_DIR):
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+        except Exception:  # noqa: BLE001
+            pass

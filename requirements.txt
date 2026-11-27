@@ -1,0 +1,22 @@
+# 同传小译 (SimulTranslate) — 本地实时同传 + 屏幕翻译
+numpy>=1.26,<3
+soundfile>=0.12
+soundcard>=0.4.3
+sherpa-onnx>=2.0.0
+ctranslate2>=4.5.0
+tokenizers>=0.20
+onnxruntime>=1.18
+rapidocr-onnxruntime>=1.4.0
+mss>=9.0
+PySide6-Essentials>=6.7
+Pillow>=10.0
+opencv-python>=4.8
+sentencepiece>=0.1.99
+# 可选：屏幕英文 OCR（Windows 自带 OCR，保留空格，速度快）
+winocr>=0.0.14 ; sys_platform == "win32"
+# 可选：仅 tools/make_demo_audio.py（SAPI 演示音频）需要
+pyttsx3>=2.90 ; sys_platform == "win32"
+
+# GPU 说明：
+# - NVIDIA：安装带 CUDA 的 ctranslate2 / sherpa-onnx 即可，程序自动检测。
+# - AMD/Intel：屏幕 OCR 可用 DirectML（onnxruntime-directml），见 README / 安装GPU加速.bat。
