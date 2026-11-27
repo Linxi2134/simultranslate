@@ -1,6 +1,7 @@
 # 同传小译 SimulTranslate
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![CI](https://github.com/Linxi2134/simultranslate/actions/workflows/ci.yml/badge.svg)](https://github.com/Linxi2134/simultranslate/actions/workflows/ci.yml)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D4.svg)](#系统要求)
 [![Python](https://img.shields.io/badge/python-3.10--3.12-3776AB.svg)](#安装与启动)
 
