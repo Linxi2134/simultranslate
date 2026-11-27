@@ -34,5 +34,6 @@
 | sentencepiece | Apache-2.0 |
 | winocr | MIT |
 | OpenCV (opencv-python) | Apache-2.0 |
+| pyttsx3（可选，生成演示音频） | MPL-2.0 |
 
 完整依赖版本见 `requirements.txt`。各依赖的完整许可文本以其发行包/仓库为准。
