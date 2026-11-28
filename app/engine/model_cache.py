@@ -12,11 +12,75 @@ import threading
 log = logging.getLogger(__name__)
 
 _lock = threading.RLock()
+_state_lock = threading.RLock()
 _translators: dict[str, object] = {}
 _asr = None
 _ocr = None
 _tts = None
 _preload_thread: threading.Thread | None = None
+
+#: 各本地模型的准备状态：missing / available / loading / ready / online / error
+_states: dict[str, dict] = {}
+_online_keys: set[str] = set()
+
+
+def set_online(key: str, online: bool, detail: str = "") -> None:
+    """标记某个模型走在线引擎（不依赖本地文件）；关闭时恢复按文件判断。"""
+    with _state_lock:
+        if online:
+            _online_keys.add(key)
+            _states[key] = {"state": "online", "detail": detail or "在线引擎"}
+        else:
+            _online_keys.discard(key)
+            if _states.get(key, {}).get("state") == "online":
+                _states[key] = {"state": "available", "detail": "已下载，未加载"}
+
+
+def _set_state(key: str, state: str, detail: str = "") -> None:
+    with _state_lock:
+        _states[key] = {"state": state, "detail": detail}
+
+
+def states() -> dict[str, dict]:
+    """返回模型状态快照（不读磁盘）。"""
+    with _state_lock:
+        return {k: dict(v) for k, v in _states.items()}
+
+
+def refresh_states() -> dict[str, dict]:
+    """按模型文件是否存在刷新状态；加载中/已加载/在线状态保持不变。"""
+    try:
+        from app.config import model_status
+
+        present = model_status()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("读取模型状态失败：%s", exc)
+        present = {}
+    with _state_lock:
+        for key, ok in present.items():
+            cur = _states.get(key, {})
+            online = key in _online_keys
+            if online:
+                _states[key] = {"state": "online", "detail": cur.get("detail") or "在线引擎"}
+                continue
+            if not ok:
+                _states[key] = {"state": "missing", "detail": "未找到模型文件"}
+            elif cur.get("state") in ("loading", "ready", "error"):
+                continue
+            else:
+                _states[key] = {"state": "available", "detail": "已下载，未加载"}
+        return {k: dict(v) for k, v in _states.items()}
+
+
+def status_summary() -> tuple[int, int, bool]:
+    """(已就绪/可用数量, 总数, 是否有缺失或错误)。"""
+    st = states()
+    keys = ("asr", "mt", "mt_fast", "ocr", "tts")
+    ok = sum(1 for k in keys if st.get(k, {}).get("state") in ("ready", "available", "online"))
+    bad = any(
+        st.get(k, {}).get("state") in ("missing", "error") for k in keys
+    )
+    return ok, len(keys), bad
 
 
 def get_translator(mode: str = "fast"):
@@ -62,25 +126,41 @@ def get_tts():
 
 
 def preload(mode: str = "fast") -> threading.Thread:
-    """后台加载翻译 + 识别模型（幂等）。"""
+    """后台加载翻译 + 识别模型（幂等），并更新模型准备状态。"""
     global _preload_thread
     with _lock:
         if _preload_thread is not None and _preload_thread.is_alive():
             return _preload_thread
 
+        refresh_states()
+
         def work() -> None:
-            try:
-                tr = get_translator(mode)
-                tr.load()
-                tr.warmup()
-                log.info("模型预热完成：%s", getattr(tr, "engine_name", "?"))
-            except Exception as exc:  # noqa: BLE001
-                log.warning("翻译模型预热失败：%s", exc)
+            if mode in ("bili", "bili-2b", "bili-9b", "bili-35b"):
+                set_online("mt", True, "B站 Index-Translate")
+            else:
+                set_online("mt", False)
+                _set_state("mt", "loading", "正在加载翻译模型…")
+                try:
+                    tr = get_translator(mode)
+                    tr.load()
+                    tr.warmup()
+                    _set_state(
+                        "mt",
+                        "ready",
+                        str(getattr(tr, "engine_name", "") or "翻译模型已加载"),
+                    )
+                    log.info("模型预热完成：%s", getattr(tr, "engine_name", "?"))
+                except Exception as exc:  # noqa: BLE001
+                    _set_state("mt", "error", str(exc))
+                    log.warning("翻译模型预热失败：%s", exc)
+            _set_state("asr", "loading", "正在加载识别模型…")
             try:
                 asr = get_asr()
                 asr.load()
+                _set_state("asr", "ready", "识别模型已加载")
                 log.info("ASR 预热完成")
             except Exception as exc:  # noqa: BLE001
+                _set_state("asr", "error", str(exc))
                 log.warning("ASR 预热失败：%s", exc)
 
         _preload_thread = threading.Thread(target=work, name="model-preload", daemon=True)
@@ -104,3 +184,6 @@ def shutdown() -> None:
             except Exception:  # noqa: BLE001
                 pass
         _asr = _ocr = _tts = None
+    with _state_lock:
+        _states.clear()
+        _online_keys.clear()

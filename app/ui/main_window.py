@@ -474,6 +474,8 @@ class MainWindow(QMainWindow):
         self.apply_settings()
         self.bind_controllers()
         self.set_model_status(model_status())
+        self._last_model_poll = 0.0
+        self._refresh_model_states(force=True)
         self._center_on_screen()
 
         self._clock = QTimer(self)
@@ -695,6 +697,11 @@ class MainWindow(QMainWindow):
         sb.setContentsMargins(16, 0, 8, 0)
         sb.setSpacing(8)
         vcenter = Qt.AlignmentFlag.AlignVCenter
+
+        self._model_summary = QLabel("模型 ?", status)
+        self._model_summary.setObjectName("Chip")
+        self._model_summary.setToolTip("本地模型准备状态")
+        sb.addWidget(self._model_summary, 0, vcenter)
 
         self._latency_label = QLabel("延迟  —", status)
         self._latency_label.setObjectName("StatusText")
@@ -1177,6 +1184,23 @@ class MainWindow(QMainWindow):
         model_row.addStretch(1)
         model_lay.addLayout(model_row)
 
+        self.model_summary = QLabel("", model_card)
+        self.model_summary.setObjectName("Hint")
+        self.model_summary.setWordWrap(True)
+        model_lay.addWidget(self.model_summary)
+
+        model_btn_row = QHBoxLayout()
+        self.btn_model_refresh = QPushButton("重新检测", model_card)
+        self.btn_model_refresh.setObjectName("GhostBtn")
+        self.btn_model_refresh.clicked.connect(self._recheck_models)
+        model_btn_row.addWidget(self.btn_model_refresh)
+        self.btn_model_preload = QPushButton("后台预热", model_card)
+        self.btn_model_preload.setObjectName("GhostBtn")
+        self.btn_model_preload.clicked.connect(self._preload_models)
+        model_btn_row.addWidget(self.btn_model_preload)
+        model_btn_row.addStretch(1)
+        model_lay.addLayout(model_btn_row)
+
         try:
             from app.engine import gpu
 
@@ -1510,39 +1534,125 @@ class MainWindow(QMainWindow):
             pass
 
     def set_model_status(self, status: dict[str, bool] | None) -> None:
-        self._model_state = dict(status or {})
-        bili_selected = any(
-            (combo := getattr(self, name, None)) is not None
-            and str(combo.currentData() or "").startswith("bili")
-            for name in ("cb_live_mt", "cb_screen_mt")
-        )
+        """兼容旧接口：bool 字典 -> 已下载/缺失；随后由 model_cache 的实时状态覆盖。"""
+        states = {}
+        for key, ok in dict(status or {}).items():
+            states[key] = {
+                "state": "available" if ok else "missing",
+                "detail": "已下载，未加载" if ok else "未找到模型文件",
+            }
+        self._render_model_states(states)
+
+    def _refresh_model_chips(self, *_args) -> None:
+        """切换翻译引擎后刷新模型状态（在线引擎不需要本地 NLLB）。"""
+        from app.engine import model_cache
+
+        combo = getattr(self, "cb_live_mt", None)
+        online = combo is not None and str(combo.currentData() or "").startswith("bili")
+        model_cache.set_online("mt", bool(online), "B站 Index-Translate")
+        self._refresh_model_states(force=True)
+
+    def _refresh_model_states(self, force: bool = False) -> None:
+        from app.engine import model_cache
+
+        if force:
+            states = model_cache.refresh_states()
+        else:
+            states = model_cache.states()
+            if not states:
+                states = model_cache.refresh_states()
+        combo = getattr(self, "cb_live_mt", None)
+        if combo is not None and str(combo.currentData() or "").startswith("bili"):
+            states = dict(states)
+            states["mt"] = {"state": "online", "detail": "B站 Index-Translate"}
+        if not force and states == getattr(self, "_model_states", {}):
+            return
+        self._model_states = states
+        self._render_model_states(states)
+
+    def _render_model_states(self, states: dict[str, dict]) -> None:
+        self._model_states = dict(states or {})
+        details: list[str] = []
         for key, name in MODEL_LABELS:
-            ok = self._model_state.get(key)
-            if key == "mt" and not ok and bili_selected:
-                text, obj = "MT 在线", "ChipOk"
-                tip = "B站 Index-Translate（需联网，不占本地模型）"
-            elif ok is None:
-                text, obj = f"{name} ?", "Chip"
-                tip = "状态未知"
-            elif ok:
+            st = self._model_states.get(key) or {}
+            state = str(st.get("state") or "missing")
+            detail = str(st.get("detail") or "")
+            if state == "ready":
                 text, obj = f"{name} ✓", "ChipOk"
-                tip = "已就绪"
+            elif state == "online":
+                text, obj = f"{name} 在线", "ChipOk"
+            elif state == "loading":
+                text, obj = f"{name} …", "Chip"
+            elif state == "available":
+                text, obj = f"{name} 已下载", "Chip"
+            elif state == "error":
+                text, obj = f"{name} !", "ChipWarn"
             else:
                 text, obj = f"{name} ✕", "ChipWarn"
-                tip = "未找到模型文件"
             for label in (self._badges.get(key), self._model_labels.get(key)):
                 if label is None:
                     continue
                 label.setText(text)
                 label.setObjectName(obj)
-                label.setToolTip(f"{name}：{tip}")
+                label.setToolTip(f"{name}：{detail or text}")
                 label.style().unpolish(label)
                 label.style().polish(label)
+            details.append(f"{name}：{detail or state}")
 
-    def _refresh_model_chips(self, *_args) -> None:
-        """切换翻译引擎后刷新底部 MT 胶囊（在线引擎不需要本地 NLLB）。"""
-        if getattr(self, "_badges", None) is not None:
-            self.set_model_status(self._model_state)
+        if hasattr(self, "model_summary"):
+            self.model_summary.setText("；".join(details))
+        if hasattr(self, "_model_summary"):
+            self._update_model_summary(details)
+
+    def _update_model_summary(self, details: list[str]) -> None:
+        keys = ("asr", "mt", "mt_fast", "ocr", "tts")
+        required = ("asr", "mt", "ocr")
+        states = self._model_states
+        ok = sum(
+            1
+            for key in keys
+            if states.get(key, {}).get("state") in ("ready", "available", "online")
+        )
+        loading = any(states.get(key, {}).get("state") == "loading" for key in keys)
+        missing_required = [
+            key
+            for key in required
+            if states.get(key, {}).get("state") in ("missing", "error")
+        ]
+        missing_optional = [
+            key
+            for key in ("mt_fast", "tts")
+            if states.get(key, {}).get("state") in ("missing", "error")
+        ]
+        if loading:
+            text, obj = f"模型准备中 {ok}/5", "Chip"
+        elif missing_required:
+            text, obj = f"模型 {ok}/5 · 缺 {len(missing_required)}", "ChipWarn"
+        elif missing_optional:
+            text, obj = f"模型 {ok}/5（可选缺）", "Chip"
+        else:
+            text, obj = f"模型 {ok}/5", "ChipOk"
+        self._model_summary.setText(text)
+        self._model_summary.setObjectName(obj)
+        self._model_summary.setToolTip(
+            "；".join(details) if details else "本地模型准备状态"
+        )
+        self._model_summary.style().unpolish(self._model_summary)
+        self._model_summary.style().polish(self._model_summary)
+
+    def _recheck_models(self) -> None:
+        self._refresh_model_states(force=True)
+        if hasattr(self, "settings_hint"):
+            self.settings_hint.setText("模型状态已重新检测")
+
+    def _preload_models(self) -> None:
+        from app.engine import model_cache
+
+        mode = self.cb_live_mt.currentData() or "quality"
+        model_cache.preload(str(mode))
+        self._refresh_model_states(force=True)
+        if hasattr(self, "settings_hint"):
+            self.settings_hint.setText("已开始后台预热模型…")
 
     def apply_settings(self) -> None:
         """把 settings 同步到所有控件与字幕/面板样式。"""
@@ -2490,6 +2600,10 @@ class MainWindow(QMainWindow):
 
     def _tick(self) -> None:
         self._update_metrics()
+        now = time.monotonic()
+        if now - getattr(self, "_last_model_poll", 0.0) >= 1.0:
+            self._last_model_poll = now
+            self._refresh_model_states()
 
     def _on_source_changed(self, *args) -> None:
         source = self.cb_source.currentData()

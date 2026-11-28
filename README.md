@@ -41,8 +41,9 @@ GitHub: <https://github.com/Linxi2134/simultranslate>
 
 ### 3. 其它
 - 全局热键：`Ctrl+Alt+S` 框选、`Ctrl+Alt+T` 立即翻译、`Ctrl+Alt+H` 字幕开关、`Ctrl+Alt+L` 同传开始/停止、`Ctrl+Alt+P` 面板开关、`Ctrl+Alt+Q` 退出
-- 主窗口：模型状态（含「快译」）、运行时长、已翻译句数、平均延迟、RTF、字幕表、日志、GPU 状态
+- 主窗口：模型准备状态、运行时长、已翻译句数、平均延迟、RTF、字幕表、日志、GPU 状态
 - **界面主题**：深色 / 浅色 / 科技蓝 / 纯白蓝 四套配色，标题栏圆点或设置页下拉即点即换，主窗口、字幕窗、屏幕面板、框选遮罩全部跟随
+- **本地模型准备状态**：底部「模型 x/5」总览 + ASR/MT/快译/OCR/TTS 胶囊（已下载/加载中/就绪/缺失/在线）；设置页可看详情、重新检测、后台预热
 - **自动更新**：EXE 版可在「设置 → 关于与更新」检查新版本，一键下载并自动替换、重启；可勾选「发现新版本后自动下载并安装」实现无人值守更新
 - **B站语音译文字**：可选 S2TT-2B/9B，句末把整句音频发给 Index-Echo，最终字幕用语音直译结果替换；S2ST-2B/9B 可把整句语音译成目标语语音（保留音色）
 - **界面预设**：设置页可一键切换「标准 / 大字幕 / 极简 / 影院」，调整字幕与面板字号、透明度、宽度
@@ -178,7 +179,7 @@ python -m venv .venv
 
 ### 直接运行 EXE（不需要 Python）
 
-1. 从 [Releases](https://github.com/Linxi2134/simultranslate/releases) 下载 `SimulTranslate-v1.4.0-win64.zip`
+1. 从 [Releases](https://github.com/Linxi2134/simultranslate/releases) 下载 `SimulTranslate-v1.5.0-win64.zip`
 2. 解压到任意目录，双击 `SimulTranslate.exe`
 3. 首次运行若没有模型，会自动提示；也可先运行仓库里的 `下载模型.bat`，或执行 `tools\fetch_models.py --all`
 
@@ -196,6 +197,22 @@ EXE 只打包程序与 OCR 模型，不包含 1.1GB 翻译/识别模型（模型
 - 只支持打包后的 onedir EXE；请尽量把程序放在用户可写目录（如 `D:\Apps\SimulTranslate`），不要放 `Program Files`
 
 ![自动更新](docs/img/settings_update.png)
+
+### 本地模型准备状态
+
+底部状态栏最左侧是「模型 x/5」总览，后面是 ASR / MT / 快译 / OCR / TTS 胶囊：
+
+| 显示 | 含义 |
+|---|---|
+| `ASR 已下载` | 模型文件齐全，尚未加载 |
+| `ASR …` | 正在后台加载/预热 |
+| `ASR ✓` | 已加载，可直接使用 |
+| `ASR ✕` | 未找到模型文件，需要下载 |
+| `MT 在线` | 使用 B站在线翻译，不占本地模型 |
+
+「设置 → 模型与存储」显示每个模型的详细状态、模型目录，并提供「重新检测」「后台预热」按钮；模型下载/预热过程中状态会自动刷新，不需要重启。
+
+![模型准备状态](docs/img/model_status.png)
 
 ### 命令行（调试/演示）
 ```bat
