@@ -32,6 +32,8 @@ class OverlayWindow(QWidget):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self._capture_excluded = False
+        self._click_through = False
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
@@ -60,11 +62,41 @@ class OverlayWindow(QWidget):
         lx, ly, lw, lh = region.logical_rect()
         self.setGeometry(int(lx), int(ly), max(40, int(lw)), max(40, int(lh)))
         self._update_mask()
+        was_visible = self.isVisible()
         self.show()
-        self.raise_()
-        self.activateWindow()
-        self.setFocus(Qt.FocusReason.OtherFocusReason)
+        if not was_visible:
+            self.raise_()
+            self.activateWindow()
+            self.setFocus(Qt.FocusReason.OtherFocusReason)
+        self._apply_capture_exclusion()
         self.update()
+
+    def _apply_capture_exclusion(self) -> None:
+        """尽量让覆盖层不被自己的截图/OCR 捕获，避免“翻译自己”。"""
+        if self._capture_excluded:
+            return
+        try:
+            import ctypes
+
+            hwnd = int(self.winId())
+            # WDA_EXCLUDEFROMCAPTURE，Win10 2004+
+            self._capture_excluded = bool(
+                ctypes.windll.user32.SetWindowDisplayAffinity(hwnd, 0x11)
+            )
+        except Exception:  # noqa: BLE001
+            self._capture_excluded = False
+
+    @property
+    def capture_excluded(self) -> bool:
+        return self._capture_excluded
+
+    def set_click_through(self, on: bool) -> None:
+        """持续覆盖模式：整层鼠标穿透，页面可正常滚动/点击。"""
+        self._click_through = bool(on)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, bool(on))
+        self.setFocusPolicy(
+            Qt.FocusPolicy.NoFocus if on else Qt.FocusPolicy.StrongFocus
+        )
 
     def _update_mask(self) -> None:
         """只让文字块接收鼠标，页面其它区域可正常点击/滚动。"""

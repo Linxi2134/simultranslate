@@ -449,6 +449,7 @@ class MainWindow(QMainWindow):
         self.overlay.refreshRequested.connect(self._on_overlay_translate)
         self._reader_pending = False
         self._overlay_pending = False
+        self._continuous_overlay = False
         self._last_screen_image = None
         self.panel.closed.connect(self._on_panel_closed)
         self.panel.moved.connect(self._on_panel_moved)
@@ -1013,12 +1014,18 @@ class MainWindow(QMainWindow):
         status_row, self._screen_dot, self.screen_status = _status_row(param_card, "就绪")
         param_lay.addLayout(status_row)
 
-        self.cb_screen_cover = QCheckBox("覆盖原文（面板不透明，仅显示译文）", param_card)
+        self.cb_screen_cover = QCheckBox("面板覆盖原文（整块不透明）", param_card)
         param_lay.addWidget(self.cb_screen_cover)
         self.cb_screen_orig = QCheckBox("面板显示识别原文", param_card)
         param_lay.addWidget(self.cb_screen_orig)
+        self.cb_continuous = QCheckBox("持续覆盖（随屏幕刷新）", param_card)
+        self.cb_continuous.setToolTip(
+            "用覆盖层代替悬浮面板，按刷新间隔自动更新；覆盖层鼠标穿透，页面可正常滚动"
+        )
+        param_lay.addWidget(self.cb_continuous)
         self.cb_screen_cover.toggled.connect(self._on_cover_toggled)
         self.cb_screen_orig.toggled.connect(self._on_show_original_toggled)
+        self.cb_continuous.toggled.connect(self._on_continuous_toggled)
         param_lay.addStretch(1)
 
         actions = QHBoxLayout()
@@ -2045,6 +2052,7 @@ class MainWindow(QMainWindow):
         if self._screen_running:
             self.screen.stop()
             self._set_screen_ui(False)
+        self._exit_continuous()
         try:
             self.panel.hide()
         except Exception:  # noqa: BLE001
@@ -2082,6 +2090,7 @@ class MainWindow(QMainWindow):
         if self._screen_running:
             self.screen.stop()
             self._set_screen_ui(False)
+        self._exit_continuous()
         try:
             self.panel.hide()
             self.overlay.hide()
@@ -2137,7 +2146,14 @@ class MainWindow(QMainWindow):
         except Exception:  # noqa: BLE001
             pass
         self._panel_user_closed = False
-        self.panel.show_at_region(self._region, cover=self.cb_screen_cover.isChecked())
+        self._continuous_overlay = bool(self.cb_continuous.isChecked())
+        if self._continuous_overlay:
+            self.panel.hide()
+            self.overlay.set_click_through(True)
+        else:
+            self.overlay.clear()
+            self.overlay.set_click_through(False)
+            self.panel.show_at_region(self._region, cover=self.cb_screen_cover.isChecked())
         self._sync_exclude_rects()
         self.screen.start(self.current_screen_config())
         self._set_screen_ui(True)
@@ -2148,6 +2164,7 @@ class MainWindow(QMainWindow):
                 self.screen.stop()
             except Exception as exc:  # noqa: BLE001
                 self.log(f"停止屏幕翻译失败：{exc}")
+        self._exit_continuous()
         self._set_screen_ui(False)
 
     def _set_screen_ui(self, running: bool) -> None:
@@ -2188,8 +2205,17 @@ class MainWindow(QMainWindow):
                 item.setForeground(QBrush(QColor(color)))
                 self.screen_table.setItem(row, col, item)
         self.panel.set_lines(self._last_screen_lines)
+        if self._continuous_overlay:
+            if valid and self._region is not None:
+                self.overlay.set_content(
+                    self._region, valid, self._last_screen_image
+                )
+                self.overlay.set_click_through(True)
+            else:
+                self.overlay.clear()
         if (
             self._screen_running
+            and not self._continuous_overlay
             and self._region is not None
             and not self.panel.isVisible()
             and not self._panel_user_closed
@@ -2283,8 +2309,9 @@ class MainWindow(QMainWindow):
         self._sync_exclude_rects()
 
     def _on_grab_requested(self, card) -> None:
-        """UI 线程抓图：覆盖模式先临时隐藏面板，让 OCR 看到下面的原文。"""
+        """UI 线程抓图：覆盖层/覆盖面板先临时隐藏，让 OCR 看到下面的原文。"""
         hidden = False
+        overlay_hidden = False
         try:
             if self.panel.cover and self.panel.isVisible():
                 self.panel.hide()
@@ -2292,12 +2319,23 @@ class MainWindow(QMainWindow):
                 # 等一帧让 DWM 真正把面板从合成层移除，否则截图仍会拍到旧画面
                 QApplication.processEvents()
                 time.sleep(0.05)
+            if (
+                self._continuous_overlay
+                and self.overlay.isVisible()
+                and not self.overlay.capture_excluded
+            ):
+                self.overlay.hide()
+                overlay_hidden = True
+                QApplication.processEvents()
+                time.sleep(0.03)
             from app.engine.screen import grab
 
             card.img = grab(card.region)
         except Exception as exc:  # noqa: BLE001
             card.error = exc
         finally:
+            if overlay_hidden and self._continuous_overlay:
+                self.overlay.show()
             if hidden and self._region is not None:
                 self.panel.show_at_region(self._region, cover=True)
             card.event.set()
@@ -2321,6 +2359,8 @@ class MainWindow(QMainWindow):
         self._set_screen_ui(bool(running))
         if running:
             self._title_state.setText("屏幕翻译中")
+        else:
+            self._exit_continuous()
         self.log("屏幕翻译开始" if running else "屏幕翻译结束")
 
     def screen_once(self) -> None:
@@ -2329,8 +2369,9 @@ class MainWindow(QMainWindow):
             self.log("一键翻译：请先框选区域")
             return
         self._panel_user_closed = False
-        self.panel.show_at_region(self._region, cover=self.cb_screen_cover.isChecked())
-        self._sync_exclude_rects()
+        if not self._continuous_overlay:
+            self.panel.show_at_region(self._region, cover=self.cb_screen_cover.isChecked())
+            self._sync_exclude_rects()
         if self.screen is not None and hasattr(self.screen, "translate_once"):
             try:
                 self.screen.translate_once(self._region)
@@ -2368,6 +2409,41 @@ class MainWindow(QMainWindow):
 
     def _on_show_original_toggled(self, on: bool) -> None:
         self.panel.set_style(show_original=bool(on))
+
+    def _on_continuous_toggled(self, on: bool) -> None:
+        self._continuous_overlay = bool(on)
+        if on:
+            self.panel.hide()
+            self.overlay.set_click_through(True)
+            if (
+                self._screen_running
+                and self._last_screen_lines
+                and self._region is not None
+            ):
+                self.overlay.set_content(
+                    self._region, list(self._last_screen_lines), self._last_screen_image
+                )
+            self.screen_status.setText(
+                "持续覆盖已开启" if self._screen_running else "持续覆盖：点“开始”后生效"
+            )
+        else:
+            self.overlay.clear()
+            self.overlay.set_click_through(False)
+            if self._screen_running and self._region is not None:
+                self.panel.show_at_region(
+                    self._region, cover=self.cb_screen_cover.isChecked()
+                )
+                self._sync_exclude_rects()
+
+    def _exit_continuous(self) -> None:
+        self._continuous_overlay = False
+        self.overlay.clear()
+        self.overlay.set_click_through(False)
+        cb = getattr(self, "cb_continuous", None)
+        if cb is not None and cb.isChecked():
+            cb.blockSignals(True)
+            cb.setChecked(False)
+            cb.blockSignals(False)
 
     def _on_s2st_changed(self, *_args) -> None:
         """选了 S2ST 就停用本地 TTS，避免两路语音同时播放。"""
