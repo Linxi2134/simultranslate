@@ -71,13 +71,22 @@ class LivePipeline:
         self._stop = threading.Event()
         self._audio_q: queue.Queue[np.ndarray | None] = queue.Queue(maxsize=200)
         self._mt_q: queue.Queue[tuple] = queue.Queue()
+        self._echo_q: queue.Queue[tuple] = queue.Queue(maxsize=8)
         self._threads: list[threading.Thread] = []
         self._stats = _Stats()
         self._next_id = 1
         self._utt_id = 1
         self._utt_items: list[tuple[int, str]] = []
+        self._utt_audio: list[np.ndarray] = []
+        self._utt_audio_samples = 0
+        self._audio_lock = threading.Lock()
         self._asr_seconds = 0.0
         self._lock = threading.Lock()
+        self._echo_client = None
+        self._echo_player = None
+        self._s2tt_warned = False
+        self._s2st_warned = False
+        self._s2st_lock = threading.Lock()
         # TTS 朗读会把译文播到扬声器，loopback 会把它再录进来形成回环；
         # 朗读期间丢弃采集，恢复后重置识别流。
         self._tts_active = False
@@ -101,6 +110,7 @@ class LivePipeline:
             threading.Thread(target=self._capture_loop, name="live-capture", daemon=True),
             threading.Thread(target=self._run_loop, name="live-asr", daemon=True),
             threading.Thread(target=self._mt_loop, name="live-mt", daemon=True),
+            threading.Thread(target=self._echo_loop, name="live-echo", daemon=True),
         ]
         for t in self._threads:
             t.start()
@@ -113,6 +123,10 @@ class LivePipeline:
             pass
         try:
             self._mt_q.put_nowait((-1, "", 0.0, None))
+        except queue.Full:
+            pass
+        try:
+            self._echo_q.put_nowait(("-1", 0, [], None, ""))
         except queue.Full:
             pass
         if self._source is not None:
@@ -128,6 +142,8 @@ class LivePipeline:
                 self._speaker.stop()
             except Exception:  # noqa: BLE001
                 pass
+        if self._echo_player is not None:
+            self._echo_player.stop()
 
     # ------------------------------------------------------------------ 初始化
     def _setup(self) -> None:
@@ -159,7 +175,30 @@ class LivePipeline:
             except Exception as exc:  # noqa: BLE001
                 e.error(f"识别模型加载失败：{exc}")
                 raise
-        if self.cfg.tts and self._speaker is None:
+
+        speech = getattr(self.cfg, "speech_engine", "local")
+        s2st = getattr(self.cfg, "s2st_model", "")
+        if speech != "local" or s2st:
+            from app.engine.echo import EchoClient
+
+            if self._echo_client is None:
+                self._echo_client = EchoClient()
+            if s2st and self._echo_player is None:
+                from app.engine.echo import EchoPlayer
+
+                self._echo_player = EchoPlayer()
+        if speech != "local":
+            size = "9B" if speech.endswith("9b") else "2B"
+            e.status(f"语音直译：B站 Index-Echo-S2TT-{size}（在线，最终字幕）")
+            if self.cfg.tgt_lang.lower() not in {"en", "zh", "ja", "es", "ko", "ar", "pt"}:
+                e.status("S2TT 不支持当前目标语言，将回退本地整句精修")
+        if s2st:
+            size = "9B" if str(s2st).lower() == "9b" else "2B"
+            e.status(f"语音译语音：B站 Index-Echo-S2ST-{size}（在线，实验）")
+            if self.cfg.tgt_lang.lower() not in {"en", "zh", "ja", "es", "ko"}:
+                e.status("S2ST 不支持当前目标语言，语音译语音将跳过")
+
+        if self.cfg.tts and not s2st and self._speaker is None:
             try:
                 speaker = model_cache.get_tts()
                 if speaker.is_ready:
@@ -172,6 +211,10 @@ class LivePipeline:
 
         if self._source is None:
             self._source = self._make_source()
+        # 清空在“加载模型/启动音源”期间可能积压的音频，保证首句完整
+        with self._audio_lock:
+            self._utt_audio = []
+            self._utt_audio_samples = 0
         self._source.start()
         e.status("同传已开始")
 
@@ -192,12 +235,19 @@ class LivePipeline:
     # ------------------------------------------------------------------ 线程
     def _tts_playing(self) -> bool:
         spk = self._speaker
-        if spk is None:
-            return False
-        try:
-            return bool(getattr(spk, "playing", False))
-        except Exception:  # noqa: BLE001
-            return False
+        if spk is not None:
+            try:
+                if bool(getattr(spk, "playing", False)):
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
+        player = self._echo_player
+        if player is not None:
+            try:
+                return bool(player.playing)
+            except Exception:  # noqa: BLE001
+                return False
+        return False
 
     def _capture_loop(self) -> None:
         src = self._source
@@ -227,6 +277,14 @@ class LivePipeline:
                 continue
             with self._lock:
                 self._stats.audio_seconds += len(chunk) / AUDIO_SAMPLE_RATE
+            with self._audio_lock:
+                self._utt_audio.append(chunk)
+                self._utt_audio_samples += len(chunk)
+                # 长句兜底：最多保留 30 秒，避免内存无上限增长
+                limit = AUDIO_SAMPLE_RATE * 30
+                while self._utt_audio_samples > limit and len(self._utt_audio) > 1:
+                    drop = self._utt_audio.pop(0)
+                    self._utt_audio_samples -= len(drop)
             try:
                 self._audio_q.put(chunk, timeout=0.5)
             except queue.Full:
@@ -318,22 +376,59 @@ class LivePipeline:
             pass
 
     def _finish_utterance(self) -> None:
-        """整句结束：把本句所有片段拼起来，交给同一 MT 线程做一次精修翻译。"""
+        """整句结束：本地精修，或把整句音频交给 B站 S2TT/S2ST。"""
         items = self._utt_items
         self._utt_items = []
-        if not getattr(self.cfg, "refine", True):
-            self._utt_id += 1
-            return
-        if len(items) >= 2:
-            full = self._join_texts([t for _, t in items])
-            try:
-                self._mt_q.put(
-                    (-2, full, time.perf_counter(), (self._utt_id, [i for i, _ in items])),
-                    timeout=0.5,
-                )
-            except queue.Full:
-                pass
+        audio = self._take_utt_audio()
+        utt_id = self._utt_id
         self._utt_id += 1
+        if not items:
+            return
+        ids = [i for i, _ in items]
+        full = self._join_texts([t for _, t in items])
+        speech = getattr(self.cfg, "speech_engine", "local")
+        s2st = getattr(self.cfg, "s2st_model", "")
+        enough_audio = audio.size >= int(AUDIO_SAMPLE_RATE * 0.4)
+
+        if speech != "local":
+            if enough_audio:
+                self._put_echo(("s2tt", utt_id, ids, audio, full))
+            else:
+                self._put_refine(utt_id, ids, full)
+        elif getattr(self.cfg, "refine", True) and len(items) >= 2:
+            self._put_refine(utt_id, ids, full)
+
+        if s2st and enough_audio:
+            # 语音译语音单独线程播放，避免阻塞下一条 S2TT 字幕
+            threading.Thread(
+                target=self._run_s2st,
+                args=(audio, full),
+                name="live-s2st",
+                daemon=True,
+            ).start()
+
+    def _take_utt_audio(self) -> np.ndarray:
+        with self._audio_lock:
+            chunks = self._utt_audio
+            self._utt_audio = []
+            self._utt_audio_samples = 0
+        if not chunks:
+            return np.zeros(0, dtype=np.float32)
+        return np.concatenate(chunks).astype(np.float32, copy=False)
+
+    def _put_refine(self, utt_id: int, ids: list[int], full: str) -> None:
+        try:
+            self._mt_q.put((-2, full, time.perf_counter(), (utt_id, ids)), timeout=0.5)
+        except queue.Full:
+            pass
+
+    def _put_echo(self, item: tuple) -> None:
+        try:
+            self._echo_q.put(item, timeout=0.5)
+        except queue.Full:
+            self.events.status("语音直译队列已满，本条回退本地精修")
+            if item[0] == "s2tt":
+                self._put_refine(item[1], item[2], item[4])
 
     @staticmethod
     def _join_texts(texts: list[str]) -> str:
@@ -341,6 +436,113 @@ class LivePipeline:
         cjk = sum(1 for ch in joined if "\u3400" <= ch <= "\u9fff")
         sep = "" if cjk > len(joined) * 0.3 else " "
         return sep.join(texts)
+
+    def _echo_loop(self) -> None:
+        while not self._stop.is_set() or not self._echo_q.empty():
+            try:
+                kind, utt_id, ids, audio, full = self._echo_q.get(timeout=0.3)
+            except queue.Empty:
+                continue
+            if kind == "-1":
+                break
+            if kind == "s2tt":
+                self._run_s2tt(utt_id, ids, audio, full)
+
+    def _run_s2tt(self, utt_id: int, ids: list[int], audio: np.ndarray, full: str) -> None:
+        from app.engine.echo import audio_to_wav
+
+        t0 = time.perf_counter()
+        tgt = self.cfg.tgt_lang.lower()
+        src_lang = self.cfg.src_lang
+        if src_lang == "auto":
+            from app.engine.lang import detect_lang
+
+            src_lang = detect_lang(full)
+        # 公开 S2TT 目前只做中文源→其他语言；英文源→中文会原样返回转写，
+        # 直接走本地精修，省掉 5~7 秒的无效等待。
+        if src_lang == tgt:
+            self._local_refine(utt_id, ids, full, src_lang, t0)
+            return
+        if src_lang == "en" and tgt != "en":
+            if not self._s2tt_warned:
+                self._s2tt_warned = True
+                self.events.status("S2TT 暂不支持英文源，已改用本地整句精修")
+            self._local_refine(utt_id, ids, full, src_lang, t0)
+            return
+        model = "9b" if str(getattr(self.cfg, "speech_engine", "")).endswith("9b") else "2b"
+        try:
+            result = self._echo_client.translate(
+                audio_to_wav(audio, AUDIO_SAMPLE_RATE),
+                self.cfg.tgt_lang,
+                self.cfg.src_lang,
+                model=model,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.events.status(f"S2TT 失败，回退本地整句精修：{exc}")
+            self._local_refine(utt_id, ids, full, src_lang, t0)
+            return
+        latency = time.perf_counter() - t0
+        self.events.refined(
+            utt_id,
+            list(ids),
+            result.src_text or full,
+            result.text,
+            latency,
+        )
+
+    def _local_refine(
+        self, utt_id: int, ids: list[int], full: str, src_lang: str, t0: float
+    ) -> None:
+        """S2TT 不可用/不支持方向时，用本地翻译补一次整句精修。"""
+        try:
+            dst = self._translator.translate(full, src_lang, self.cfg.tgt_lang)
+            self.events.refined(
+                utt_id, list(ids), full, dst, time.perf_counter() - t0
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.events.error(f"S2TT 与本地精修均失败：{exc}")
+
+    def _run_s2st(self, audio: np.ndarray, full: str) -> None:
+        from app.engine.echo import S2ST_TARGETS, audio_to_wav
+
+        with self._s2st_lock:
+            self._run_s2st_locked(audio, full, S2ST_TARGETS, audio_to_wav)
+
+    def _run_s2st_locked(self, audio, full, targets, audio_to_wav) -> None:
+        tgt = self.cfg.tgt_lang.lower()
+        if tgt not in targets:
+            if not self._s2st_warned:
+                self._s2st_warned = True
+                self.events.status(f"S2ST 不支持 {tgt}，已跳过语音译语音")
+            return
+        src = self.cfg.src_lang
+        if src == "auto":
+            from app.engine.lang import detect_lang
+
+            src = detect_lang(full)
+        if src == "en":
+            if not self._s2st_warned:
+                self._s2st_warned = True
+                self.events.status("S2ST 公开接口目前仅支持中文语音源，英文源已跳过")
+            return
+        if src == tgt:
+            return
+        model = "9b" if str(getattr(self.cfg, "s2st_model", "")).lower() == "9b" else "2b"
+        try:
+            result = self._echo_client.dub(
+                audio_to_wav(audio, AUDIO_SAMPLE_RATE),
+                tgt,
+                self.cfg.src_lang,
+                model=model,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.events.status(f"S2ST 失败（字幕不受影响）：{exc}")
+            return
+        player = self._echo_player
+        if player is not None:
+            if not player.play_wav(result.wav_bytes):
+                self.events.status(player.last_error or "S2ST 播放失败")
+        _ = full
 
     def _mt_loop(self) -> None:
         while not self._stop.is_set():
@@ -368,7 +570,7 @@ class LivePipeline:
                 continue
             self._stats.latencies.append(latency)
             self.events.translated(seg_id, text, dst, latency)
-            if self._speaker is not None and dst:
+            if self._speaker is not None and dst and not getattr(self.cfg, "s2st_model", ""):
                 try:
                     self._speaker.say(dst, self.cfg.tgt_lang)
                 except Exception:  # noqa: BLE001

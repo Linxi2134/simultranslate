@@ -13,13 +13,15 @@
 | MeloTTS vits-zh_en | 语音朗读（可选） | MIT | [myshell-ai/MeloTTS](https://github.com/myshell-ai/MeloTTS) |
 | PP-OCRv4 mobile（RapidOCR 分发） | 屏幕 OCR | Apache-2.0 | [PaddlePaddle/PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR) |
 | B站 Index-Translate-2B（在线接口） | 可选高精度翻译 | Apache-2.0（模型）；接口按官方条款 | [bilibili/Index-Translate](https://github.com/bilibili/Index-Translate) |
+| B站 Index-Echo-S2TT/S2ST（在线接口） | 可选语音直译/语音译语音 | Apache-2.0（模型）；接口按官方条款 | [bilibili/Index-Translate](https://github.com/bilibili/Index-Translate) |
 
 > ⚠️ **NLLB-200 是 CC-BY-NC-4.0，仅限非商业用途。** 如需商业使用，请把默认翻译模型
 > 换成 Apache-2.0/MIT 许可的模型（例如 Opus-MT 或其它可商用模型），并在设置中切换。
 
 > **在线引擎说明**：Index-Translate 默认不启用，只有用户在「翻译引擎」里手动选择时才会
-> 把待翻译文本发送到 `index-translate.bilibili.com`；不发送音频与截图。该服务由 B站
-> 提供，可用性、限流与隐私政策以其官方说明为准。
+> 把待翻译文本发送到 `index-translate.bilibili.com`；Index-Echo（S2TT/S2ST）只上传当前
+> 句的音频片段，不上传完整录音或截图。该服务由 B站提供，可用性、限流与隐私政策以其
+> 官方说明为准。
 
 ## 主要依赖
 

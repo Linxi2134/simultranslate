@@ -43,7 +43,8 @@ GitHub: <https://github.com/Linxi2134/simultranslate>
 - 全局热键：`Ctrl+Alt+S` 框选、`Ctrl+Alt+T` 立即翻译、`Ctrl+Alt+H` 字幕开关、`Ctrl+Alt+L` 同传开始/停止、`Ctrl+Alt+P` 面板开关、`Ctrl+Alt+Q` 退出
 - 主窗口：模型状态（含「快译」）、运行时长、已翻译句数、平均延迟、RTF、字幕表、日志、GPU 状态
 - **界面主题**：深色 / 浅色 / 科技蓝 / 纯白蓝 四套配色，标题栏圆点或设置页下拉即点即换，主窗口、字幕窗、屏幕面板、框选遮罩全部跟随
-- **自动更新**：EXE 版可在「设置 → 关于与更新」检查新版本，一键下载并自动替换、重启；默认启动时静默检查，可关闭
+- **自动更新**：EXE 版可在「设置 → 关于与更新」检查新版本，一键下载并自动替换、重启；可勾选「发现新版本后自动下载并安装」实现无人值守更新
+- **B站语音译文字**：可选 S2TT-2B/9B，句末把整句音频发给 Index-Echo，最终字幕用语音直译结果替换；S2ST-2B/9B 可把整句语音译成目标语语音（保留音色）
 - **界面预设**：设置页可一键切换「标准 / 大字幕 / 极简 / 影院」，调整字幕与面板字号、透明度、宽度
 - 启动时后台预热模型，第一次点「开始」几乎无等待
 - 配置持久化（`%APPDATA%\SimulTranslate\config.json`），最小化到托盘
@@ -83,6 +84,24 @@ GitHub: <https://github.com/Linxi2134/simultranslate>
 - 默认不启用，介意的用户保持「高质量：NLLB」即可全离线
 - 环境变量 `SIMULTRANS_BILI_MODEL` 仍可强制覆盖模型名（一般不需要，界面已可选）
 
+### B站语音译文字（S2TT）/ 语音译语音（S2ST）
+
+同传页新增两个下拉：
+
+- **语音译文字（S2TT）**：本地流式 / B站 S2TT-2B / S2TT-9B
+  - 说话时仍由本地 ASR + 本地翻译实时出片段字幕；句末把整段音频发给 Index-Echo，用 S2TT 译文替换最终字幕
+  - 实测 4 秒音频约 **2.5s** 返回；整句越长越慢（17 秒约 5~6s）
+- **语音译语音（S2ST）**：关闭 / B站 S2ST-2B / S2ST-9B
+  - 句末上传整段音频，返回保留说话人音色的目标语 WAV 并播放
+  - 实测 4 秒音频约 **4s** 返回；播放期间暂停采集，避免把自己的译文再录进去
+  - 选择 S2ST 后本地 TTS 自动停用，两者不会同时出声
+
+> 公开接口目前主要支持**中文语音源**：S2TT 中文→英/日/西/韩等，S2ST 中文→英/日/西/韩。
+> 英文源会直接回退本地整句精修（S2TT）或跳过（S2ST），不会把英文原句当译文显示。
+> 需要联网，只上传当前句的音频片段；失败时不影响已有的本地字幕。
+
+![语音译文字与语音译语音](docs/img/live_speech.png)
+
 ### 界面预设
 
 设置页「界面预设」提供 4 套排版，一键切换后仍可手动微调：
@@ -120,6 +139,8 @@ GitHub: <https://github.com/Linxi2134/simultranslate>
 | 翻译·默认 | NLLB-200-distilled-600M（CT2 int8） | **0.6B** | ~612 MB | 200 语种，同传片段约 0.3s/句 |
 | 翻译·快速（可选） | Opus-MT zh↔en（CTranslate2 int8） | **~0.08B** | 152 MB | 中英双向，40~70ms/句，省 CPU |
 | 翻译·在线（可选） | B站 Index-Translate 2B / 9B / 35B-A3B | 2B / 9B / 35B-A3B（云端） | 0 | 需联网，约 0.2~1.2s/句，质量更好 |
+| 语音译文字（可选） | B站 Index-Echo-S2TT-2B / 9B | 2B / 9B（云端） | 0 | 中文语音→字幕，4s 音频约 2.5s |
+| 语音译语音（可选） | B站 Index-Echo-S2ST-2B / 9B | 2B / 9B（云端） | 0 | 中文语音→目标语语音，4s 音频约 4s |
 | OCR | PP-OCRv4 mobile（RapidOCR）+ Windows OCR | ~10M | ~16 MB | 中英混排 / 英文保留空格 |
 | 语音合成 | MeloTTS vits-zh_en（可选） | ~0.05B | ~163 MB | 中英混读，RTF≈0.4 |
 
@@ -157,7 +178,7 @@ python -m venv .venv
 
 ### 直接运行 EXE（不需要 Python）
 
-1. 从 [Releases](https://github.com/Linxi2134/simultranslate/releases) 下载 `SimulTranslate-v1.3.0-win64.zip`
+1. 从 [Releases](https://github.com/Linxi2134/simultranslate/releases) 下载 `SimulTranslate-v1.4.0-win64.zip`
 2. 解压到任意目录，双击 `SimulTranslate.exe`
 3. 首次运行若没有模型，会自动提示；也可先运行仓库里的 `下载模型.bat`，或执行 `tools\fetch_models.py --all`
 
@@ -169,6 +190,7 @@ EXE 只打包程序与 OCR 模型，不包含 1.1GB 翻译/识别模型（模型
 「设置 → 关于与更新」可查看当前版本、手动「检查更新」，并勾选「启动时自动检查更新」。
 
 - 发现新版本 → 点「下载并安装」→ 下载完成后程序退出 → 临时脚本等待进程结束、覆盖程序文件 → 自动重新启动
+- 勾选「发现新版本后自动下载并安装」后不再弹窗确认，启动时静默完成下载、替换与重启
 - 只替换程序文件；模型（`%LOCALAPPDATA%`）与配置（`%APPDATA%`）保留
 - 从 GitHub Releases 读取版本，结果缓存 6 小时；源码运行模式只提示并打开发布页，不会替换开发目录
 - 只支持打包后的 onedir EXE；请尽量把程序放在用户可写目录（如 `D:\Apps\SimulTranslate`），不要放 `Program Files`
@@ -286,6 +308,7 @@ docs/                     架构、性能、模型踩坑、截图
 - 朗读 RTF≈0.4，长段朗读会滞后于字幕。
 - 全局热键可能被其它软件占用（设置页可改键）。
 - B站在线引擎依赖网络与第三方接口，可能限流或变更；离线场景请用 NLLB/Opus。
+- B站语音译文字/语音译语音公开接口目前以中文语音源为主，英文源会回退本地；单句越长返回越慢。
 - 自动更新只支持发布版 EXE；源码/绿色版目录需可写，Program Files 下需管理员权限。
 - 模型目录需保持 ASCII 路径（默认已是）。
 
@@ -295,6 +318,7 @@ docs/                     架构、性能、模型踩坑、截图
 .venv\Scripts\python.exe -X utf8 tests\test_mt_fast.py      :: Opus-MT 快速引擎
 .venv\Scripts\python.exe -X utf8 tests\test_mt_bili.py      :: B站在线引擎（本地假接口）
 .venv\Scripts\python.exe -X utf8 tests\test_update.py       :: 自动更新（本地假 Release）
+.venv\Scripts\python.exe -X utf8 tests\test_echo.py         :: S2TT/S2ST 客户端（本地假接口）
 .venv\Scripts\python.exe -X utf8 tests\test_asr.py          :: 流式识别
 .venv\Scripts\python.exe -X utf8 tests\test_segmenter.py    :: 切分策略
 .venv\Scripts\python.exe -X utf8 tests\test_audio.py        :: 采集（含 loopback）

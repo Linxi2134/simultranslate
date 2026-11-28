@@ -94,7 +94,9 @@ class LiveConfig:
     tts: bool = False
     refine: bool = True
     num_threads: int = 2
-    mt_mode: str = "quality"  # quality | fast
+    mt_mode: str = "quality"  # quality | fast | bili(-2b/-9b/-35b)
+    speech_engine: str = "local"  # local | s2tt-2b | s2tt-9b
+    s2st_model: str = ""          # "" | 2b | 9b
 
 
 @dataclass

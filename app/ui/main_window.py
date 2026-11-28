@@ -462,6 +462,7 @@ class MainWindow(QMainWindow):
         self._populate_language_combos()
         self._init_tray()
         self.cb_ui_preset.currentIndexChanged.connect(self._on_ui_preset_changed)
+        self.cb_s2st.currentIndexChanged.connect(self._on_s2st_changed)
         self.cb_live_mt.currentIndexChanged.connect(self._refresh_model_chips)
         self.cb_screen_mt.currentIndexChanged.connect(self._refresh_model_chips)
         self.cb_sub_click.toggled.connect(self._on_sub_click_toggled)
@@ -824,6 +825,29 @@ class MainWindow(QMainWindow):
         self.cb_refine = QCheckBox("句末整句精修（更准，约 +0.3~1s 延迟）", src_card)
         self.cb_refine.setChecked(True)
         grid.addWidget(self.cb_refine, 6, 0, 1, 3)
+
+        grid.addWidget(_form_label("语音译文字", src_card, 64), 7, 0)
+        self.cb_speech = _ComboBox(src_card)
+        self.cb_speech.addItem("本地流式：ASR + 本地翻译（默认，全离线）", "local")
+        self.cb_speech.addItem("B站 S2TT-2B：语音直译字幕（在线，快）", "s2tt-2b")
+        self.cb_speech.addItem("B站 S2TT-9B：语音直译字幕（在线，均衡）", "s2tt-9b")
+        self.cb_speech.setToolTip(
+            "句末把整句音频发给 B站 Index-Echo，最终字幕用 S2TT 译文替换；"
+            "片段仍由本地 ASR/MT 实时显示。公开接口目前主要支持中文语音→英/日/西/韩等，"
+            "英文→中文会自动回退本地整句精修。"
+        )
+        grid.addWidget(self.cb_speech, 7, 1, 1, 2)
+
+        grid.addWidget(_form_label("语音译语音", src_card, 64), 8, 0)
+        self.cb_s2st = _ComboBox(src_card)
+        self.cb_s2st.addItem("关闭（字幕模式）", "")
+        self.cb_s2st.addItem("B站 S2ST-2B：语音译语音（在线，实验）", "2b")
+        self.cb_s2st.addItem("B站 S2ST-9B：语音译语音（在线，较慢）", "9b")
+        self.cb_s2st.setToolTip(
+            "句末上传整句音频，播放保留音色的目标语语音；公开接口目前主要支持中文语音"
+            "→英/日/西/韩，其他方向会跳过。播放期间会暂停采集以避免回环。"
+        )
+        grid.addWidget(self.cb_s2st, 8, 1, 1, 2)
         src_lay.addLayout(grid)
         src_lay.addStretch(1)
         top.addWidget(src_card, 3)
@@ -1204,6 +1228,12 @@ class MainWindow(QMainWindow):
         self.cb_auto_update = QCheckBox("启动时自动检查更新", upd_card)
         self.cb_auto_update.setToolTip("仅检查版本，不会自动下载；发现新版本后询问")
         upd_sub.addWidget(self.cb_auto_update)
+        self.cb_auto_install = QCheckBox("发现新版本后自动下载并安装", upd_card)
+        self.cb_auto_install.setToolTip(
+            "勾选后不再弹窗确认：下载完成后退出、替换文件并自动重启（仅 EXE）"
+        )
+        self.cb_auto_install.toggled.connect(self._on_auto_install_toggled)
+        upd_sub.addWidget(self.cb_auto_install)
         self.update_status = QLabel("", upd_card)
         self.update_status.setObjectName("Hint")
         self.update_status.setWordWrap(True)
@@ -1339,6 +1369,7 @@ class MainWindow(QMainWindow):
         from app.ui.update_manager import UpdateManager
 
         self._update_progress: QProgressDialog | None = None
+        self._update_auto = False
         self.updater = UpdateManager(self)
         self.updater.status.connect(self._on_update_status)
         self.updater.updateAvailable.connect(self._on_update_available)
@@ -1347,6 +1378,11 @@ class MainWindow(QMainWindow):
         self.updater.progress.connect(self._on_update_progress)
         self.updater.installing.connect(self._on_update_ready)
         QTimer.singleShot(2600, self._auto_check_update)
+
+    def _on_auto_install_toggled(self, checked: bool) -> None:
+        """开启自动安装时顺带开启启动检查，否则它永远不会触发。"""
+        if checked and not self.cb_auto_update.isChecked():
+            self.cb_auto_update.setChecked(True)
 
     def _auto_check_update(self) -> None:
         if not is_frozen() or not getattr(self.settings, "auto_update", True):
@@ -1399,6 +1435,12 @@ class MainWindow(QMainWindow):
                 QUrl("https://github.com/Linxi2134/simultranslate/releases")
             )
             return
+        if self.cb_auto_install.isChecked():
+            self.update_status.setText(
+                f"发现新版本 v{info.version}，正在自动下载安装…"
+            )
+            self._start_update_install(info, auto=True)
+            return
         box = QMessageBox(self)
         box.setWindowTitle("发现新版本")
         box.setText(f"发现新版本 v{info.version}（当前 v{VERSION}）")
@@ -1412,9 +1454,10 @@ class MainWindow(QMainWindow):
         if box.clickedButton() is yes:
             self._start_update_install(info)
 
-    def _start_update_install(self, info) -> None:
+    def _start_update_install(self, info, auto: bool = False) -> None:
         if getattr(getattr(self, "updater", None), "busy", False):
             return
+        self._update_auto = bool(auto)
         dlg = QProgressDialog("正在下载更新…", "", 0, 100, self)
         dlg.setWindowTitle("自动更新")
         dlg.setCancelButton(None)
@@ -1440,12 +1483,13 @@ class MainWindow(QMainWindow):
             self._save_settings()
         except Exception:  # noqa: BLE001
             pass
-        QMessageBox.information(
-            self,
-            "更新已就绪",
-            "新版本已下载。程序现在退出，随后会自动替换文件并重新启动。\n"
-            "（模型与配置保存在 %LOCALAPPDATA% / %APPDATA%，不会丢失）",
-        )
+        if not getattr(self, "_update_auto", False):
+            QMessageBox.information(
+                self,
+                "更新已就绪",
+                "新版本已下载。程序现在退出，随后会自动替换文件并重新启动。\n"
+                "（模型与配置保存在 %LOCALAPPDATA% / %APPDATA%，不会丢失）",
+            )
         QApplication.instance().quit()
 
     def _close_update_progress(self) -> None:
@@ -1513,6 +1557,9 @@ class MainWindow(QMainWindow):
             self._select_data(self.cb_tgt_lang, s.live.tgt_lang)
         self.cb_tts.setChecked(bool(s.live.tts))
         self.cb_refine.setChecked(bool(getattr(s.live, "refine", True)))
+        self._select_data(self.cb_speech, getattr(s.live, "speech_engine", "local"))
+        self._select_data(self.cb_s2st, getattr(s.live, "s2st_model", ""))
+        self._on_s2st_changed()
         self._fill_devices(select_id=s.live.device_id or "")
         if s.live.file_path:
             self._audio_file = s.live.file_path
@@ -1546,6 +1593,11 @@ class MainWindow(QMainWindow):
             self.cb_auto_update.blockSignals(True)
             self.cb_auto_update.setChecked(bool(getattr(s, "auto_update", True)))
             self.cb_auto_update.blockSignals(False)
+        if hasattr(self, "cb_auto_install"):
+            self.cb_auto_install.blockSignals(True)
+            self.cb_auto_install.setChecked(bool(getattr(s, "auto_install_update", False)))
+            self.cb_auto_install.blockSignals(False)
+            self.cb_auto_install.setEnabled(is_frozen())
 
         # 字幕
         sub = s.subtitle
@@ -1647,6 +1699,8 @@ class MainWindow(QMainWindow):
             tts=self.cb_tts.isChecked(),
             refine=self.cb_refine.isChecked(),
             mt_mode=self.cb_live_mt.currentData() or self.settings.live_mt_mode,
+            speech_engine=self.cb_speech.currentData() or "local",
+            s2st_model=self.cb_s2st.currentData() or "",
         )
 
     def current_screen_config(self) -> ScreenConfig:
@@ -1733,6 +1787,8 @@ class MainWindow(QMainWindow):
         self.btn_refresh_dev.setEnabled(not running)
         self.cb_src_lang.setEnabled(not running)
         self.cb_tgt_lang.setEnabled(not running)
+        self.cb_speech.setEnabled(not running)
+        self.cb_s2st.setEnabled(not running)
         if running:
             self._live_started_at = time.monotonic()
             self.live_status.setText("运行中")
@@ -2080,6 +2136,16 @@ class MainWindow(QMainWindow):
     def _on_show_original_toggled(self, on: bool) -> None:
         self.panel.set_style(show_original=bool(on))
 
+    def _on_s2st_changed(self, *_args) -> None:
+        """选了 S2ST 就停用本地 TTS，避免两路语音同时播放。"""
+        s2st = bool(self.cb_s2st.currentData())
+        self.cb_tts.setEnabled(not s2st)
+        if s2st:
+            self.cb_tts.setChecked(False)
+        self.cb_tts.setToolTip(
+            "已选择 B站 S2ST，语音由 S2ST 生成；本地 TTS 已停用" if s2st else ""
+        )
+
     def _on_ui_preset_changed(self) -> None:
         key = self.cb_ui_preset.currentData()
         preset = UI_PRESETS.get(key or "")
@@ -2206,6 +2272,8 @@ class MainWindow(QMainWindow):
         s.live.tgt_lang = self.cb_tgt_lang.currentData() or "zh"
         s.live.tts = self.cb_tts.isChecked()
         s.live.refine = self.cb_refine.isChecked()
+        s.live.speech_engine = self.cb_speech.currentData() or "local"
+        s.live.s2st_model = self.cb_s2st.currentData() or ""
         s.live.file_path = getattr(self, "_audio_file", "") or s.live.file_path
 
         s.screen.interval_s = float(self.sb_interval.value())
@@ -2223,6 +2291,7 @@ class MainWindow(QMainWindow):
         s.subtitle.show_original = self.cb_sub_orig.isChecked()
         s.ui_preset = self.cb_ui_preset.currentData() or "standard"
         s.auto_update = bool(self.cb_auto_update.isChecked())
+        s.auto_install_update = bool(self.cb_auto_install.isChecked())
         s.theme = (
             self.cb_theme.currentData() if getattr(self, "cb_theme", None) else None
         ) or s.theme

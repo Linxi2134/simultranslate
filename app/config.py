@@ -13,7 +13,7 @@ from pathlib import Path
 
 APP_NAME = "SimulTranslate"
 APP_NAME_CN = "同传小译"
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 
 ASR_MODEL_NAME = "sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20"
 MT_MODEL_NAME = "nllb-200-distilled-600M-ct2-int8"
@@ -23,6 +23,12 @@ FAST_MT_MODEL_NAMES = ("opus-mt-en-zh-ct2-int8", "opus-mt-zh-en-ct2-int8")
 #: 翻译引擎模式（同传/屏幕翻译共用）
 #: quality=NLLB 本地；fast=Opus 本地；bili* = B站在线（2B/9B/35B-A3B）
 MT_MODES = ("fast", "quality", "bili", "bili-2b", "bili-9b", "bili-35b")
+
+#: 语音直译（S2TT）模式；local=本地 ASR+MT，s2tt-* = B站 Index-Echo
+SPEECH_ENGINES = ("local", "s2tt-2b", "s2tt-9b")
+
+#: 语音译语音（S2ST）模型；""=关闭
+S2ST_MODELS = ("", "2b", "9b")
 
 
 def _local_appdata() -> Path:
@@ -68,6 +74,8 @@ class LiveSettings:
     tgt_lang: str = "zh"
     tts: bool = False
     refine: bool = True  # 句末整句重译（更准，延迟略增）
+    speech_engine: str = "local"  # local | s2tt-2b | s2tt-9b
+    s2st_model: str = ""          # "" | 2b | 9b（语音译语音）
 
 
 @dataclass
@@ -116,6 +124,7 @@ class AppSettings:
     screen_mt_mode: str = "quality"  # quality | fast | bili(-2b/-9b/-35b)
     theme: str = "dark"             # dark | light | blue | white
     auto_update: bool = True        # 启动时检查 GitHub Releases（仅 EXE）
+    auto_install_update: bool = False  # 发现新版本后自动下载安装（仅 EXE）
     ui_preset: str = "standard"
     last_region: dict | None = None
 
@@ -152,6 +161,8 @@ class AppSettings:
             cfg.theme = data["theme"]
         if isinstance(data.get("auto_update"), bool):
             cfg.auto_update = data["auto_update"]
+        if isinstance(data.get("auto_install_update"), bool):
+            cfg.auto_install_update = data["auto_install_update"]
         if data.get("ui_preset") in UI_PRESETS:
             cfg.ui_preset = data["ui_preset"]
         for key, attr in (("live_mt_mode", "live_mt_mode"), ("screen_mt_mode", "screen_mt_mode")):
@@ -161,6 +172,10 @@ class AppSettings:
         if data.get("mt_mode") in MT_MODES:
             cfg.live_mt_mode = data["mt_mode"]
             cfg.screen_mt_mode = data["mt_mode"]
+        if cfg.live.speech_engine not in SPEECH_ENGINES:
+            cfg.live.speech_engine = "local"
+        if cfg.live.s2st_model not in S2ST_MODELS:
+            cfg.live.s2st_model = ""
         return cfg
 
 

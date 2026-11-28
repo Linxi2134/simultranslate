@@ -23,6 +23,9 @@ app/engine/asr.py       流式识别封装
 app/engine/audio.py     音频采集（loopback/mic/wav）
 app/engine/segmenter.py 增量切分（提交片段）
 app/engine/tts.py       可选 TTS
+app/engine/echo.py      B站 Index-Echo S2TT/S2ST 客户端与播放器
+app/engine/mt_bili.py   B站 Index-Translate 文本翻译
+app/update.py           自动更新（检查/下载/替换脚本）
 app/engine/ocr.py       OCR
 app/engine/screen.py    截图/区域
 app/engine/live_pipeline.py    同传流水线
@@ -213,4 +216,6 @@ class ScreenController(QObject):
 26. **B站 Index-Translate 在线引擎**：app/engine/mt_bili.py 封装官方 OpenAI 兼容接口；`HybridTranslator` 支持 `bili-2b / bili-9b / bili-35b` 三档（`BILI_MODELS` 映射），失败自动回退本地 NLLB，连续失败冷却 20s；UI 引擎项与底部「MT 在线」胶囊联动。
 27. **主窗口视觉重构**：标题栏 Logo/主题点、左侧图标导航、页头 Eyebrow、卡片化分区、2×2 指标格、胶囊模型状态；`_set_theme()` 统一切换并刷新导航图标、表格行前景色与日志。
 28. **自动更新**：app/update.py 检查 GitHub Releases（6h 缓存、只认 `-win64.zip`、zip slip 校验、HTTPS 下载）；app/ui/update_manager.py 用后台线程发信号；下载完成后生成 `%TEMP%\SimulTranslate-update-*.bat`，等待 EXE 退出→robocopy 覆盖→自动重启。源码模式只提示不替换。
-29. **更新配置**：`AppSettings.auto_update` 控制启动检查；`MT_MODES` 统一同传/屏幕/命令行/配置校验的引擎取值。
+29. **更新配置**：`AppSettings.auto_update` 控制启动检查；`auto_install_update` 控制是否无人值守安装；`MT_MODES` 统一同传/屏幕/命令行/配置校验的引擎取值。
+30. **Index-Echo 语音直译**：app/engine/echo.py 走异步任务（POST 上传→GET `/api/echo/result` 轮询）。LivePipeline 在采集线程缓存整句音频，句末交给 S2TT 替换最终字幕；S2ST 在独立线程请求并播放，播放期间暂停采集防回环。英文源/不支持方向自动回退本地精修或跳过。
+31. **在线语音配置**：`LiveSettings.speech_engine`（local/s2tt-2b/s2tt-9b）与 `s2st_model`（""/2b/9b）持久化；UI 选择 S2ST 时自动停用本地 TTS。
