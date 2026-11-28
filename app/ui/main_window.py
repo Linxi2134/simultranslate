@@ -67,6 +67,7 @@ from app.config import (
 )
 from app.models import LiveConfig, ScreenConfig, ScreenRegion, TranslatedLine
 from app.ui import theme
+from app.ui.reader_window import ReaderWindow
 from app.ui.screen_panel import ScreenPanel
 from app.ui.subtitle_window import SubtitleWindow
 from app.update import is_frozen
@@ -440,6 +441,9 @@ class MainWindow(QMainWindow):
 
         self.subtitle = SubtitleWindow()
         self.panel = ScreenPanel()
+        self.reader = ReaderWindow()
+        self.reader.refreshRequested.connect(self._reader_refresh)
+        self._reader_pending = False
         self.panel.closed.connect(self._on_panel_closed)
         self.panel.moved.connect(self._on_panel_moved)
         self.panel.resized.connect(self._on_panel_resized)
@@ -950,6 +954,13 @@ class MainWindow(QMainWindow):
         self.region_info.setObjectName("Muted")
         self.region_info.setWordWrap(True)
         region_lay.addWidget(self.region_info)
+
+        self.btn_reader = QPushButton("整页翻译（阅读模式）", region_card)
+        self.btn_reader.setObjectName("GhostBtn")
+        self.btn_reader.setMinimumHeight(34)
+        self.btn_reader.setToolTip("抓取当前选区，按段落翻译成可滚动文章（不占用悬浮面板）")
+        self.btn_reader.clicked.connect(self._on_reader_translate)
+        region_lay.addWidget(self.btn_reader)
         region_lay.addWidget(_divider(region_card))
 
         grid = QGridLayout()
@@ -2001,6 +2012,35 @@ class MainWindow(QMainWindow):
     # ==================================================================
     # 动作：屏幕翻译
     # ==================================================================
+    def _on_reader_translate(self) -> None:
+        """整页阅读：停掉周期翻译，抓一次当前选区并按段落显示。"""
+        if self._region is None or not self._region.is_valid:
+            self.log("请先框选屏幕区域，再使用整页翻译")
+            QMessageBox.information(self, "整页翻译", "请先框选一块文章区域。")
+            return
+        if self.screen is None:
+            QMessageBox.information(self, "整页翻译", "控制器未就绪，无法抓取屏幕。")
+            return
+        if self._screen_running:
+            self.screen.stop()
+            self._set_screen_ui(False)
+        try:
+            self.panel.hide()
+        except Exception:  # noqa: BLE001
+            pass
+        self._reader_pending = True
+        self.reader.set_status("正在识别并翻译…")
+        self.reader.show_near(self._region)
+        self._sync_exclude_rects()
+        try:
+            self.screen.translate_once(self._region)
+        except Exception as exc:  # noqa: BLE001
+            self._reader_pending = False
+            self.reader.set_status(f"抓取失败：{exc}")
+
+    def _reader_refresh(self) -> None:
+        self._on_reader_translate()
+
     def _on_select_region(self) -> None:
         self._dispatch(self.select_region, "select_region", self._pick_region)
 
@@ -2094,6 +2134,12 @@ class MainWindow(QMainWindow):
         ):
             self.panel.show_at_region(self._region, cover=self.cb_screen_cover.isChecked())
         self.panel.set_status("" if valid else "未检测到文本")
+        if self._reader_pending:
+            self._reader_pending = False
+            self.reader.set_paragraphs(
+                valid,
+                f"已翻译 {len(valid)} 段 · 点击「重新识别」可刷新" if valid else "",
+            )
         self._sync_exclude_rects()
 
     def _screen_exclude_rects(self) -> list[tuple[int, int, int, int]]:
@@ -2104,7 +2150,7 @@ class MainWindow(QMainWindow):
         rl, rt, _rw, _rh = region.logical_rect()
         dpr = region.dpr or 1.0
         out: list[tuple[int, int, int, int]] = []
-        for w in (self.panel, self.subtitle):
+        for w in (self.panel, self.subtitle, getattr(self, "reader", None)):
             if w is None or not w.isVisible():
                 continue
             if w is self.panel and self.panel.cover:
@@ -2193,6 +2239,9 @@ class MainWindow(QMainWindow):
         self.screen_status.setText(f"错误：{msg}")
         self.log(f"屏幕翻译错误：{msg}")
         self._set_badge_style("BadgeOff")
+        if self._reader_pending:
+            self._reader_pending = False
+            self.reader.set_status(f"翻译失败：{msg}")
 
     def _on_screen_running(self, running: bool) -> None:
         self._set_screen_ui(bool(running))

@@ -499,6 +499,30 @@ QToolTip {{
     font-size: 9pt;
 }}
 
+/* ---------------- 整页阅读 ---------------- */
+#ReaderRoot {{
+    background: {t.bg};
+    border: 1px solid {t.border_strong};
+    border-radius: 10px;
+}}
+#ReaderHeader {{
+    background: {t.bg_deep};
+    border-top-left-radius: 10px;
+    border-top-right-radius: 10px;
+    border-bottom: 1px solid {t.border};
+}}
+#ReaderTitle {{
+    color: {t.text};
+    font-size: 13pt;
+    font-weight: 600;
+}}
+#ReaderMeta {{ color: {t.muted}; font-size: 9pt; }}
+#ReaderBody {{ background: {t.bg}; }}
+#ReaderPara {{ color: {t.text}; }}
+#ReaderSrc {{ color: {t.muted}; }}
+#ReaderHeading {{ color: {t.text}; font-weight: 600; }}
+#ReaderStatus {{ color: {t.muted}; font-size: 9pt; }}
+
 /* ---------------- 按钮 ---------------- */
 QPushButton {{
     background: {t.elevated};

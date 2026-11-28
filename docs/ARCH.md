@@ -34,6 +34,7 @@ app/ui/main_window.py   主窗口
 app/ui/subtitle_window.py 同传字幕悬浮窗
 app/ui/screen_panel.py  屏幕翻译悬浮面板
 app/ui/region_picker.py 框选
+app/ui/reader_window.py 整页阅读窗口
 app/ui/hotkeys.py       全局热键
 app/ui/theme.py         样式
 tools/fetch_models.py   模型下载
@@ -220,3 +221,4 @@ class ScreenController(QObject):
 30. **Index-Echo 语音直译**：app/engine/echo.py 走异步任务（POST 上传→GET `/api/echo/result` 轮询）。LivePipeline 在采集线程缓存整句音频，句末交给 S2TT 替换最终字幕；S2ST 在独立线程请求并播放，播放期间暂停采集防回环。英文源/不支持方向自动回退本地精修或跳过。
 31. **在线语音配置**：`LiveSettings.speech_engine`（local/s2tt-2b/s2tt-9b）与 `s2st_model`（""/2b/9b）持久化；UI 选择 S2ST 时自动停用本地 TTS。
 32. **模型准备状态**：`model_cache` 维护 missing/available/loading/ready/online/error 状态机；`preload()` 更新 MT/ASR，`refresh_states()` 按文件是否存在刷新；主窗口每秒轮询，底部显示「模型 x/5」+ 各模型胶囊，设置页提供详情、重新检测、后台预热。
+33. **整页阅读模式**：ScreenPipeline 的段落翻译结果（`TranslatedLine` 列表）传给 `ReaderWindow`，按原文顺序渲染为可滚动文章；支持双语/仅译文、字号、复制、置顶、重新识别。入口是屏幕翻译页「整页翻译（阅读模式）」，使用 `translate_once` 一次性抓取，不与周期面板冲突。

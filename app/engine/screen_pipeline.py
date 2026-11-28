@@ -168,7 +168,11 @@ class ScreenPipeline:
             self.events.error("未选择屏幕区域")
             return []
         self._last_hash = ""  # 强制重新识别
-        return self._pass(region)
+        out = self._pass(region)
+        if not out:
+            # 单次翻译必须给 UI 一个空结果（周期模式会保留上一帧，避免闪烁）
+            self.events.lines([])
+        return out
 
     def _pass(self, region: ScreenRegion) -> list[TranslatedLine]:
         from app.engine.screen import grab
