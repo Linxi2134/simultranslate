@@ -263,6 +263,14 @@ class MainWindow(QMainWindow):
         self.subtitle = SubtitleWindow()
         self.panel = ScreenPanel()
         self.panel.closed.connect(self._on_panel_closed)
+        self.panel.moved.connect(self._on_panel_moved)
+        self.panel.geometryChanged.connect(self._sync_exclude_rects)
+        pos = getattr(self.settings.screen, "panel_pos", None)
+        if isinstance(pos, (list, tuple)) and len(pos) == 2:
+            try:
+                self.panel.set_manual_pos(QPoint(int(pos[0]), int(pos[1])))
+            except Exception:  # noqa: BLE001
+                pass
 
         # 未显式应用主题时兜底应用一次（幂等）
         app = QApplication.instance()
@@ -900,6 +908,7 @@ class MainWindow(QMainWindow):
                 ("status", self._on_screen_status),
                 ("error", self._on_screen_error),
                 ("runningChanged", self._on_screen_running),
+                ("grabRequested", self._on_grab_requested),
             ):
                 sig = getattr(scr, name, None)
                 if sig is None:
@@ -908,6 +917,8 @@ class MainWindow(QMainWindow):
                     sig.connect(slot)
                 except Exception as exc:  # noqa: BLE001
                     self.log(f"连接 screen.{name} 失败：{exc}")
+            if hasattr(scr, "ui_grab"):
+                scr.ui_grab = True
         else:
             self.screen_status.setText("控制器未就绪（独立预览模式）")
 
@@ -1069,6 +1080,7 @@ class MainWindow(QMainWindow):
                 self.log(f"框选后自动开始屏幕翻译失败：{exc}")
         elif self._screen_running:
             self.panel.show_at_region(region, cover=self.cb_screen_cover.isChecked())
+            self._sync_exclude_rects()
 
     def current_live_config(self) -> LiveConfig:
         return LiveConfig(
@@ -1277,6 +1289,7 @@ class MainWindow(QMainWindow):
             return
         self._panel_user_closed = False
         self.panel.show_at_region(self._region, cover=self.cb_screen_cover.isChecked())
+        self._sync_exclude_rects()
         self.screen.start(self.current_screen_config())
         self._set_screen_ui(True)
 
@@ -1330,6 +1343,68 @@ class MainWindow(QMainWindow):
         ):
             self.panel.show_at_region(self._region, cover=self.cb_screen_cover.isChecked())
         self.panel.set_status("" if valid else "未检测到文本")
+        self._sync_exclude_rects()
+
+    def _screen_exclude_rects(self) -> list[tuple[int, int, int, int]]:
+        """面板/字幕窗若压在选区上，截图时先把它们涂黑，避免 OCR 翻译自己。"""
+        region = self._region
+        if region is None:
+            return []
+        rl, rt, _rw, _rh = region.logical_rect()
+        dpr = region.dpr or 1.0
+        out: list[tuple[int, int, int, int]] = []
+        for w in (self.panel, self.subtitle):
+            if w is None or not w.isVisible():
+                continue
+            if w is self.panel and self.panel.cover:
+                # 覆盖模式：抓图时面板会被临时隐藏，不能按几何涂黑（否则连原文一起遮掉）
+                continue
+            g = w.frameGeometry()
+            x1 = region.left + int(round((g.x() - rl) * dpr))
+            y1 = region.top + int(round((g.y() - rt) * dpr))
+            x2 = region.left + int(round((g.x() + g.width() - rl) * dpr))
+            y2 = region.top + int(round((g.y() + g.height() - rt) * dpr))
+            ix1, iy1 = max(x1, region.left), max(y1, region.top)
+            ix2 = min(x2, region.left + region.width)
+            iy2 = min(y2, region.top + region.height)
+            if ix2 > ix1 and iy2 > iy1:
+                out.append((ix1, iy1, ix2 - ix1, iy2 - iy1))
+        return out
+
+    def _sync_exclude_rects(self) -> None:
+        screen = getattr(self, "screen", None)
+        if screen is not None and hasattr(screen, "set_exclude_rects"):
+            try:
+                screen.set_exclude_rects(self._screen_exclude_rects())
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _on_panel_moved(self, pos: QPoint) -> None:
+        try:
+            self.settings.screen.panel_pos = [int(pos.x()), int(pos.y())]
+        except Exception:  # noqa: BLE001
+            pass
+        self._sync_exclude_rects()
+
+    def _on_grab_requested(self, card) -> None:
+        """UI 线程抓图：覆盖模式先临时隐藏面板，让 OCR 看到下面的原文。"""
+        hidden = False
+        try:
+            if self.panel.cover and self.panel.isVisible():
+                self.panel.hide()
+                hidden = True
+                # 等一帧让 DWM 真正把面板从合成层移除，否则截图仍会拍到旧画面
+                QApplication.processEvents()
+                time.sleep(0.05)
+            from app.engine.screen import grab
+
+            card.img = grab(card.region)
+        except Exception as exc:  # noqa: BLE001
+            card.error = exc
+        finally:
+            if hidden and self._region is not None:
+                self.panel.show_at_region(self._region, cover=True)
+            card.event.set()
 
     def _on_screen_status(self, msg: str) -> None:
         self.screen_status.setText(str(msg))
@@ -1352,6 +1427,7 @@ class MainWindow(QMainWindow):
             return
         self._panel_user_closed = False
         self.panel.show_at_region(self._region, cover=self.cb_screen_cover.isChecked())
+        self._sync_exclude_rects()
         if self.screen is not None and hasattr(self.screen, "translate_once"):
             try:
                 self.screen.translate_once(self._region)
@@ -1373,22 +1449,26 @@ class MainWindow(QMainWindow):
         self._panel_user_closed = False
         self.panel.set_lines(self._last_screen_lines)
         self.panel.show_at_region(self._region, cover=self.cb_screen_cover.isChecked())
+        self._sync_exclude_rects()
         self.btn_panel.setText("隐藏悬浮面板")
 
     def _on_panel_closed(self) -> None:
         self._panel_user_closed = True
+        self._sync_exclude_rects()
         self.btn_panel.setText("显示悬浮面板")
 
     def _on_cover_toggled(self, cover: bool) -> None:
         self.panel.set_cover(bool(cover))
         if self.panel.isVisible() and self._region is not None:
             self.panel.show_at_region(self._region, cover=bool(cover))
+            self._sync_exclude_rects()
 
     def _on_show_original_toggled(self, on: bool) -> None:
         self.panel.set_style(show_original=bool(on))
 
     def toggle_subtitle(self) -> None:
         self.subtitle.toggle()
+        self._sync_exclude_rects()
         self.btn_subtitle.setText(
             "隐藏字幕窗" if self.subtitle.isVisible() else "显示字幕窗"
         )

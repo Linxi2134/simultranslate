@@ -87,17 +87,21 @@ class ScreenPipeline:
         events: ScreenEvents,
         translator=None,
         ocr=None,
+        grabber=None,
     ) -> None:
         self.cfg = cfg
         self.events = events
         self._translator = translator
         self._ocr = ocr
+        self._grabber = grabber
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
         self._cache: dict[tuple[str, str, str], str] = {}
         self._last_hash = ""
         self._last_lines: list[TranslatedLine] = []
+        # 需要在 OCR 前涂黑的窗口矩形（物理屏幕坐标，含面板/字幕窗），避免翻译自己
+        self.exclude_rects: list[tuple[int, int, int, int]] = []
         self.last_ocr_ms = 0.0
         self.last_mt_ms = 0.0
 
@@ -169,7 +173,8 @@ class ScreenPipeline:
     def _pass(self, region: ScreenRegion) -> list[TranslatedLine]:
         from app.engine.screen import grab
 
-        img = grab(region)
+        img = self._grabber(region) if self._grabber is not None else grab(region)
+        self._mask_exclusions(img, region)
         dig = hashlib.blake2b(img.tobytes(), digest_size=8).digest()
         if dig == self._last_hash and self._last_lines:
             return self._last_lines
@@ -240,6 +245,19 @@ class ScreenPipeline:
         self._last_lines = out
         self.events.lines(out)
         return out
+
+    def _mask_exclusions(self, img: np.ndarray, region: ScreenRegion) -> None:
+        """把面板/字幕窗所在的矩形涂黑，OCR 就不会读到自己的译文。"""
+        if not self.exclude_rects:
+            return
+        h, w = img.shape[:2]
+        for (left, top, rw, rh) in list(self.exclude_rects):
+            x1 = max(0, int(left) - region.left)
+            y1 = max(0, int(top) - region.top)
+            x2 = min(w, int(left + rw) - region.left)
+            y2 = min(h, int(top + rh) - region.top)
+            if x2 > x1 and y2 > y1:
+                img[y1:y2, x1:x2] = 0
 
     @staticmethod
     def _join_group(group: list[OcrLine]) -> str:

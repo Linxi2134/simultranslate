@@ -85,6 +85,7 @@ class ScreenSettings:
     font_size: int = 20
     opacity: float = 0.95
     show_original: bool = False
+    panel_pos: list[int] | None = None  # 用户拖动的面板位置 [x, y]（逻辑像素）
 
 
 @dataclass

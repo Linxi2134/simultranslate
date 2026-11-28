@@ -2,10 +2,21 @@
 from __future__ import annotations
 
 import threading
+from dataclasses import dataclass, field
 
 from PySide6.QtCore import QObject, Signal
 
 from app.models import ScreenConfig, ScreenRegion
+
+
+@dataclass
+class _GrabCard:
+    """跨线程抓图请求：管线线程发信号，UI 线程隐藏面板→截图→恢复。"""
+
+    region: ScreenRegion
+    event: threading.Event = field(default_factory=threading.Event)
+    img: object | None = None
+    error: Exception | None = None
 
 
 class _Events:
@@ -27,6 +38,7 @@ class ScreenController(QObject):
     status = Signal(str)
     error = Signal(str)
     runningChanged = Signal(bool)
+    grabRequested = Signal(object)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -34,6 +46,24 @@ class ScreenController(QObject):
         self._events = _Events(self)
         self._thread: threading.Thread | None = None
         self._cfg: ScreenConfig | None = None
+        self._exclude_rects: list[tuple[int, int, int, int]] = []
+        self.ui_grab = False  # MainWindow 连接 grabRequested 后置 True
+
+    def set_exclude_rects(self, rects: list[tuple[int, int, int, int]]) -> None:
+        """设置需要从 OCR 截图中涂黑的窗口矩形（物理屏幕坐标）。"""
+        self._exclude_rects = [(int(a), int(b), int(c), int(d)) for a, b, c, d in rects]
+        if self._pipeline is not None:
+            self._pipeline.exclude_rects = list(self._exclude_rects)
+
+    def grab_sync(self, region: ScreenRegion, timeout: float = 1.5):
+        """在 UI 线程抓图（覆盖模式会先临时隐藏面板），返回 RGB ndarray。"""
+        card = _GrabCard(region)
+        self.grabRequested.emit(card)
+        if not card.event.wait(timeout):
+            raise RuntimeError("抓图超时（UI 线程未响应）")
+        if card.error is not None:
+            raise card.error
+        return card.img
 
     @property
     def is_running(self) -> bool:
@@ -54,7 +84,9 @@ class ScreenController(QObject):
         from app.engine.screen_pipeline import ScreenPipeline
 
         self._cfg = cfg
-        self._pipeline = ScreenPipeline(cfg, self._events)
+        grabber = self.grab_sync if self.ui_grab else None
+        self._pipeline = ScreenPipeline(cfg, self._events, grabber=grabber)
+        self._pipeline.exclude_rects = list(self._exclude_rects)
         self.status.emit("正在加载屏幕翻译模型…")
         self._thread = threading.Thread(target=self._bootstrap, name="screen-boot", daemon=True)
         self._thread.start()
@@ -99,7 +131,9 @@ class ScreenController(QObject):
             self.error.emit("请先框选屏幕区域（默认 Ctrl+Alt+S）")
             return
         if self._pipeline is None:
-            self._pipeline = ScreenPipeline(cfg, self._events)
+            grabber = self.grab_sync if self.ui_grab else None
+            self._pipeline = ScreenPipeline(cfg, self._events, grabber=grabber)
+            self._pipeline.exclude_rects = list(self._exclude_rects)
             self._cfg = cfg
 
         def work() -> None:

@@ -15,11 +15,13 @@ Qt 逻辑坐标；``dpr=1.0`` 时二者相同。
 from __future__ import annotations
 
 from PySide6.QtCore import QPoint, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QFont, QGuiApplication, QScreen
+from PySide6.QtGui import QCursor, QFont, QGuiApplication, QMouseEvent, QScreen
 from PySide6.QtWidgets import (
+    QAbstractButton,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QMenu,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -100,6 +102,8 @@ class ScreenPanel(QWidget):
     """屏幕翻译结果悬浮面板（置顶、无边框）。"""
 
     closed = Signal()
+    moved = Signal(QPoint)
+    geometryChanged = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -111,6 +115,9 @@ class ScreenPanel(QWidget):
         self._style_opacity = 0.92
         self._style_show_original = False
         self._region: ScreenRegion | None = None
+        self._manual_pos: QPoint | None = None
+        self._drag_offset: QPoint | None = None
+        self._drag_moved = False
         self._max_height = _MAX_HEIGHT
         self._fit_pending = False
 
@@ -150,6 +157,7 @@ class ScreenPanel(QWidget):
         self._title.setStyleSheet(
             f"color: {theme.MUTED}; font-size: 9pt; font-weight: 600;"
         )
+        self._title.setToolTip("按住面板任意空白处拖动；双击恢复自动贴边；右键更多操作")
         header.addWidget(self._title)
         header.addStretch(1)
 
@@ -291,6 +299,12 @@ class ScreenPanel(QWidget):
         """
         if isinstance(cover, (int, float)) and not isinstance(cover, bool):
             cover = self._cover
+        prev = self._region
+        if prev is not None and (
+            prev.left, prev.top, prev.width, prev.height
+        ) != (region.left, region.top, region.width, region.height):
+            # 选了新区域：回到自动贴边位置；用户手动拖过的位置只在同一区域保留
+            self._manual_pos = None
         self._region = region
         if cover != self._cover:
             self.set_cover(bool(cover))
@@ -336,6 +350,7 @@ class ScreenPanel(QWidget):
         self._fit_pending = False
         if self.isVisible():
             self._fit_and_place()
+            self.geometryChanged.emit()
 
     def _screen_at(self, point: QPoint) -> QScreen | None:
         scr = QGuiApplication.screenAt(point)
@@ -393,6 +408,16 @@ class ScreenPanel(QWidget):
         h = int(_clamp(natural_h, 70, max_h))
         self.setFixedHeight(h)
 
+        # 用户手动拖过：保持手动位置（屏幕分辨率变化时夹回可视范围）
+        if self._manual_pos is not None:
+            x = int(_clamp(self._manual_pos.x(), avail.left() + 2,
+                           max(avail.left() + 2, avail.right() - content_w - 2)))
+            y = int(_clamp(self._manual_pos.y(), avail.top() + 2,
+                           max(avail.top() + 2, avail.bottom() - h - 2)))
+            self.move(x, y)
+            self._manual_pos = QPoint(x, y)
+            return
+
         gap = _GAP
         right_x = lx + lw + gap
         left_x = lx - content_w - gap
@@ -421,6 +446,87 @@ class ScreenPanel(QWidget):
             row.set_style(self._style_font, on and not self._cover)
         if self.isVisible():
             self._fit_and_place()
+
+    # ---------------------------------------------------------- 拖动
+    def set_manual_pos(self, pos: QPoint | None) -> None:
+        """恢复/设置用户手动位置；传 None 恢复自动贴边。"""
+        self._manual_pos = QPoint(pos) if pos is not None else None
+        if self.isVisible():
+            self._fit_and_place()
+
+    def reset_position(self) -> None:
+        self._manual_pos = None
+        self._fit_and_place()
+
+    def _at_button(self, pos: QPoint) -> bool:
+        w = self.childAt(pos)
+        while w is not None:
+            if isinstance(w, QAbstractButton):
+                return True
+            w = w.parentWidget()
+        return False
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if (
+            event.button() == Qt.MouseButton.LeftButton
+            and not self._cover
+            and not self._at_button(event.position().toPoint())
+        ):
+            self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            self._drag_moved = False
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if self._drag_offset is not None:
+            self.move(event.globalPosition().toPoint() - self._drag_offset)
+            self._drag_moved = True
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if self._drag_offset is not None and event.button() == Qt.MouseButton.LeftButton:
+            self._manual_pos = self.pos()
+            self._drag_offset = None
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+            if self._drag_moved:
+                self.moved.emit(QPoint(self.pos()))
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton and not self._cover:
+            self.reset_position()
+            self.moved.emit(QPoint(self.pos()))
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def contextMenuEvent(self, event) -> None:  # noqa: N802
+        menu = QMenu(self)
+        act_reset = menu.addAction("跟随选区（重置位置）")
+        act_close = menu.addAction("关闭面板")
+        act = menu.exec(event.globalPos())
+        if act is act_reset:
+            self.reset_position()
+            self.moved.emit(QPoint(self.pos()))
+        elif act is act_close:
+            self.close_panel()
+        event.accept()
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        if not self._cover:
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        if self._drag_offset is None:
+            self.unsetCursor()
+        super().leaveEvent(event)
 
     def sizeHint(self) -> QSize:  # noqa: N802
         base = super().sizeHint()
