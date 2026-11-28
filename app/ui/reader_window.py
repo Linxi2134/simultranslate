@@ -82,6 +82,7 @@ class ReaderWindow(QWidget):
     """整页阅读：段落化显示翻译结果。"""
 
     refreshRequested = Signal()
+    overlayRequested = Signal()
     closed = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -150,6 +151,12 @@ class ReaderWindow(QWidget):
         self.btn_copy.setObjectName("GhostBtn")
         self.btn_copy.clicked.connect(self._copy)
         head.addWidget(self.btn_copy)
+
+        self.btn_overlay = QPushButton("覆盖原文", header)
+        self.btn_overlay.setObjectName("GhostBtn")
+        self.btn_overlay.setToolTip("把译文直接画在原文段落位置（覆盖层）")
+        self.btn_overlay.clicked.connect(self.overlayRequested.emit)
+        head.addWidget(self.btn_overlay)
 
         self.btn_top = QPushButton("置顶", header)
         self.btn_top.setObjectName("GhostBtn")

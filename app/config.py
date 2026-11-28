@@ -13,7 +13,7 @@ from pathlib import Path
 
 APP_NAME = "SimulTranslate"
 APP_NAME_CN = "同传小译"
-VERSION = "1.6.0"
+VERSION = "1.7.0"
 
 ASR_MODEL_NAME = "sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20"
 MT_MODEL_NAME = "nllb-200-distilled-600M-ct2-int8"

@@ -104,6 +104,7 @@ class ScreenPipeline:
         self.exclude_rects: list[tuple[int, int, int, int]] = []
         self.last_ocr_ms = 0.0
         self.last_mt_ms = 0.0
+        self.last_image = None  # 最近一次截图（RGB），供覆盖层采样背景色
 
     # ------------------------------------------------------------------ 生命周期
     def start(self) -> None:
@@ -178,6 +179,7 @@ class ScreenPipeline:
         from app.engine.screen import grab
 
         img = self._grabber(region) if self._grabber is not None else grab(region)
+        self.last_image = img.copy()
         self._mask_exclusions(img, region)
         dig = hashlib.blake2b(img.tobytes(), digest_size=8).digest()
         if dig == self._last_hash and self._last_lines:

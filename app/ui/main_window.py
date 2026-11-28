@@ -67,6 +67,7 @@ from app.config import (
 )
 from app.models import LiveConfig, ScreenConfig, ScreenRegion, TranslatedLine
 from app.ui import theme
+from app.ui.overlay_window import OverlayWindow
 from app.ui.reader_window import ReaderWindow
 from app.ui.screen_panel import ScreenPanel
 from app.ui.subtitle_window import SubtitleWindow
@@ -443,7 +444,12 @@ class MainWindow(QMainWindow):
         self.panel = ScreenPanel()
         self.reader = ReaderWindow()
         self.reader.refreshRequested.connect(self._reader_refresh)
+        self.reader.overlayRequested.connect(self._on_reader_overlay)
+        self.overlay = OverlayWindow()
+        self.overlay.refreshRequested.connect(self._on_overlay_translate)
         self._reader_pending = False
+        self._overlay_pending = False
+        self._last_screen_image = None
         self.panel.closed.connect(self._on_panel_closed)
         self.panel.moved.connect(self._on_panel_moved)
         self.panel.resized.connect(self._on_panel_resized)
@@ -960,7 +966,18 @@ class MainWindow(QMainWindow):
         self.btn_reader.setMinimumHeight(34)
         self.btn_reader.setToolTip("抓取当前选区，按段落翻译成可滚动文章（不占用悬浮面板）")
         self.btn_reader.clicked.connect(self._on_reader_translate)
-        region_lay.addWidget(self.btn_reader)
+
+        self.btn_overlay = QPushButton("覆盖原文（沉浸式）", region_card)
+        self.btn_overlay.setObjectName("GhostBtn")
+        self.btn_overlay.setMinimumHeight(34)
+        self.btn_overlay.setToolTip("把译文直接画在每个原文段落上，只遮住文字块")
+        self.btn_overlay.clicked.connect(self._on_overlay_translate)
+
+        reader_row = QHBoxLayout()
+        reader_row.setSpacing(8)
+        reader_row.addWidget(self.btn_reader, 1)
+        reader_row.addWidget(self.btn_overlay, 1)
+        region_lay.addLayout(reader_row)
         region_lay.addWidget(_divider(region_card))
 
         grid = QGridLayout()
@@ -1791,6 +1808,10 @@ class MainWindow(QMainWindow):
     def set_region(self, region: ScreenRegion | None, auto_start: bool = True) -> None:
         """外部框选完成后调用；默认框选后立即开始屏幕翻译（lead 体验要求）。"""
         self._region = region
+        try:
+            self.overlay.hide()
+        except Exception:  # noqa: BLE001
+            pass
         if region is None:
             self.region_info.setText("尚未选择区域")
             return
@@ -2041,6 +2062,39 @@ class MainWindow(QMainWindow):
     def _reader_refresh(self) -> None:
         self._on_reader_translate()
 
+    def _on_reader_overlay(self) -> None:
+        if not getattr(self.reader, "_lines", None) or self._region is None:
+            return
+        image = self._last_screen_image
+        if image is None and self.screen is not None:
+            image = getattr(self.screen, "last_image", None)
+        self.overlay.set_content(self._region, list(self.reader._lines), image)
+
+    def _on_overlay_translate(self) -> None:
+        """沉浸式覆盖：抓取一次，把译文画到原文段落位置。"""
+        if self._region is None or not self._region.is_valid:
+            self.log("请先框选屏幕区域，再使用覆盖原文")
+            QMessageBox.information(self, "覆盖原文", "请先框选一块文章区域。")
+            return
+        if self.screen is None:
+            QMessageBox.information(self, "覆盖原文", "控制器未就绪，无法抓取屏幕。")
+            return
+        if self._screen_running:
+            self.screen.stop()
+            self._set_screen_ui(False)
+        try:
+            self.panel.hide()
+            self.overlay.hide()
+        except Exception:  # noqa: BLE001
+            pass
+        self._overlay_pending = True
+        self.screen_status.setText("正在生成覆盖层…")
+        try:
+            self.screen.translate_once(self._region)
+        except Exception as exc:  # noqa: BLE001
+            self._overlay_pending = False
+            self.screen_status.setText(f"覆盖层失败：{exc}")
+
     def _on_select_region(self) -> None:
         self._dispatch(self.select_region, "select_region", self._pick_region)
 
@@ -2078,6 +2132,10 @@ class MainWindow(QMainWindow):
             return
         if bool(getattr(self.screen, "is_running", False)):
             return
+        try:
+            self.overlay.hide()
+        except Exception:  # noqa: BLE001
+            pass
         self._panel_user_closed = False
         self.panel.show_at_region(self._region, cover=self.cb_screen_cover.isChecked())
         self._sync_exclude_rects()
@@ -2105,6 +2163,10 @@ class MainWindow(QMainWindow):
         self._update_title_state()
 
     def _on_screen_lines(self, lines) -> None:
+        try:
+            self._last_screen_image = getattr(self.screen, "last_image", None)
+        except Exception:  # noqa: BLE001
+            self._last_screen_image = None
         valid: list[TranslatedLine] = []
         for line in list(lines or []):
             if isinstance(line, TranslatedLine):
@@ -2140,6 +2202,15 @@ class MainWindow(QMainWindow):
                 valid,
                 f"已翻译 {len(valid)} 段 · 点击「重新识别」可刷新" if valid else "",
             )
+        if self._overlay_pending:
+            self._overlay_pending = False
+            if valid and self._region is not None:
+                self.overlay.set_content(
+                    self._region, valid, self._last_screen_image
+                )
+                self.screen_status.setText(f"覆盖层已显示（{len(valid)} 段）")
+            else:
+                self.screen_status.setText("未检测到可覆盖的文字")
         self._sync_exclude_rects()
 
     def _screen_exclude_rects(self) -> list[tuple[int, int, int, int]]:
@@ -2242,6 +2313,9 @@ class MainWindow(QMainWindow):
         if self._reader_pending:
             self._reader_pending = False
             self.reader.set_status(f"翻译失败：{msg}")
+        if self._overlay_pending:
+            self._overlay_pending = False
+            self.screen_status.setText(f"覆盖层失败：{msg}")
 
     def _on_screen_running(self, running: bool) -> None:
         self._set_screen_ui(bool(running))
@@ -2858,6 +2932,8 @@ class MainWindow(QMainWindow):
         try:
             self.subtitle.hide_()
             self.panel.close_panel()
+            self.overlay.hide()
+            self.reader.close()
         except Exception:  # noqa: BLE001
             pass
         if self._tray is not None:

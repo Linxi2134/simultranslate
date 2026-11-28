@@ -35,6 +35,7 @@ app/ui/subtitle_window.py 同传字幕悬浮窗
 app/ui/screen_panel.py  屏幕翻译悬浮面板
 app/ui/region_picker.py 框选
 app/ui/reader_window.py 整页阅读窗口
+app/ui/overlay_window.py 段落覆盖层
 app/ui/hotkeys.py       全局热键
 app/ui/theme.py         样式
 tools/fetch_models.py   模型下载
@@ -222,3 +223,4 @@ class ScreenController(QObject):
 31. **在线语音配置**：`LiveSettings.speech_engine`（local/s2tt-2b/s2tt-9b）与 `s2st_model`（""/2b/9b）持久化；UI 选择 S2ST 时自动停用本地 TTS。
 32. **模型准备状态**：`model_cache` 维护 missing/available/loading/ready/online/error 状态机；`preload()` 更新 MT/ASR，`refresh_states()` 按文件是否存在刷新；主窗口每秒轮询，底部显示「模型 x/5」+ 各模型胶囊，设置页提供详情、重新检测、后台预热。
 33. **整页阅读模式**：ScreenPipeline 的段落翻译结果（`TranslatedLine` 列表）传给 `ReaderWindow`，按原文顺序渲染为可滚动文章；支持双语/仅译文、字号、复制、置顶、重新识别。入口是屏幕翻译页「整页翻译（阅读模式）」，使用 `translate_once` 一次性抓取，不与周期面板冲突。
+34. **沉浸式覆盖层**：`OverlayWindow` 拿到选区 + `TranslatedLine.box` + `ScreenPipeline.last_image`，在每个段落框处采样背景色、绘制同色块和自适应字号译文；窗口无边框置顶，右键刷新/隐藏、Esc 关闭。只覆盖文字块，保留页面其它内容。

@@ -73,6 +73,10 @@ class ScreenController(QObject):
     def last_lines(self) -> list:
         return getattr(self._pipeline, "_last_lines", []) if self._pipeline else []
 
+    @property
+    def last_image(self):
+        return getattr(self._pipeline, "last_image", None) if self._pipeline else None
+
     def start(self, cfg: ScreenConfig) -> None:
         if cfg.region is None or not cfg.region.is_valid:
             self.error.emit("请先框选屏幕区域（默认 Ctrl+Alt+S）")
