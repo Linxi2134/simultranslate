@@ -27,11 +27,21 @@
 - 加载 0.5 s，两方向共 152 MB，CPU 占用约为 NLLB 的 1/5。
 - 代价：片段译文更直译，专有名词/习语容易出错（如 "ordinary laptop" 会偶发乱码）。
 
-### 可选的在线高精度模式：B站 Index-Translate-2B（需联网）
+### 可选的在线高精度模式：B站 Index-Translate（需联网）
+
+同一句英→中（"Today we are discussing real-time speech translation on ordinary laptops."，含网络）：
+
+| 模型 | 单句延迟 | 说明 |
+|---|---|---|
+| Index-Translate-2B | **262 ms** | 快，适合同传片段 |
+| Index-Translate-9B | **367 ms** | 均衡，表达更完整 |
+| Index-Translate-35B-A3B | **785 ms** | 预览版，质量优先，适合屏幕/整句 |
+
+其他实测：
 
 | 场景 | 延迟 |
 |---|---|
-| 单句英→中（短句） | **186 ms** |
+| 单句英→中（短句） | **186 ms**（2B） |
 | 单句英→中（20 词左右） | 295 ms |
 | 单句中→英 | 295 ms |
 | 同传 9 段（tests 内实测，含网络） | 平均 **241 ms**，最快 171 ms |

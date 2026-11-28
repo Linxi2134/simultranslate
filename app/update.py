@@ -1,0 +1,360 @@
+"""客户端自动更新：检查 GitHub Releases、下载、校验并生成替换脚本。
+
+设计目标
+--------
+- **只更新打包后的 EXE**（PyInstaller onedir）。源码运行时只提示新版本，不尝试
+  替换文件，避免破坏开发环境。
+- 检查走 GitHub Releases 的 ``latest`` 接口，只认资产名以 ``-win64.zip`` 结尾的
+  发布包；下载走 HTTPS，解压时拒绝 ``..`` / 绝对路径，防止 zip slip。
+- 替换由临时 ``.bat`` 完成：它等待 ``SimulTranslate.exe`` 退出后 robocopy 覆盖，
+  再重新启动程序；模型目录（%LOCALAPPDATA%）不受影响。
+- 检查结果缓存 6 小时（可在界面手动强制刷新），避免触发 GitHub 未认证 API 限流。
+
+对外接口::
+
+    info = check_for_update()
+    if info:
+        prepare_and_launch_update(info, progress=print)
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+import zipfile
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Callable
+
+from app.config import CONFIG_DIR, VERSION
+
+GITHUB_REPO = "Linxi2134/simultranslate"
+API_LATEST = os.environ.get(
+    "SIMULTRANS_UPDATE_API",
+    f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest",
+)
+CACHE_PATH = CONFIG_DIR / "update.json"
+CACHE_TTL_S = 6 * 3600
+USER_AGENT = f"SimulTranslate/{VERSION} (+https://github.com/{GITHUB_REPO})"
+
+__all__ = [
+    "ReleaseInfo",
+    "check_for_update",
+    "download_asset",
+    "extract_zip",
+    "install_update",
+    "is_frozen",
+    "is_newer",
+    "parse_version",
+    "write_updater_batch",
+]
+
+
+@dataclass(frozen=True)
+class ReleaseInfo:
+    version: str      # 去掉 v 的版本号，如 1.3.0
+    tag: str          # 原始 tag，如 v1.3.0
+    name: str
+    notes: str
+    asset_name: str
+    asset_url: str
+    asset_size: int
+    published_at: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# --------------------------------------------------------------------------
+# 版本 / 平台
+# --------------------------------------------------------------------------
+def parse_version(text: str) -> tuple[int, int, int]:
+    """把 ``v1.3.0`` / ``1.3.0`` / ``1.3`` 解析成可比较的元组。"""
+    m = re.search(r"(\d+)(?:\.(\d+))?(?:\.(\d+))?", text or "")
+    if not m:
+        return (0, 0, 0)
+    return tuple(int(x or 0) for x in m.groups())  # type: ignore[return-value]
+
+
+def is_newer(remote: str, current: str = VERSION) -> bool:
+    return parse_version(remote) > parse_version(current)
+
+
+def is_frozen() -> bool:
+    """是否是 PyInstaller 打包后的程序。"""
+    return bool(getattr(sys, "frozen", False))
+
+
+# --------------------------------------------------------------------------
+# 检查更新
+# --------------------------------------------------------------------------
+def _get_json(url: str, timeout: float) -> dict:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": USER_AGENT,
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+
+def _pick_asset(release: dict) -> tuple[str, str, int] | None:
+    """从发布资产里挑 Windows 完整包，返回 (name, url, size)。"""
+    for asset in release.get("assets") or []:
+        name = str(asset.get("name") or "")
+        url = str(asset.get("browser_download_url") or "")
+        low = name.lower()
+        if not low.endswith("-win64.zip"):
+            continue
+        if not low.startswith("simultranslate-"):
+            continue
+        if not url.startswith(("https://", "http://")):
+            continue
+        return name, url, int(asset.get("size") or 0)
+    return None
+
+
+def _release_from_dict(data: dict) -> ReleaseInfo | None:
+    if not data:
+        return None
+    try:
+        return ReleaseInfo(
+            version=str(data["version"]),
+            tag=str(data["tag"]),
+            name=str(data.get("name") or data.get("tag") or ""),
+            notes=str(data.get("notes") or ""),
+            asset_name=str(data["asset_name"]),
+            asset_url=str(data["asset_url"]),
+            asset_size=int(data.get("asset_size") or 0),
+            published_at=str(data.get("published_at") or ""),
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _read_cache(cache_path: Path) -> tuple[float, ReleaseInfo | None] | None:
+    try:
+        data = json.loads(cache_path.read_text(encoding="utf-8"))
+        return float(data.get("checked_at", 0)), _release_from_dict(data.get("release") or {})
+    except Exception:  # noqa: BLE001 - 缓存损坏按未缓存处理
+        return None
+
+
+def _write_cache(cache_path: Path, info: ReleaseInfo | None) -> None:
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"checked_at": time.time(), "release": info.to_dict() if info else None}
+        cache_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:  # noqa: BLE001 - 缓存写失败不影响更新流程
+        pass
+
+
+def check_for_update(
+    *,
+    api_url: str = API_LATEST,
+    timeout: float = 12.0,
+    use_cache: bool = True,
+    cache_path: Path | None = None,
+    current_version: str = VERSION,
+) -> ReleaseInfo | None:
+    """返回比当前版本新的发布信息；已是最新或检查失败时返回 None（失败会抛出）。
+
+    ``use_cache=True`` 时 6 小时内复用上次结果；手动检查请传 ``False``。
+    """
+    cache_path = cache_path or CACHE_PATH
+    if use_cache:
+        cached = _read_cache(cache_path)
+        if cached is not None and time.time() - cached[0] < CACHE_TTL_S:
+            info = cached[1]
+            if info is None or is_newer(info.version, current_version):
+                return info
+            return None
+
+    release = _get_json(api_url, timeout)
+    if release.get("draft") or release.get("prerelease"):
+        return None
+    tag = str(release.get("tag_name") or "")
+    remote = tag.lstrip("vV")
+    asset = _pick_asset(release)
+    if not asset or not is_newer(remote, current_version):
+        _write_cache(cache_path, None)
+        return None
+    info = ReleaseInfo(
+        version=remote,
+        tag=tag,
+        name=str(release.get("name") or tag),
+        notes=str(release.get("body") or ""),
+        asset_name=asset[0],
+        asset_url=asset[1],
+        asset_size=asset[2],
+        published_at=str(release.get("published_at") or ""),
+    )
+    _write_cache(cache_path, info)
+    return info
+
+
+# --------------------------------------------------------------------------
+# 下载 / 解压
+# --------------------------------------------------------------------------
+def download_asset(
+    info: ReleaseInfo,
+    dest: Path,
+    progress: Callable[[int], None] | None = None,
+    timeout: float = 120.0,
+) -> Path:
+    """下载发布包到 ``dest``，``progress`` 收到 0~100 的整数百分比。"""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    req = urllib.request.Request(info.asset_url, headers={"User-Agent": USER_AGENT})
+    total = int(info.asset_size or 0)
+    done = 0
+    last_pct = -1
+    with urllib.request.urlopen(req, timeout=timeout) as resp, open(dest, "wb") as fh:
+        total = total or int(resp.headers.get("Content-Length") or 0)
+        while True:
+            chunk = resp.read(256 * 1024)
+            if not chunk:
+                break
+            fh.write(chunk)
+            done += len(chunk)
+            if progress is not None and total > 0:
+                pct = min(99, int(done * 100 / total))
+                if pct != last_pct:
+                    last_pct = pct
+                    progress(pct)
+    if done <= 0:
+        raise RuntimeError("更新包下载为空")
+    if total and done < total:
+        raise RuntimeError(f"更新包下载不完整（{done}/{total} 字节）")
+    if progress is not None:
+        progress(100)
+    return dest
+
+
+def extract_zip(zip_path: Path, dest_dir: Path) -> Path:
+    """安全解压并返回包含 ``SimulTranslate.exe`` 的目录。"""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(zip_path) as zf:
+        bad = zf.testzip()
+        if bad:
+            raise RuntimeError(f"更新包损坏：{bad}")
+        for name in zf.namelist():
+            p = Path(name)
+            if p.is_absolute() or ".." in p.parts:
+                raise RuntimeError(f"更新包包含非法路径：{name}")
+        zf.extractall(dest_dir)
+    roots = list(dest_dir.glob("SimulTranslate/SimulTranslate.exe"))
+    if not roots:
+        roots = list(dest_dir.rglob("SimulTranslate.exe"))
+    if not roots:
+        raise RuntimeError("更新包中找不到 SimulTranslate.exe")
+    return roots[0].parent
+
+
+# --------------------------------------------------------------------------
+# 替换脚本
+# --------------------------------------------------------------------------
+_UPDATER_BAT = r"""@echo off
+setlocal
+set "SRC=%~1"
+set "DST=%~2"
+set "EXE=%~3"
+set "RELAUNCH=%~4"
+set "CLEAN=%~5"
+set "LOG=%TEMP%\SimulTranslate-update.log"
+echo [%date% %time%] updater start >>"%LOG%" 2>&1
+:wait
+tasklist /FI "IMAGENAME eq %~nx3" 2>nul | find /I "%~nx3" >nul
+if not errorlevel 1 (
+  timeout /t 1 /nobreak >nul
+  goto wait
+)
+echo [%date% %time%] copying %SRC% -^> %DST% >>"%LOG%" 2>&1
+robocopy "%SRC%" "%DST%" /E /NFL /NDL /NJH /NJS /R:2 /W:2 >>"%LOG%" 2>&1
+echo [%date% %time%] robocopy exit=%errorlevel% >>"%LOG%" 2>&1
+if "%RELAUNCH%"=="1" (
+  cd /d "%DST%"
+  start "" "%EXE%"
+)
+if not "%CLEAN%"=="" rmdir /s /q "%CLEAN%" 2>nul
+del "%~f0"
+"""
+
+
+def write_updater_batch() -> Path:
+    """把替换脚本写到临时目录（纯 ASCII，避免中文路径编码问题）。"""
+    fd, name = tempfile.mkstemp(prefix="SimulTranslate-update-", suffix=".bat")
+    os.close(fd)
+    path = Path(name)
+    path.write_text(_UPDATER_BAT, encoding="ascii", errors="replace")
+    return path
+
+
+def _launch_batch(batch: Path, args: list[str]) -> None:
+    flags = 0
+    if os.name == "nt":
+        # 只隐藏窗口，不用 DETACHED_PROCESS：后者在无控制台的父进程里可能让
+        # cmd 直接退出，导致替换脚本从不执行。
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
+            subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+        )
+    subprocess.Popen(
+        ["cmd.exe", "/c", str(batch), *args],
+        close_fds=True,
+        creationflags=flags,
+    )
+
+
+def _ensure_writable(app_dir: Path) -> None:
+    """Windows 上 os.access(W_OK) 对目录不可靠，用真实写文件探测。"""
+    probe = app_dir / ".simul-update-write-test"
+    try:
+        probe.write_bytes(b"ok")
+        probe.unlink()
+    except OSError as exc:
+        raise RuntimeError(
+            f"程序目录不可写：{app_dir}（请放到用户目录，或以管理员运行）"
+        ) from exc
+
+
+def install_update(
+    info: ReleaseInfo,
+    *,
+    progress: Callable[[int], None] | None = None,
+    relaunch: bool = True,
+    app_dir: Path | None = None,
+    exe_path: Path | None = None,
+) -> Path:
+    """下载 + 解压 + 启动替换脚本；调用方随后应立即退出程序。
+
+    返回启动的 bat 路径（测试可传 ``relaunch=False`` 观察文件替换）。
+    """
+    if not is_frozen() and app_dir is None:
+        raise RuntimeError("源码运行模式不支持自动替换，请使用发布版 EXE")
+    exe = Path(exe_path) if exe_path is not None else Path(sys.executable)
+    app_dir = Path(app_dir) if app_dir is not None else exe.parent
+    _ensure_writable(app_dir)
+
+    temp_root = Path(tempfile.mkdtemp(prefix="SimulTranslate-update-"))
+    zip_path = temp_root / info.asset_name
+    download_asset(info, zip_path, progress=progress)
+    src = extract_zip(zip_path, temp_root / "extracted")
+    batch = write_updater_batch()
+    _launch_batch(
+        batch,
+        [
+            str(src),
+            str(app_dir),
+            str(exe),
+            "1" if relaunch else "0",
+            str(temp_root),
+        ],
+    )
+    return batch

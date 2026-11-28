@@ -1,0 +1,78 @@
+"""更新检查/下载的 Qt 封装：网络请求在后台线程，结果用信号回主线程。"""
+from __future__ import annotations
+
+import threading
+
+from PySide6.QtCore import QObject, Signal
+
+from app.update import ReleaseInfo, check_for_update, install_update
+
+
+class UpdateManager(QObject):
+    """只负责网络与安装，对话框由主窗口决定。"""
+
+    status = Signal(str)
+    updateAvailable = Signal(object)   # ReleaseInfo
+    upToDate = Signal()
+    failed = Signal(str)
+    progress = Signal(int)
+    installing = Signal(str)           # 更新脚本路径
+
+    def __init__(self, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._busy = False
+        self.manual = False
+
+    @property
+    def busy(self) -> bool:
+        return self._busy
+
+    def check(self, manual: bool = False) -> bool:
+        """开始检查；已有任务在跑时返回 False。"""
+        if self._busy:
+            return False
+        self._busy = True
+        self.manual = manual
+        self.status.emit("正在检查更新…")
+        threading.Thread(target=self._check_worker, name="update-check", daemon=True).start()
+        return True
+
+    def install(self, info: ReleaseInfo) -> bool:
+        if self._busy:
+            return False
+        self._busy = True
+        self.status.emit("正在下载更新…")
+        threading.Thread(
+            target=self._install_worker, args=(info,), name="update-install", daemon=True
+        ).start()
+        return True
+
+    # ------------------------------------------------------------------
+    def _check_worker(self) -> None:
+        try:
+            info = check_for_update(use_cache=not self.manual)
+        except Exception as exc:  # noqa: BLE001 - 网络错误统一报给 UI
+            self._busy = False
+            self.failed.emit(f"检查更新失败：{exc}")
+            return
+        self._busy = False
+        if info is None:
+            self.status.emit("已是最新版本")
+            self.upToDate.emit()
+        else:
+            self.status.emit(f"发现新版本 v{info.version}")
+            self.updateAvailable.emit(info)
+
+    def _install_worker(self, info: ReleaseInfo) -> None:
+        try:
+            batch = install_update(
+                info,
+                progress=self.progress.emit,
+                relaunch=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._busy = False
+            self.failed.emit(f"更新失败：{exc}")
+            return
+        self._busy = False
+        self.installing.emit(str(batch))

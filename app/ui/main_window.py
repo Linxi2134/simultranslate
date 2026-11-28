@@ -43,7 +43,9 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMessageBox,
     QPlainTextEdit,
+    QProgressDialog,
     QPushButton,
     QScrollArea,
     QSizeGrip,
@@ -67,6 +69,7 @@ from app.models import LiveConfig, ScreenConfig, ScreenRegion, TranslatedLine
 from app.ui import theme
 from app.ui.screen_panel import ScreenPanel
 from app.ui.subtitle_window import SubtitleWindow
+from app.update import is_frozen
 
 log = logging.getLogger("app.ui.main_window")
 
@@ -455,6 +458,7 @@ class MainWindow(QMainWindow):
             theme.apply(app, getattr(self.settings, "theme", None) or theme.DEFAULT_THEME)
 
         self._build_ui()
+        self._init_updater()
         self._populate_language_combos()
         self._init_tray()
         self.cb_ui_preset.currentIndexChanged.connect(self._on_ui_preset_changed)
@@ -802,11 +806,17 @@ class MainWindow(QMainWindow):
 
         grid.addWidget(_form_label("翻译引擎", src_card, 64), 4, 0)
         self.cb_live_mt = _ComboBox(src_card)
-        self.cb_live_mt.addItem("高质量：NLLB-600M（推荐，约 0.3s/句）", "quality")
+        self.cb_live_mt.addItem("高质量：NLLB-600M（本地推荐，约 0.3s/句）", "quality")
         self.cb_live_mt.addItem(
-            "在线：B站 Index-Translate-2B（需联网，质量更好）", "bili"
+            "在线·快：B站 Index-Translate-2B（约 0.2~0.4s）", "bili-2b"
         )
-        self.cb_live_mt.addItem("快速：Opus-MT（省 CPU，片段译文较粗）", "fast")
+        self.cb_live_mt.addItem(
+            "在线·均衡：B站 Index-Translate-9B（约 0.4~0.7s）", "bili-9b"
+        )
+        self.cb_live_mt.addItem(
+            "在线·预览：B站 Index-Translate-35B-A3B（较慢，质量最高）", "bili-35b"
+        )
+        self.cb_live_mt.addItem("快速：Opus-MT（本地，省 CPU，片段译文较粗）", "fast")
         grid.addWidget(self.cb_live_mt, 4, 1, 1, 2)
 
         self.cb_tts = QCheckBox("语音朗读译文（TTS，可选）", src_card)
@@ -920,8 +930,10 @@ class MainWindow(QMainWindow):
         grid.addWidget(self.cb_screen_tgt, 0, 1)
         grid.addWidget(_form_label("翻译引擎", region_card, 64), 1, 0)
         self.cb_screen_mt = _ComboBox(region_card)
-        self.cb_screen_mt.addItem("高质量：NLLB-600M（推荐）", "quality")
-        self.cb_screen_mt.addItem("在线：B站 Index-Translate-2B（需联网）", "bili")
+        self.cb_screen_mt.addItem("高质量：NLLB-600M（本地推荐）", "quality")
+        self.cb_screen_mt.addItem("在线·快：B站 Index-Translate-2B", "bili-2b")
+        self.cb_screen_mt.addItem("在线·均衡：B站 Index-Translate-9B", "bili-9b")
+        self.cb_screen_mt.addItem("在线·预览：B站 Index-Translate-35B-A3B", "bili-35b")
         self.cb_screen_mt.addItem("快速：Opus-MT（更省 CPU）", "fast")
         grid.addWidget(self.cb_screen_mt, 1, 1)
         grid.addWidget(_form_label("刷新间隔", region_card, 64), 2, 0)
@@ -1165,6 +1177,40 @@ class MainWindow(QMainWindow):
         model_lay.addLayout(btn_row)
         lay.addWidget(model_card)
 
+        # ---- 关于与更新 ----
+        upd_card, upd_lay = _make_card(
+            "关于与更新", "从 GitHub Releases 检查新版本；自动替换仅支持 EXE 版。"
+        )
+        upd_row = QHBoxLayout()
+        self.lbl_current_version = QLabel(f"当前版本 v{VERSION}", upd_card)
+        self.lbl_current_version.setObjectName("Muted")
+        upd_row.addWidget(self.lbl_current_version)
+        upd_row.addStretch(1)
+        self.btn_check_update = QPushButton("检查更新", upd_card)
+        self.btn_check_update.setObjectName("GhostBtn")
+        self.btn_check_update.clicked.connect(self._check_update)
+        upd_row.addWidget(self.btn_check_update)
+        self.btn_release_page = QPushButton("打开发布页", upd_card)
+        self.btn_release_page.setObjectName("LinkBtn")
+        self.btn_release_page.clicked.connect(
+            lambda: QDesktopServices.openUrl(
+                QUrl("https://github.com/Linxi2134/simultranslate/releases")
+            )
+        )
+        upd_row.addWidget(self.btn_release_page)
+        upd_lay.addLayout(upd_row)
+
+        upd_sub = QHBoxLayout()
+        self.cb_auto_update = QCheckBox("启动时自动检查更新", upd_card)
+        self.cb_auto_update.setToolTip("仅检查版本，不会自动下载；发现新版本后询问")
+        upd_sub.addWidget(self.cb_auto_update)
+        self.update_status = QLabel("", upd_card)
+        self.update_status.setObjectName("Hint")
+        self.update_status.setWordWrap(True)
+        upd_sub.addWidget(self.update_status, 1)
+        upd_lay.addLayout(upd_sub)
+        lay.addWidget(upd_card)
+
         foot = QHBoxLayout()
         self.settings_hint = QLabel("", page)
         self.settings_hint.setObjectName("Hint")
@@ -1286,6 +1332,129 @@ class MainWindow(QMainWindow):
     # ==================================================================
     # 公共 API
     # ==================================================================
+    # ==================================================================
+    # 更新
+    # ==================================================================
+    def _init_updater(self) -> None:
+        from app.ui.update_manager import UpdateManager
+
+        self._update_progress: QProgressDialog | None = None
+        self.updater = UpdateManager(self)
+        self.updater.status.connect(self._on_update_status)
+        self.updater.updateAvailable.connect(self._on_update_available)
+        self.updater.upToDate.connect(self._on_up_to_date)
+        self.updater.failed.connect(self._on_update_failed)
+        self.updater.progress.connect(self._on_update_progress)
+        self.updater.installing.connect(self._on_update_ready)
+        QTimer.singleShot(2600, self._auto_check_update)
+
+    def _auto_check_update(self) -> None:
+        if not is_frozen() or not getattr(self.settings, "auto_update", True):
+            return
+        updater = getattr(self, "updater", None)
+        if updater is not None and hasattr(self, "update_status"):
+            updater.check(manual=False)
+
+    def _check_update(self) -> None:
+        updater = getattr(self, "updater", None)
+        if updater is None:
+            return
+        if updater.busy:
+            return
+        self.btn_check_update.setEnabled(False)
+        self.update_status.setText("正在检查更新…")
+        updater.check(manual=True)
+        QTimer.singleShot(1500, lambda: self.btn_check_update.setEnabled(True))
+
+    def _on_update_status(self, message: str) -> None:
+        if hasattr(self, "update_status"):
+            self.update_status.setText(message)
+        self.btn_check_update.setEnabled(True)
+        self.log(f"更新：{message}")
+
+    def _on_up_to_date(self) -> None:
+        self.btn_check_update.setEnabled(True)
+        if getattr(getattr(self, "updater", None), "manual", False):
+            QMessageBox.information(
+                self, "检查更新", f"当前已是最新版本 v{VERSION}。"
+            )
+
+    def _on_update_failed(self, message: str) -> None:
+        self.btn_check_update.setEnabled(True)
+        self._close_update_progress()
+        self.log(f"更新：{message}")
+        if getattr(getattr(self, "updater", None), "manual", False):
+            QMessageBox.warning(self, "更新", message)
+
+    def _on_update_available(self, info) -> None:
+        self.btn_check_update.setEnabled(True)
+        if not is_frozen():
+            QMessageBox.information(
+                self,
+                "发现新版本",
+                f"发现新版本 v{info.version}（当前 v{VERSION}）。\n\n"
+                "源码运行模式不支持自动替换，请到发布页下载新版 EXE。",
+            )
+            QDesktopServices.openUrl(
+                QUrl("https://github.com/Linxi2134/simultranslate/releases")
+            )
+            return
+        box = QMessageBox(self)
+        box.setWindowTitle("发现新版本")
+        box.setText(f"发现新版本 v{info.version}（当前 v{VERSION}）")
+        notes = (info.notes or "").strip()
+        if notes:
+            box.setInformativeText(notes[:1600] + ("…" if len(notes) > 1600 else ""))
+        box.setDetailedText(notes)
+        yes = box.addButton("下载并安装", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("稍后", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() is yes:
+            self._start_update_install(info)
+
+    def _start_update_install(self, info) -> None:
+        if getattr(getattr(self, "updater", None), "busy", False):
+            return
+        dlg = QProgressDialog("正在下载更新…", "", 0, 100, self)
+        dlg.setWindowTitle("自动更新")
+        dlg.setCancelButton(None)
+        dlg.setWindowModality(Qt.WindowModality.WindowModal)
+        dlg.setMinimumDuration(0)
+        dlg.setAutoClose(False)
+        dlg.setAutoReset(False)
+        dlg.setValue(0)
+        self._update_progress = dlg
+        self.btn_check_update.setEnabled(False)
+        self.updater.install(info)
+
+    def _on_update_progress(self, value: int) -> None:
+        dlg = self._update_progress
+        if dlg is not None:
+            dlg.setValue(max(0, min(100, int(value))))
+            dlg.setLabelText(f"正在下载更新… {int(value)}%")
+
+    def _on_update_ready(self, batch: str) -> None:
+        self._close_update_progress()
+        self.log(f"更新包已下载，替换脚本：{batch}")
+        try:
+            self._save_settings()
+        except Exception:  # noqa: BLE001
+            pass
+        QMessageBox.information(
+            self,
+            "更新已就绪",
+            "新版本已下载。程序现在退出，随后会自动替换文件并重新启动。\n"
+            "（模型与配置保存在 %LOCALAPPDATA% / %APPDATA%，不会丢失）",
+        )
+        QApplication.instance().quit()
+
+    def _close_update_progress(self) -> None:
+        dlg = self._update_progress
+        self._update_progress = None
+        if dlg is not None:
+            dlg.close()
+            dlg.deleteLater()
+
     def log(self, msg: str) -> None:
         text = f"[{time.strftime('%H:%M:%S')}] {msg}"
         log.info(msg)
@@ -1300,7 +1469,7 @@ class MainWindow(QMainWindow):
         self._model_state = dict(status or {})
         bili_selected = any(
             (combo := getattr(self, name, None)) is not None
-            and combo.currentData() == "bili"
+            and str(combo.currentData() or "").startswith("bili")
             for name in ("cb_live_mt", "cb_screen_mt")
         )
         for key, name in MODEL_LABELS:
@@ -1357,14 +1526,26 @@ class MainWindow(QMainWindow):
         self.cb_screen_cover.setChecked(bool(s.screen.cover))
         self.cb_screen_orig.setChecked(bool(s.screen.show_original))
 
-        # 翻译引擎
-        self._select_data(self.cb_live_mt, getattr(s, "live_mt_mode", "quality"))
-        self._select_data(self.cb_screen_mt, getattr(s, "screen_mt_mode", "quality"))
+        # 翻译引擎（旧配置的 "bili" 迁移到 2B）
+        live_mode = {"bili": "bili-2b"}.get(
+            getattr(s, "live_mt_mode", "quality"), getattr(s, "live_mt_mode", "quality")
+        )
+        screen_mode = {"bili": "bili-2b"}.get(
+            getattr(s, "screen_mt_mode", "quality"), getattr(s, "screen_mt_mode", "quality")
+        )
+        self._select_data(self.cb_live_mt, live_mode)
+        self._select_data(self.cb_screen_mt, screen_mode)
 
         # 界面预设
         self.cb_ui_preset.blockSignals(True)
         self._select_data(self.cb_ui_preset, getattr(s, "ui_preset", "standard"))
         self.cb_ui_preset.blockSignals(False)
+
+        # 自动更新
+        if hasattr(self, "cb_auto_update"):
+            self.cb_auto_update.blockSignals(True)
+            self.cb_auto_update.setChecked(bool(getattr(s, "auto_update", True)))
+            self.cb_auto_update.blockSignals(False)
 
         # 字幕
         sub = s.subtitle
@@ -2041,6 +2222,7 @@ class MainWindow(QMainWindow):
         s.subtitle.idle_hide_s = float(self.sb_sub_idle.value())
         s.subtitle.show_original = self.cb_sub_orig.isChecked()
         s.ui_preset = self.cb_ui_preset.currentData() or "standard"
+        s.auto_update = bool(self.cb_auto_update.isChecked())
         s.theme = (
             self.cb_theme.currentData() if getattr(self, "cb_theme", None) else None
         ) or s.theme

@@ -22,9 +22,17 @@ from app.engine.mt_fast import FastTranslator, MODEL_DIRS
 
 log = logging.getLogger(__name__)
 
-__all__ = ["HybridTranslator", "SUPPORTED_MODES"]
+__all__ = ["HybridTranslator", "SUPPORTED_MODES", "BILI_MODELS"]
 
-SUPPORTED_MODES = ("fast", "quality", "bili")
+#: B站在线引擎的三种规模（2B 快 / 9B 均衡 / 35B-A3B 预览）
+BILI_MODELS: dict[str, str] = {
+    "bili": "Index-Translate-2B",       # 兼容旧配置
+    "bili-2b": "Index-Translate-2B",
+    "bili-9b": "Index-Translate-9B",
+    "bili-35b": "Index-Translate-35B-A3B",
+}
+
+SUPPORTED_MODES = ("fast", "quality", *BILI_MODELS)
 
 _DEGENERATE = re.compile(r"(.{2,6})\1{2,}")
 
@@ -63,7 +71,9 @@ class HybridTranslator:
             if self.mode == "fast"
             else None
         )
-        self.bili = BiliTranslator() if self.mode == "bili" else None
+        self.bili = (
+            BiliTranslator(model=BILI_MODELS[self.mode]) if self.mode in BILI_MODELS else None
+        )
         self.nllb = NllbTranslator(
             model_dir=models_dir / "nllb-200-distilled-600M-ct2-int8"
             if models_dir
@@ -81,7 +91,7 @@ class HybridTranslator:
     # ------------------------------------------------------------------ 状态
     @property
     def models_present(self) -> bool:
-        if self.mode == "bili":
+        if self.bili is not None:
             return True
         return bool(self.fast and self.fast.models_present) or self.nllb.models_present
 
@@ -97,7 +107,7 @@ class HybridTranslator:
         with self._lock:
             if self._bili_loaded or self._fast_loaded or self._nllb_loaded:
                 return
-            if self.mode == "bili":
+            if self.bili is not None:
                 self.bili.load()
                 self._bili_loaded = True
                 log.info("在线翻译引擎已就绪（%s）", self.bili.model)
@@ -126,7 +136,7 @@ class HybridTranslator:
 
     def warmup(self) -> None:
         self.load()
-        if self.mode == "bili":
+        if self.bili is not None:
             return
         try:
             if self._fast_loaded:

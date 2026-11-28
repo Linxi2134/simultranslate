@@ -104,6 +104,20 @@ class BiliMtTest(unittest.TestCase):
         self.assertTrue(h.models_present)
         self.assertEqual(h.translate("abc", "en", "zh"), "ABC")
 
+    def test_06_model_tiers(self) -> None:
+        expect = {
+            "bili": "Index-Translate-2B",
+            "bili-2b": "Index-Translate-2B",
+            "bili-9b": "Index-Translate-9B",
+            "bili-35b": "Index-Translate-35B-A3B",
+        }
+        for mode, model in expect.items():
+            h = HybridTranslator(mode=mode)
+            self.assertIsNotNone(h.bili)
+            self.assertEqual(h.bili.model, model)
+            h.load()
+            self.assertEqual(h.engine_name, f"{model} (online)")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

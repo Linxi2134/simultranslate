@@ -210,5 +210,7 @@ class ScreenController(QObject):
 23. **界面预设**：config.UI_PRESETS 定义 standard/large/minimal/cinema 四套字号/透明度/宽度/原文开关；设置页切换后写回 AppSettings 并重新应用。
 24. **EXE 打包**：SimulTranslate.spec + 打包EXE.bat（PyInstaller onedir），只打包代码与 RapidOCR 模型，识别/翻译模型仍放 %LOCALAPPDATA%。
 25. **主题系统**：app/ui/theme.py 定义 dark/light/blue/white 四套 `Theme` 调色板，`build_qss(theme)` 生成全局 QSS；`theme.apply(app, key)` 同步模块级大写常量、刷新 QPalette/QSS，并通知 `on_changed` 回调；标题栏 4 个圆点与设置页 `cb_theme` 双向同步，主题存 `AppSettings.theme`。字幕窗/屏幕面板/框选遮罩在回调里重套内联样式。
-26. **B站 Index-Translate 在线引擎**：app/engine/mt_bili.py 封装官方 OpenAI 兼容接口（默认 Index-Translate-2B，可用 `SIMULTRANS_BILI_MODEL` 换 9B）；`HybridTranslator` 新增 `mode="bili"`，失败自动回退本地 NLLB，连续失败冷却 20s；UI 引擎项与底部「MT 在线」胶囊联动。
+26. **B站 Index-Translate 在线引擎**：app/engine/mt_bili.py 封装官方 OpenAI 兼容接口；`HybridTranslator` 支持 `bili-2b / bili-9b / bili-35b` 三档（`BILI_MODELS` 映射），失败自动回退本地 NLLB，连续失败冷却 20s；UI 引擎项与底部「MT 在线」胶囊联动。
 27. **主窗口视觉重构**：标题栏 Logo/主题点、左侧图标导航、页头 Eyebrow、卡片化分区、2×2 指标格、胶囊模型状态；`_set_theme()` 统一切换并刷新导航图标、表格行前景色与日志。
+28. **自动更新**：app/update.py 检查 GitHub Releases（6h 缓存、只认 `-win64.zip`、zip slip 校验、HTTPS 下载）；app/ui/update_manager.py 用后台线程发信号；下载完成后生成 `%TEMP%\SimulTranslate-update-*.bat`，等待 EXE 退出→robocopy 覆盖→自动重启。源码模式只提示不替换。
+29. **更新配置**：`AppSettings.auto_update` 控制启动检查；`MT_MODES` 统一同传/屏幕/命令行/配置校验的引擎取值。

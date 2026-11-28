@@ -22,7 +22,7 @@ _preload_thread: threading.Thread | None = None
 def get_translator(mode: str = "fast"):
     from app.engine.mt_hybrid import HybridTranslator
 
-    mode = mode if mode in ("fast", "quality", "bili") else "fast"
+    mode = mode if mode in ("fast", "quality", "bili", "bili-2b", "bili-9b", "bili-35b") else "fast"
     with _lock:
         tr = _translators.get(mode)
         if tr is None:

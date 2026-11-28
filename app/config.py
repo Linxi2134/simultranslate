@@ -13,12 +13,16 @@ from pathlib import Path
 
 APP_NAME = "SimulTranslate"
 APP_NAME_CN = "同传小译"
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 
 ASR_MODEL_NAME = "sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20"
 MT_MODEL_NAME = "nllb-200-distilled-600M-ct2-int8"
 TTS_MODEL_NAME = "vits-melo-tts-zh_en"
 FAST_MT_MODEL_NAMES = ("opus-mt-en-zh-ct2-int8", "opus-mt-zh-en-ct2-int8")
+
+#: 翻译引擎模式（同传/屏幕翻译共用）
+#: quality=NLLB 本地；fast=Opus 本地；bili* = B站在线（2B/9B/35B-A3B）
+MT_MODES = ("fast", "quality", "bili", "bili-2b", "bili-9b", "bili-35b")
 
 
 def _local_appdata() -> Path:
@@ -108,9 +112,10 @@ class AppSettings:
     subtitle: SubtitleSettings = field(default_factory=SubtitleSettings)
     screen: ScreenSettings = field(default_factory=ScreenSettings)
     hotkeys: HotkeySettings = field(default_factory=HotkeySettings)
-    live_mt_mode: str = "quality"   # quality | fast | bili（B站在线）
-    screen_mt_mode: str = "quality"  # quality | fast | bili（B站在线）
+    live_mt_mode: str = "quality"   # quality | fast | bili(-2b/-9b/-35b)
+    screen_mt_mode: str = "quality"  # quality | fast | bili(-2b/-9b/-35b)
     theme: str = "dark"             # dark | light | blue | white
+    auto_update: bool = True        # 启动时检查 GitHub Releases（仅 EXE）
     ui_preset: str = "standard"
     last_region: dict | None = None
 
@@ -145,13 +150,15 @@ class AppSettings:
         cfg.last_region = data.get("last_region")
         if data.get("theme") in ("dark", "light", "blue", "white"):
             cfg.theme = data["theme"]
+        if isinstance(data.get("auto_update"), bool):
+            cfg.auto_update = data["auto_update"]
         if data.get("ui_preset") in UI_PRESETS:
             cfg.ui_preset = data["ui_preset"]
         for key, attr in (("live_mt_mode", "live_mt_mode"), ("screen_mt_mode", "screen_mt_mode")):
-            if data.get(key) in ("fast", "quality", "bili"):
+            if data.get(key) in MT_MODES:
                 setattr(cfg, attr, data[key])
         # 兼容旧配置的单一 mt_mode
-        if data.get("mt_mode") in ("fast", "quality", "bili"):
+        if data.get("mt_mode") in MT_MODES:
             cfg.live_mt_mode = data["mt_mode"]
             cfg.screen_mt_mode = data["mt_mode"]
         return cfg
