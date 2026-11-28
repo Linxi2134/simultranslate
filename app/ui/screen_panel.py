@@ -14,6 +14,8 @@ Qt 逻辑坐标；``dpr=1.0`` 时二者相同。
 """
 from __future__ import annotations
 
+import weakref
+
 from PySide6.QtCore import QPoint, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QCursor, QFont, QGuiApplication, QMouseEvent, QScreen
 from PySide6.QtWidgets import (
@@ -55,18 +57,23 @@ class _LineRow(QFrame):
         self.dst_label = QLabel(self)
         self.dst_label.setTextFormat(Qt.TextFormat.PlainText)
         self.dst_label.setWordWrap(True)
-        self.dst_label.setStyleSheet(f"color: {theme.TEXT}; background: transparent;")
 
         self.src_label = QLabel(self)
         self.src_label.setTextFormat(Qt.TextFormat.PlainText)
         self.src_label.setWordWrap(True)
-        self.src_label.setStyleSheet(
-            f"color: {theme.MUTED}; background: transparent;"
-        )
 
         lay.addWidget(self.dst_label)
         lay.addWidget(self.src_label)
+        self.apply_theme()
         self.set_text(line)
+
+    def apply_theme(self) -> None:
+        """按当前主题重套译文 / 原文颜色。"""
+        self.dst_label.setStyleSheet(f"color: {theme.TEXT}; background: transparent;")
+        self.src_label.setStyleSheet(
+            f"color: {theme.MUTED}; background: transparent;"
+        )
+        self.update()
 
     def set_text(self, line: TranslatedLine) -> None:
         self._line = line
@@ -140,7 +147,11 @@ class ScreenPanel(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
 
         self._build_ui()
-        self._apply_visual()
+        self.apply_theme()
+
+        # 主题切换后立即重套配色并重绘（弱引用回调，避免监听器留住窗口）
+        self._theme_cb = self._make_theme_callback()
+        theme.on_changed(self._theme_cb)
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self) -> None:
@@ -161,9 +172,6 @@ class ScreenPanel(QWidget):
         header.setSpacing(6)
         self._title = QLabel("屏幕翻译", self._root)
         self._title.setObjectName("Muted")
-        self._title.setStyleSheet(
-            f"color: {theme.MUTED}; font-size: 9pt; font-weight: 600;"
-        )
         self._title.setToolTip("按住面板任意空白处拖动；双击恢复自动贴边；右键更多操作")
         header.addWidget(self._title)
         header.addStretch(1)
@@ -173,7 +181,6 @@ class ScreenPanel(QWidget):
         self._btn_original.setCheckable(True)
         self._btn_original.setChecked(False)
         self._btn_original.setFixedHeight(22)
-        self._btn_original.setStyleSheet("font-size: 8.5pt; padding: 2px 8px;")
         self._btn_original.setToolTip("显示/隐藏识别到的原文")
         self._btn_original.toggled.connect(self._on_toggle_original)
         header.addWidget(self._btn_original)
@@ -182,7 +189,6 @@ class ScreenPanel(QWidget):
         self._btn_close.setObjectName("WinBtn")
         self._btn_close.setToolTip("关闭面板")
         self._btn_close.setFixedSize(22, 22)
-        self._btn_close.setStyleSheet("font-size: 9pt;")
         self._btn_close.clicked.connect(self.close_panel)
         header.addWidget(self._btn_close)
         root_lay.addLayout(header)
@@ -203,28 +209,23 @@ class ScreenPanel(QWidget):
         root_lay.addWidget(self._scroll, 1)
 
         self._empty = QLabel("等待识别…", self._root)
-        self._empty.setStyleSheet(
-            f"color: {theme.MUTED}; font-size: 9pt; background: transparent;"
-        )
         self._empty.setAlignment(Qt.AlignmentFlag.AlignLeft)
         root_lay.addWidget(self._empty)
         self._empty.setVisible(True)
 
         self._status = QLabel("", self._root)
-        self._status.setStyleSheet(
-            f"color: {theme.WARNING}; font-size: 8.5pt; background: transparent;"
-        )
         root_lay.addWidget(self._status)
         self._status.setVisible(False)
 
     def _apply_visual(self) -> None:
+        """面板底与描边：普通模式用面板色 + 透明度，覆盖模式用不透明字幕底色。"""
         if self._cover:
-            bg = f"rgba(14, 17, 22, 0.985)"
-            border = "rgba(76, 141, 255, 0.55)"
+            bg = theme.rgba(theme.SUB_BG, 0.985)
+            border = theme.rgba(theme.PRIMARY, 0.55)
         else:
             a = _clamp(self._style_opacity, 0.2, 1.0)
-            bg = f"rgba(20, 24, 31, {a:.3f})"
-            border = "rgba(120, 138, 164, 0.30)"
+            bg = theme.rgba(theme.PANEL_BG, a)
+            border = theme.rgba(theme.SUB_BORDER, 0.35)
         self._root.setStyleSheet(
             f"""
             #PanelRoot {{
@@ -234,6 +235,66 @@ class ScreenPanel(QWidget):
             }}
             """
         )
+
+    def apply_theme(self) -> None:
+        """按当前主题重套面板底色、标题、空状态、状态文字、按钮与所有行。"""
+        self._apply_visual()
+        self._title.setStyleSheet(
+            f"color: {theme.MUTED}; font-size: 9pt; font-weight: 600;"
+            f" background: transparent;"
+        )
+        self._empty.setStyleSheet(
+            f"color: {theme.MUTED}; font-size: 9pt; background: transparent;"
+        )
+        self._status.setStyleSheet(
+            f"color: {theme.WARNING}; font-size: 8.5pt; background: transparent;"
+        )
+        self._btn_original.setStyleSheet(
+            "QPushButton {"
+            f" background: transparent; border: 1px solid {theme.BORDER_STRONG};"
+            f" border-radius: 7px; color: {theme.MUTED};"
+            " font-size: 8.5pt; padding: 2px 8px;"
+            "}"
+            "QPushButton:hover {"
+            f" color: {theme.TEXT}; border-color: {theme.PRIMARY};"
+            "}"
+            "QPushButton:checked {"
+            f" background: {theme.rgba(theme.PRIMARY, 0.16)};"
+            f" border-color: {theme.PRIMARY}; color: {theme.TEXT};"
+            "}"
+            "QPushButton:disabled {"
+            f" color: {theme.MUTED}; border-color: {theme.BORDER};"
+            "}"
+        )
+        self._btn_close.setStyleSheet(
+            "QPushButton {"
+            f" background: transparent; border: none; color: {theme.MUTED};"
+            " font-size: 9pt;"
+            "}"
+            "QPushButton:hover {"
+            f" background: {theme.rgba(theme.ERROR, 0.16)}; color: {theme.ERROR};"
+            "}"
+        )
+        for row in self._rows:
+            row.set_style(self._style_font, self._style_show_original and not self._cover)
+            row.apply_theme()
+        self.update()
+
+    def _make_theme_callback(self):
+        """构造 theme.on_changed 回调：弱引用自身，窗口销毁后自动摘除监听。"""
+        ref = weakref.ref(self)
+
+        def _on_theme_changed(_name: str) -> None:
+            win = ref()
+            if win is None:
+                theme.off_changed(_on_theme_changed)
+                return
+            try:
+                win.apply_theme()
+            except RuntimeError:  # 底层 C++ 对象已销毁：忽略
+                pass
+
+        return _on_theme_changed
 
     # ------------------------------------------------------------ 公共 API
     def set_lines(self, lines: list[TranslatedLine] | None) -> None:

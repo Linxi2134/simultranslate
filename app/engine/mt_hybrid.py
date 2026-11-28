@@ -1,7 +1,9 @@
-"""翻译门面：按模式在 Opus-MT（快）与 NLLB-600M（高质量）之间路由。
+"""翻译门面：在 Opus-MT（快）、NLLB-600M（高质量）与 B站在线之间路由。
 
 - ``mode="fast"``：中英方向走 Opus-MT（约 70~130ms），其它语言自动回退 NLLB。
 - ``mode="quality"``：全部走 NLLB-600M（约 400~600ms）。
+- ``mode="bili"``：走 B站 Index-Translate 在线接口（质量更好，需联网；失败自动
+  回退本地 NLLB）。
 - ``auto`` 源语言按文本检测后再选择引擎。
 
 pipeline 只依赖本类的 ``is_ready / load / warmup / translate / translate_many``。
@@ -15,13 +17,14 @@ from pathlib import Path
 
 from app.engine.lang import detect_lang_ext, normalize
 from app.engine.mt import Translator as NllbTranslator
+from app.engine.mt_bili import BiliTranslator
 from app.engine.mt_fast import FastTranslator, MODEL_DIRS
 
 log = logging.getLogger(__name__)
 
 __all__ = ["HybridTranslator", "SUPPORTED_MODES"]
 
-SUPPORTED_MODES = ("fast", "quality")
+SUPPORTED_MODES = ("fast", "quality", "bili")
 
 _DEGENERATE = re.compile(r"(.{2,6})\1{2,}")
 
@@ -60,6 +63,7 @@ class HybridTranslator:
             if self.mode == "fast"
             else None
         )
+        self.bili = BiliTranslator() if self.mode == "bili" else None
         self.nllb = NllbTranslator(
             model_dir=models_dir / "nllb-200-distilled-600M-ct2-int8"
             if models_dir
@@ -71,16 +75,19 @@ class HybridTranslator:
         self._lock = threading.RLock()
         self._nllb_loaded = False
         self._fast_loaded = False
+        self._bili_loaded = False
         self.fallback_reason = ""
 
     # ------------------------------------------------------------------ 状态
     @property
     def models_present(self) -> bool:
+        if self.mode == "bili":
+            return True
         return bool(self.fast and self.fast.models_present) or self.nllb.models_present
 
     @property
     def is_ready(self) -> bool:
-        return self._fast_loaded or self._nllb_loaded
+        return self._bili_loaded or self._fast_loaded or self._nllb_loaded
 
     def supports_fast(self, src_lang: str, tgt_lang: str) -> bool:
         return bool(self.fast and self.fast.supports(src_lang, tgt_lang))
@@ -88,7 +95,12 @@ class HybridTranslator:
     # ------------------------------------------------------------------ 加载
     def load(self) -> None:
         with self._lock:
-            if self._fast_loaded or self._nllb_loaded:
+            if self._bili_loaded or self._fast_loaded or self._nllb_loaded:
+                return
+            if self.mode == "bili":
+                self.bili.load()
+                self._bili_loaded = True
+                log.info("在线翻译引擎已就绪（%s）", self.bili.model)
                 return
             if self.mode == "fast" and self.fast is not None:
                 if self.fast.models_present:
@@ -114,6 +126,8 @@ class HybridTranslator:
 
     def warmup(self) -> None:
         self.load()
+        if self.mode == "bili":
+            return
         try:
             if self._fast_loaded:
                 self.fast.warmup()
@@ -126,8 +140,10 @@ class HybridTranslator:
         with self._lock:
             if self.fast is not None:
                 self.fast.close()
+            if self.bili is not None:
+                self.bili.close()
             self.nllb.close()
-            self._fast_loaded = self._nllb_loaded = False
+            self._fast_loaded = self._nllb_loaded = self._bili_loaded = False
 
     # ------------------------------------------------------------------ 翻译
     def translate(self, text: str, src_lang: str, tgt_lang: str) -> str:
@@ -138,6 +154,15 @@ class HybridTranslator:
         tgt = normalize(tgt_lang)
         if src == tgt:
             return text
+        if self._bili_loaded and self.bili is not None:
+            try:
+                return _fix_terms(self.bili.translate(text, src, tgt), text, tgt)
+            except Exception as exc:  # noqa: BLE001
+                self.fallback_reason = f"在线翻译失败，回退 NLLB：{exc}"
+                log.warning(self.fallback_reason)
+                if not self.nllb.models_present:
+                    raise
+                return _fix_terms(self._ensure_nllb().translate(text, src, tgt), text, tgt)
         if self._fast_loaded and self.fast is not None and self.fast.supports(src, tgt):
             try:
                 dst = self.fast.translate(text, src, tgt)
@@ -155,6 +180,19 @@ class HybridTranslator:
         texts = list(texts or [])
         if not texts:
             return []
+        if self._bili_loaded and self.bili is not None:
+            try:
+                out = self.bili.translate_many(texts, src_lang, tgt_lang)
+                return [_fix_terms(dst, src, normalize(tgt_lang)) for dst, src in zip(out, texts)]
+            except Exception as exc:  # noqa: BLE001
+                self.fallback_reason = f"在线翻译失败，回退 NLLB：{exc}"
+                log.warning(self.fallback_reason)
+                if not self.nllb.models_present:
+                    raise
+                return [
+                    _fix_terms(self._ensure_nllb().translate(t, src_lang, tgt_lang), t, normalize(tgt_lang))
+                    for t in texts
+                ]
         if self._fast_loaded and self.fast is not None:
             tgt = normalize(tgt_lang)
             srcs = [self._resolve_src(t, src_lang) for t in texts]
@@ -183,6 +221,8 @@ class HybridTranslator:
 
     @property
     def engine_name(self) -> str:
+        if self._bili_loaded:
+            return f"{self.bili.model} (online)"
         if self._fast_loaded:
             return "Opus-MT (fast)"
         if self._nllb_loaded:

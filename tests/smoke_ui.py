@@ -42,6 +42,11 @@ def _parse_args() -> argparse.Namespace:
         default=900,
         help="自动退出延时（毫秒）",
     )
+    ap.add_argument(
+        "--no-hotkeys",
+        action="store_true",
+        help="跳过全局热键注册（热键被其它实例占用时用）",
+    )
     return ap.parse_args()
 
 
@@ -201,7 +206,7 @@ def main() -> int:
     win.show()
     app.processEvents()
 
-    # ---- 全局热键：注册 + 日志（失败不崩溃） ----
+    # ---- 全局热键：注册 + 日志（失败不崩溃；--no-hotkeys 可跳过） ----
     hk = Hotkeys()
     hwnd = 0
     if not ARGS.offscreen:
@@ -209,18 +214,21 @@ def main() -> int:
             hwnd = int(win.winId())
         except Exception:  # noqa: BLE001
             hwnd = 0
-    try:
-        win.bind_hotkeys(hk)
-        ok = sum(1 for v in hk.registered.values() if v)
-        print(f"[热键] 注册 {ok}/{len(hk.registered)}：")
-        for action, label, spec, state in hk.describe():
-            print(f"        {'✓' if state else '✗'} {label:<12} {spec}")
-        if hk.errors:
-            print("[热键] 未注册原因：" + "；".join(hk.errors.values()))
-        if ok == 0:
-            FAILURES.append("热键一个都没注册成功")
-    except Exception as exc:  # noqa: BLE001
-        fail("热键注册", exc)
+    if ARGS.no_hotkeys:
+        print("[热键] 已跳过（--no-hotkeys）")
+    else:
+        try:
+            win.bind_hotkeys(hk)
+            ok = sum(1 for v in hk.registered.values() if v)
+            print(f"[热键] 注册 {ok}/{len(hk.registered)}：")
+            for action, label, spec, state in hk.describe():
+                print(f"        {'✓' if state else '✗'} {label:<12} {spec}")
+            if hk.errors:
+                print("[热键] 未注册原因：" + "；".join(hk.errors.values()))
+            if ok == 0:
+                FAILURES.append("热键一个都没注册成功")
+        except Exception as exc:  # noqa: BLE001
+            fail("热键注册", exc)
 
     # 逐页截图前的示例数据
     def feed_data() -> None:

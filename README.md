@@ -5,7 +5,7 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D4.svg)](#系统要求)
 [![Python](https://img.shields.io/badge/python-3.10--3.12-3776AB.svg)](#安装与启动)
 
-> 纯本地、CPU 推理的 Windows 桌面软件：**实时同声传译** + **屏幕小范围翻译**，全部使用 0.xB 级小模型，无需联网、无独显也能跑。
+> 纯本地、CPU 推理的 Windows 桌面软件：**实时同声传译** + **屏幕小范围翻译**，全部使用 0.xB 级小模型，无需联网、无独显也能跑。默认四套界面主题（深色 / 浅色 / 科技蓝 / 纯白蓝），可选 B站 Index-Translate 在线高精度引擎。
 
 GitHub: <https://github.com/Linxi2134/simultranslate>
 
@@ -17,7 +17,7 @@ GitHub: <https://github.com/Linxi2134/simultranslate>
 - 采集 **系统声音**（WASAPI loopback，会议 / 视频 / 网课都能译）或 **麦克风**
 - 真流式语音识别（sherpa-onnx Zipformer 中英双语，RTF≈0.06）
 - 局部一致性增量切分：连续讲话每 1.5~2.5 秒提交一段并立即翻译
-- **双翻译引擎可切换**：默认 NLLB-600M（片段约 0.3s/句，译准）；低配机器可选 Opus-MT（40~70ms/句，省 CPU，但片段译文更粗糙）
+- **三种翻译引擎可切换**：默认 NLLB-600M（片段约 0.3s/句，全离线）；低配机器可选 Opus-MT（40~70ms/句，省 CPU，但片段译文更粗糙）；也可选 **B站 Index-Translate-2B 在线接口**（约 0.2~0.5s/句，中文表达与整句质量更好，需联网）
 - **句末整句精修**：边说边出片段字幕，停顿后自动用完整句子重译并替换，明显减少「半句直译」错误；可在同传页关闭
 - 屏幕底部悬浮**双语字幕**：原文灰色、译文高亮；点击穿透、始终置顶、空闲淡出
 - 可选 **语音朗读**（MeloTTS 中英混读）
@@ -42,12 +42,50 @@ GitHub: <https://github.com/Linxi2134/simultranslate>
 ### 3. 其它
 - 全局热键：`Ctrl+Alt+S` 框选、`Ctrl+Alt+T` 立即翻译、`Ctrl+Alt+H` 字幕开关、`Ctrl+Alt+L` 同传开始/停止、`Ctrl+Alt+P` 面板开关、`Ctrl+Alt+Q` 退出
 - 主窗口：模型状态（含「快译」）、运行时长、已翻译句数、平均延迟、RTF、字幕表、日志、GPU 状态
+- **界面主题**：深色 / 浅色 / 科技蓝 / 纯白蓝 四套配色，标题栏圆点或设置页下拉即点即换，主窗口、字幕窗、屏幕面板、框选遮罩全部跟随
 - **界面预设**：设置页可一键切换「标准 / 大字幕 / 极简 / 影院」，调整字幕与面板字号、透明度、宽度
 - 启动时后台预热模型，第一次点「开始」几乎无等待
 - 配置持久化（`%APPDATA%\SimulTranslate\config.json`），最小化到托盘
-- 全部离线、模型本地、无隐私上传
+- 默认全部离线、模型本地、无隐私上传；只有手动选择「B站 Index-Translate」在线引擎时才会把文本发到网络
 
 ![字幕窗](docs/img/subtitle.png)
+
+### 界面主题
+
+标题栏右侧的 4 个小圆点，或「设置 → 外观 → 界面主题」下拉，可即时切换整套配色；主窗口、悬停卡片、字幕窗、屏幕面板、框选遮罩会一起换肤。
+
+| 主题 | 适用场景 |
+|---|---|
+| 深色（默认） | 夜间、全屏看视频/会议，不刺眼 |
+| 浅色 | 白天办公、明亮环境，接近系统设置风格 |
+| 科技蓝 | 深蓝底 + 青色高亮，偏「专业工具」观感 |
+| 纯白蓝 | 纯白卡片 + 亮蓝主色，最清爽 |
+
+![浅色主题](docs/img/theme_light.png)
+
+![科技蓝主题](docs/img/theme_blue.png)
+
+![纯白蓝主题](docs/img/theme_white.png)
+
+### 在线高精度引擎（可选）
+
+翻译引擎下拉里的「在线：B站 Index-Translate-2B」走 B站 Index 团队的免费 OpenAI 兼容接口（2026-09 开源，Apache-2.0）：
+
+- 中文表达、整句连贯性、社区用语明显好于 NLLB-600M，实测单句 **0.2~0.5s**
+- **需要联网**：只发送待翻译文本，不发送音频/截图；断网或接口异常会自动回退本地 NLLB（连续失败后冷却 20 秒，避免每句都等超时）
+- 默认不启用，介意的用户保持「高质量：NLLB」即可全离线
+- 想换更大的模型可设环境变量 `SIMULTRANS_BILI_MODEL=Index-Translate-9B`
+
+### 界面预设
+
+设置页「界面预设」提供 4 套排版，一键切换后仍可手动微调：
+
+| 预设 | 字幕字号 | 字幕宽度 | 原文 | 屏幕面板字号 |
+|---|---|---|---|---|
+| 标准 | 32 | 1100 | 显示 | 20 |
+| 大字幕 | 42 | 1320 | 显示 | 24 |
+| 极简 | 30 | 900 | 只显示译文 | 22 |
+| 影院 | 46 | 1480 | 只显示译文 | 20 |
 
 ## GPU 加速
 
@@ -74,6 +112,7 @@ GitHub: <https://github.com/Linxi2134/simultranslate>
 | 语音识别 | sherpa-onnx streaming Zipformer bilingual zh-en (int8) | ~0.1B | ~190 MB | 真流式，中英混合，内置端点检测 |
 | 翻译·默认 | NLLB-200-distilled-600M（CT2 int8） | **0.6B** | ~612 MB | 200 语种，同传片段约 0.3s/句 |
 | 翻译·快速（可选） | Opus-MT zh↔en（CTranslate2 int8） | **~0.08B** | 152 MB | 中英双向，40~70ms/句，省 CPU |
+| 翻译·在线（可选） | B站 Index-Translate-2B | 2B（云端） | 0 | 需联网，约 0.2~0.5s/句，质量更好 |
 | OCR | PP-OCRv4 mobile（RapidOCR）+ Windows OCR | ~10M | ~16 MB | 中英混排 / 英文保留空格 |
 | 语音合成 | MeloTTS vits-zh_en（可选） | ~0.05B | ~163 MB | 中英混读，RTF≈0.4 |
 
@@ -111,23 +150,12 @@ python -m venv .venv
 
 ### 直接运行 EXE（不需要 Python）
 
-1. 从 [Releases](https://github.com/Linxi2134/simultranslate/releases) 下载 `SimulTranslate-v1.1.0-win64.zip`
+1. 从 [Releases](https://github.com/Linxi2134/simultranslate/releases) 下载 `SimulTranslate-v1.2.0-win64.zip`
 2. 解压到任意目录，双击 `SimulTranslate.exe`
 3. 首次运行若没有模型，会自动提示；也可先运行仓库里的 `下载模型.bat`，或执行 `tools\fetch_models.py --all`
 
 EXE 只打包程序与 OCR 模型，不包含 1.1GB 翻译/识别模型（模型放在 `%LOCALAPPDATA%\SimulTranslate\models`，可复用）。
 自行打包：双击 `打包EXE.bat`，产物在 `dist\SimulTranslate\`。
-
-### 界面预设
-
-设置页「界面预设」提供 4 套排版，一键切换后仍可手动微调：
-
-| 预设 | 字幕字号 | 字幕宽度 | 原文 | 屏幕面板字号 |
-|---|---|---|---|---|
-| 标准 | 32 | 1100 | 显示 | 20 |
-| 大字幕 | 42 | 1320 | 显示 | 24 |
-| 极简 | 30 | 900 | 只显示译文 | 22 |
-| 影院 | 46 | 1480 | 只显示译文 | 20 |
 
 ### 命令行（调试/演示）
 ```bat
@@ -137,14 +165,14 @@ EXE 只打包程序与 OCR 模型，不包含 1.1GB 翻译/识别模型（模型
 .venv\Scripts\python.exe -X utf8 -m app.main --region 40,110,860,300 --screen --src en --tgt zh --hide-main
 .venv\Scripts\python.exe -X utf8 -m app.main --offscreen          :: 无界面自检
 ```
-`--mt-mode fast|quality` 可强制覆盖两个页面的翻译引擎。
+`--mt-mode fast|quality|bili` 可强制覆盖两个页面的翻译引擎。
 
 ## 使用
 
 ### 实时同传
 1. 「同传」页选择音源：**系统声音**（默认）或 **麦克风**
 2. 选择源语言（`自动检测` 可判中英）与目标语言
-3. 翻译引擎默认「高质量：NLLB」；CPU 较弱可选「快速：Opus-MT」（延迟 -0.25s，译文更粗）
+3. 翻译引擎默认「高质量：NLLB」；CPU 较弱可选「快速：Opus-MT」（延迟 -0.25s，译文更粗）；网络稳定且想要更好的中文表达可选「在线：B站 Index-Translate」（需联网）
 4. 点「开始同传」或按 `Ctrl+Alt+L`；底部出现双语字幕
 5. 需要语音朗读时勾选「语音朗读」
 6. 要调整字幕位置/大小：点「移动字幕」→ 按住拖动；**Ctrl+滚轮缩放字号**；拖右下角调宽度；双击恢复默认位置；再点一次「移动字幕」恢复点击穿透
@@ -170,6 +198,7 @@ EXE 只打包程序与 OCR 模型，不包含 1.1GB 翻译/识别模型（模型
 | 流式识别 RTF | **0.056** |
 | 翻译·默认（NLLB，同传片段） | 平均 **302 ms**，p95 401 ms |
 | 翻译·快速（Opus，可选） | p50 **38~51 ms**，p95 54~71 ms |
+| 翻译·在线（B站 2B，同传片段） | 平均 **241 ms**（实测 9 段；取决于网络） |
 | 端到端（提交→译文，默认） | 平均 **302 ms**；听感延迟约 **1.0~1.1 s** |
 | 听感延迟（快速模式） | 约 **0.8~0.9 s**（含 0.7s 端点判定） |
 | 屏幕翻译单次刷新 | 默认 **0.55~0.9 s** / 快速 **0.15~0.25 s** |
@@ -186,7 +215,7 @@ EXE 只打包程序与 OCR 模型，不包含 1.1GB 翻译/识别模型（模型
                                   局部一致性增量切分（10~12 字/片）
                                               │ 提交片段
                                               ▼
-                     HybridTranslator（默认 NLLB-600M；可选 Opus-MT 快速引擎）
+                     HybridTranslator（默认 NLLB-600M；可选 Opus-MT / B站在线，失败回退 NLLB）
                                               │
                         ┌─────────────────────┴──────────────┐
                         ▼                                    ▼
@@ -210,7 +239,8 @@ app/
     segmenter.py          增量切分（局部一致性）
     mt.py                 NLLB-600M 高质量翻译
     mt_fast.py            Opus-MT 快速翻译
-    mt_hybrid.py          翻译引擎路由（fast/quality + 语言回退）
+    mt_bili.py            B站 Index-Translate 在线翻译（可选，需联网）
+    mt_hybrid.py          翻译引擎路由（fast/quality/bili + 语言回退）
     model_cache.py        ASR/MT/OCR/TTS 单例与后台预热
     lang.py               语言码与自动检测
     tts.py                语音合成（可选）
@@ -219,7 +249,7 @@ app/
     live_pipeline.py      同传流水线
     screen_pipeline.py    屏幕翻译流水线（段落合并、去噪）
   controllers/            Qt 控制器
-  ui/                     主窗口、字幕窗、屏幕面板、框选、热键、主题
+  ui/                     主窗口、字幕窗、屏幕面板、框选、热键、主题（theme.py）
 tools/
   fetch_models.py         模型下载 / 校验（--all / --fast）
   fetch_fast_mt.py        只下载 Opus-MT
@@ -237,12 +267,14 @@ docs/                     架构、性能、模型踩坑、截图
 - OCR 对极小字号/艺术字仍有误差；Windows OCR 仅用于纯英文区域。
 - 朗读 RTF≈0.4，长段朗读会滞后于字幕。
 - 全局热键可能被其它软件占用（设置页可改键）。
+- B站在线引擎依赖网络与第三方接口，可能限流或变更；离线场景请用 NLLB/Opus。
 - 模型目录需保持 ASCII 路径（默认已是）。
 
 ## 开发自测
 ```bat
 .venv\Scripts\python.exe -X utf8 tests\test_mt.py           :: NLLB 质量/延迟
 .venv\Scripts\python.exe -X utf8 tests\test_mt_fast.py      :: Opus-MT 快速引擎
+.venv\Scripts\python.exe -X utf8 tests\test_mt_bili.py      :: B站在线引擎（本地假接口）
 .venv\Scripts\python.exe -X utf8 tests\test_asr.py          :: 流式识别
 .venv\Scripts\python.exe -X utf8 tests\test_segmenter.py    :: 切分策略
 .venv\Scripts\python.exe -X utf8 tests\test_audio.py        :: 采集（含 loopback）

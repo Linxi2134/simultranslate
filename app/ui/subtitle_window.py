@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import time
+import weakref
 from dataclasses import dataclass
 
 from PySide6.QtCore import (
@@ -72,20 +73,25 @@ class _LineItem(QWidget):
         self.src_label.setTextFormat(Qt.TextFormat.PlainText)
         self.src_label.setWordWrap(True)
         self.src_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
-        self.src_label.setStyleSheet(
-            f"color: {theme.MUTED}; background: transparent;"
-        )
 
         self.dst_label = QLabel(self)
         self.dst_label.setTextFormat(Qt.TextFormat.PlainText)
         self.dst_label.setWordWrap(True)
         self.dst_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
-        self.dst_label.setStyleSheet(f"color: {theme.TEXT}; background: transparent;")
 
         lay.addWidget(self.src_label)
         lay.addWidget(self.dst_label)
 
+        self.apply_theme()
         self.set_text(src, dst)
+
+    def apply_theme(self) -> None:
+        """按当前主题重套标签颜色（原文灰、译文主文字色）。"""
+        self.src_label.setStyleSheet(
+            f"color: {theme.MUTED}; background: transparent;"
+        )
+        self.dst_label.setStyleSheet(f"color: {theme.TEXT}; background: transparent;")
+        self.update()
 
     def set_text(self, src: str, dst: str) -> None:
         self.src_label.setText(src.strip())
@@ -161,6 +167,10 @@ class SubtitleWindow(QWidget):
 
         self._build_ui()
 
+        # 主题切换后立即重套内联颜色并重绘（弱引用回调，避免监听器留住窗口）
+        self._theme_cb = self._make_theme_callback()
+        theme.on_changed(self._theme_cb)
+
         self._idle_timer = QTimer(self)
         self._idle_timer.setSingleShot(True)
         self._idle_timer.timeout.connect(self._fade_out)
@@ -180,15 +190,6 @@ class SubtitleWindow(QWidget):
 
         self._card = QFrame(self)
         self._card.setObjectName("SubCard")
-        self._card.setStyleSheet(
-            f"""
-            #SubCard {{
-                background: rgba(10, 13, 18, 0.94);
-                border: 1px solid rgba(120, 138, 164, 0.28);
-                border-radius: 16px;
-            }}
-            """
-        )
         outer.addWidget(self._card)
 
         card_lay = QHBoxLayout(self._card)
@@ -197,10 +198,6 @@ class SubtitleWindow(QWidget):
 
         self._accent = QFrame(self._card)
         self._accent.setFixedWidth(3)
-        self._accent.setStyleSheet(
-            f"background: {theme.PRIMARY}; border-top-left-radius: 16px;"
-            f"border-bottom-left-radius: 16px;"
-        )
         card_lay.addWidget(self._accent)
 
         inner = QWidget(self._card)
@@ -217,9 +214,6 @@ class SubtitleWindow(QWidget):
         self._partial_label = QLabel(self)
         self._partial_label.setTextFormat(Qt.TextFormat.PlainText)
         self._partial_label.setWordWrap(True)
-        self._partial_label.setStyleSheet(
-            f"color: {theme.MUTED}; background: transparent;"
-        )
         pfont = QFont(theme.font_family())
         pfont.setPixelSize(16)
         pfont.setItalic(True)
@@ -228,13 +222,56 @@ class SubtitleWindow(QWidget):
         self._inner_lay.addWidget(self._partial_label)
 
         self._hint_label = QLabel("等待语音…", self)
-        self._hint_label.setStyleSheet(
-            f"color: {theme.MUTED}; background: transparent;"
-        )
         hfont = QFont(theme.font_family())
         hfont.setPixelSize(16)
         self._hint_label.setFont(hfont)
         self._inner_lay.addWidget(self._hint_label)
+
+        self.apply_theme()
+
+    # ---------------------------------------------------------------- 主题
+    def _card_qss(self) -> str:
+        """字幕卡样式：半透明底 + 主题描边（每次调用都读当前主题）。"""
+        return (
+            "#SubCard {\n"
+            f"    background: {theme.rgba(theme.SUB_BG, 0.955)};\n"
+            f"    border: 1px solid {theme.rgba(theme.SUB_BORDER, 0.45)};\n"
+            "    border-radius: 16px;\n"
+            "}\n"
+        )
+
+    def apply_theme(self) -> None:
+        """按当前主题重套卡片、左侧 accent、字幕行与 partial/hint 颜色。"""
+        self._card.setStyleSheet(self._card_qss())
+        self._accent.setStyleSheet(
+            f"background: {theme.PRIMARY}; border-top-left-radius: 16px;"
+            f"border-bottom-left-radius: 16px;"
+        )
+        self._partial_label.setStyleSheet(
+            f"color: {theme.MUTED}; background: transparent;"
+        )
+        self._hint_label.setStyleSheet(
+            f"color: {theme.MUTED}; background: transparent;"
+        )
+        for item in self._lines:
+            item.apply_theme()
+        self.update()
+
+    def _make_theme_callback(self):
+        """构造 theme.on_changed 回调：弱引用自身，窗口销毁后自动摘除监听。"""
+        ref = weakref.ref(self)
+
+        def _on_theme_changed(_name: str) -> None:
+            win = ref()
+            if win is None:
+                theme.off_changed(_on_theme_changed)
+                return
+            try:
+                win.apply_theme()
+            except RuntimeError:  # 底层 C++ 对象已销毁：忽略
+                pass
+
+        return _on_theme_changed
 
     # ------------------------------------------------------------ 公共 API
     def apply_style(

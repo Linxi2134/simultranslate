@@ -45,7 +45,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--src", default="", help="源语言代码（如 zh/en/auto）")
     p.add_argument("--tgt", default="", help="目标语言代码（如 zh/en/ja）")
     p.add_argument("--source", default="", help="音源：loopback / mic / file")
-    p.add_argument("--mt-mode", default="", choices=["", "fast", "quality"], help="翻译引擎")
+    p.add_argument("--mt-mode", default="", choices=["", "fast", "quality", "bili"], help="翻译引擎")
     p.add_argument("--hide-main", action="store_true", help="启动后隐藏主窗口（只留字幕/悬浮面板）")
     p.add_argument("--offscreen", action="store_true", help="无界面自检模式")
     return p.parse_args(argv)
@@ -62,7 +62,7 @@ class Application:
         from app.ui.main_window import MainWindow
         from app.ui.theme import apply as apply_theme
 
-        apply_theme(qapp)
+        apply_theme(qapp, self.settings.theme)
         self.live = LiveController()
         self.screen = ScreenController()
 

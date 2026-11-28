@@ -13,7 +13,7 @@ from pathlib import Path
 
 APP_NAME = "SimulTranslate"
 APP_NAME_CN = "同传小译"
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 ASR_MODEL_NAME = "sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20"
 MT_MODEL_NAME = "nllb-200-distilled-600M-ct2-int8"
@@ -108,8 +108,9 @@ class AppSettings:
     subtitle: SubtitleSettings = field(default_factory=SubtitleSettings)
     screen: ScreenSettings = field(default_factory=ScreenSettings)
     hotkeys: HotkeySettings = field(default_factory=HotkeySettings)
-    live_mt_mode: str = "quality"   # 同传：NLLB（质量优先，单句约 0.3s）
-    screen_mt_mode: str = "quality"  # 屏幕翻译：NLLB（质量优先）
+    live_mt_mode: str = "quality"   # quality | fast | bili（B站在线）
+    screen_mt_mode: str = "quality"  # quality | fast | bili（B站在线）
+    theme: str = "dark"             # dark | light | blue | white
     ui_preset: str = "standard"
     last_region: dict | None = None
 
@@ -142,13 +143,15 @@ class AppSettings:
                 if k in valid and v is not None:
                     setattr(sub, k, v)
         cfg.last_region = data.get("last_region")
+        if data.get("theme") in ("dark", "light", "blue", "white"):
+            cfg.theme = data["theme"]
         if data.get("ui_preset") in UI_PRESETS:
             cfg.ui_preset = data["ui_preset"]
         for key, attr in (("live_mt_mode", "live_mt_mode"), ("screen_mt_mode", "screen_mt_mode")):
-            if data.get(key) in ("fast", "quality"):
+            if data.get(key) in ("fast", "quality", "bili"):
                 setattr(cfg, attr, data[key])
         # 兼容旧配置的单一 mt_mode
-        if data.get("mt_mode") in ("fast", "quality"):
+        if data.get("mt_mode") in ("fast", "quality", "bili"):
             cfg.live_mt_mode = data["mt_mode"]
             cfg.screen_mt_mode = data["mt_mode"]
         return cfg

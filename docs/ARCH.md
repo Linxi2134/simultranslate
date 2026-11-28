@@ -166,7 +166,7 @@ class ScreenController(QObject):
     def update_region(self, region); def set_interval(self, s)
 ```
 ### app/ui/*
-- `MainWindow(live_controller, screen_controller, settings)`：主控制面板（深色）；内部创建字幕窗/悬浮面板并 `bind_controllers()`；信号 `start_live/stop_live/select_region/start_screen/stop_screen`；`bind_hotkeys(hotkeys)`；`set_model_status()`、`log()`、`set_region()`（默认自动开始屏幕翻译）。
+- `MainWindow(live_controller, screen_controller, settings)`：主控制面板（四套主题）；内部创建字幕窗/悬浮面板并 `bind_controllers()`；信号 `start_live/stop_live/select_region/start_screen/stop_screen`；`bind_hotkeys(hotkeys)`；`set_model_status()`、`log()`、`set_region()`（默认自动开始屏幕翻译）。
 - `SubtitleWindow`：`set_partial/add_line/clear/apply_style/toggle/show_/hide_/set_click_through`；无边框、置顶、点击穿透、双语、空闲淡出。
 - `ScreenPanel`：`set_lines/show_at_region/set_cover/set_style/close_panel`。
 - `RegionPicker`：`start()`，信号 `selected(ScreenRegion)` / `cancelled`。
@@ -191,13 +191,13 @@ class ScreenController(QObject):
 9. **屏幕翻译**：一次 OCR 的所有行用 `translate_many` 批量翻译；画面哈希不变时跳过 OCR/翻译。
 10. **日志/配置**：`%APPDATA%\SimulTranslate\logs\app.log`、`%APPDATA%\SimulTranslate\config.json`。
 
-11. **快速翻译引擎**：新增 pp/engine/mt_fast.py（Opus-MT zh↔en，CT2 int8，源端需补 </s>）与 pp/engine/mt_hybrid.py 路由（fast/quality + 非中英语言回退 NLLB）。同传与屏幕翻译默认均为 quality（NLLB），可在界面切换 fast（Opus-MT）。
-12. **模型单例缓存**：pp/engine/model_cache.py 统一管理 ASR/MT/OCR/TTS，同传与屏幕翻译共享实例；启动时后台 preload() 预热。
+11. **快速翻译引擎**：新增 app/engine/mt_fast.py（Opus-MT zh↔en，CT2 int8，源端需补 </s>）与 app/engine/mt_hybrid.py 路由（fast/quality + 非中英语言回退 NLLB）。同传与屏幕翻译默认均为 quality（NLLB），可在界面切换 fast（Opus-MT）。
+12. **模型单例缓存**：app/engine/model_cache.py 统一管理 ASR/MT/OCR/TTS，同传与屏幕翻译共享实例；启动时后台 preload() 预热。
 13. **端点判定**：StreamingASR(endpoint_rule1=1.6, endpoint_rule2=0.7, endpoint_rule3=12.0)，把「说完→出字幕」从 ~1.4s 压到 ~0.8s。
 14. **屏幕 OCR 双后端**：纯英文区域优先 Windows OCR（en-US，保留空格，~90ms），中文/混排用 RapidOCR；OcrEngine.last_backend 可查。OCR 结果先按段落合并（垂直相邻 + 水平重叠）再整段翻译，并过滤窗口控件符号等噪声。
 15. **UI 引擎选择**：同传页「翻译引擎」默认快速，屏幕页默认高质量；设置随 AppSettings.live_mt_mode / screen_mt_mode 持久化。
 
-16. **GPU**：pp/engine/gpu.py 探测 DirectML/CUDA。AMD/Intel 下 OCR 走 DirectML（RapidOCR det_use_dml/rec_use_dml，实测 156→90ms）；CTranslate2/sherpa-onnx 无 AMD 后端，翻译/识别保持 CPU；NVIDIA 平台自动 device=cuda / provider=cuda。SIMULTRANS_GPU=0 可关闭。
+16. **GPU**：app/engine/gpu.py 探测 DirectML/CUDA。AMD/Intel 下 OCR 走 DirectML（RapidOCR det_use_dml/rec_use_dml，实测 156→90ms）；CTranslate2/sherpa-onnx 无 AMD 后端，翻译/识别保持 CPU；NVIDIA 平台自动 device=cuda / provider=cuda。SIMULTRANS_GPU=0 可关闭。
 17. **屏幕 OCR 自适应**：纯英文区域第一次走 Windows OCR，之后直接走 Windows OCR（稳定后约 12ms/帧），中文/混排走 RapidOCR+DirectML。
 
 18. **面板拖动/位置记忆**：ScreenPanel 支持普通/覆盖两种模式按住拖动、双击复位、右键菜单；moved/geometryChanged 信号同步到 MainWindow，位置存 ScreenSettings.panel_pos。
@@ -206,7 +206,9 @@ class ScreenController(QObject):
 20. **字幕窗拖动/缩放**：SubtitleWindow 在关闭点击穿透后可拖动（双击复位、右下角调宽度、Ctrl+滚轮调字号）；位置/宽度/字号存入 SubtitleSettings，position=custom 时按保存坐标摆放。主界面「移动字幕」按钮切换点击穿透。
 21. **屏幕面板缩放**：ScreenPanel 右下角拖拽改宽高（manual_size），Ctrl+滚轮调字号；尺寸/位置/字号分别存 ScreenSettings.panel_size / panel_pos / font_size。
 
-22. **句末整句精修**：LivePipeline 按 utterance 累积已提交片段；endpoint 时把整句放入同一 MT 队列（标记 -2），在片段译文之后输出 
-efined(utt_id, seg_ids, src, dst, latency)；UI 用整句译文替换对应片段行/字幕。LiveConfig.refine 可关闭。
+22. **句末整句精修**：LivePipeline 按 utterance 累积已提交片段；endpoint 时把整句放入同一 MT 队列（标记 -2），在片段译文之后输出 `refined(utt_id, seg_ids, src, dst, latency)`；UI 用整句译文替换对应片段行/字幕。LiveConfig.refine 可关闭。
 23. **界面预设**：config.UI_PRESETS 定义 standard/large/minimal/cinema 四套字号/透明度/宽度/原文开关；设置页切换后写回 AppSettings 并重新应用。
 24. **EXE 打包**：SimulTranslate.spec + 打包EXE.bat（PyInstaller onedir），只打包代码与 RapidOCR 模型，识别/翻译模型仍放 %LOCALAPPDATA%。
+25. **主题系统**：app/ui/theme.py 定义 dark/light/blue/white 四套 `Theme` 调色板，`build_qss(theme)` 生成全局 QSS；`theme.apply(app, key)` 同步模块级大写常量、刷新 QPalette/QSS，并通知 `on_changed` 回调；标题栏 4 个圆点与设置页 `cb_theme` 双向同步，主题存 `AppSettings.theme`。字幕窗/屏幕面板/框选遮罩在回调里重套内联样式。
+26. **B站 Index-Translate 在线引擎**：app/engine/mt_bili.py 封装官方 OpenAI 兼容接口（默认 Index-Translate-2B，可用 `SIMULTRANS_BILI_MODEL` 换 9B）；`HybridTranslator` 新增 `mode="bili"`，失败自动回退本地 NLLB，连续失败冷却 20s；UI 引擎项与底部「MT 在线」胶囊联动。
+27. **主窗口视觉重构**：标题栏 Logo/主题点、左侧图标导航、页头 Eyebrow、卡片化分区、2×2 指标格、胶囊模型状态；`_set_theme()` 统一切换并刷新导航图标、表格行前景色与日志。

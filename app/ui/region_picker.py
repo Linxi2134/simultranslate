@@ -27,12 +27,44 @@ from PySide6.QtWidgets import QWidget
 
 from app.engine.screen import region_from_logical_rect, screen_scale
 from app.models import ScreenRegion
+from app.ui import theme
 
 __all__ = ["RegionPicker", "pick", "MIN_SELECTION"]
 
 MIN_SELECTION = 8  # 逻辑像素；小于这个尺寸视为误触，直接取消
-_ACCENT = QColor(72, 190, 255)
-_MASK = QColor(8, 10, 14, 110)
+
+
+# 配色一律在绘制时按当前主题取，重新打开框选即用新主题色（框选是短时操作，
+# 覆盖层存活期间不强制跟随切换）。
+def _accent() -> QColor:
+    """选区描边 / 尺寸标签文字：主题主色。"""
+    return theme.qcolor("primary")
+
+
+def _mask() -> QColor:
+    """遮罩浓度：深色主题更浓，浅色主题更淡。"""
+    if theme.theme().dark:
+        return theme.qcolor("#04080e", 130 / 255)
+    return theme.qcolor("#0f172a", 95 / 255)
+
+
+def _badge_bg() -> QColor:
+    """尺寸标签底色（主题面板色，高不透明度保证可读）。"""
+    return theme.qcolor(theme.PANEL_BG, 0.90)
+
+
+def _hint_bg() -> QColor:
+    """顶部提示条底色。"""
+    return theme.qcolor(theme.PANEL_BG, 0.84)
+
+
+def _hint_text() -> QColor:
+    return theme.qcolor("text")
+
+
+def _outline() -> QColor:
+    """选区外侧压暗描边（深浅主题都压黑，保证与背景区分）。"""
+    return theme.qcolor("#000000", 0.47)
 
 
 class _OverlayWindow(QWidget):
@@ -64,7 +96,7 @@ class _OverlayWindow(QWidget):
     def paintEvent(self, event) -> None:  # noqa: N802 (Qt 命名)
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.fillRect(self.rect(), _MASK)
+        painter.fillRect(self.rect(), _mask())
 
         selection = self._picker.selection_in(self)
         if selection is not None and selection.width() > 0 and selection.height() > 0:
@@ -73,9 +105,9 @@ class _OverlayWindow(QWidget):
             painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
 
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(QPen(QColor(0, 0, 0, 120), 3))
+            painter.setPen(QPen(_outline(), 3))
             painter.drawRect(selection.adjusted(0, 0, -1, -1))
-            painter.setPen(QPen(_ACCENT, 1))
+            painter.setPen(QPen(_accent(), 1))
             painter.drawRect(selection.adjusted(0, 0, -1, -1))
             self._paint_size_badge(painter, selection)
 
@@ -108,9 +140,9 @@ class _OverlayWindow(QWidget):
         badge.moveTop(max(6, badge.top()))
 
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(20, 22, 28, 230))
+        painter.setBrush(_badge_bg())
         painter.drawRoundedRect(badge, 6, 6)
-        painter.setPen(_ACCENT)
+        painter.setPen(_accent())
         painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, text)
 
     def _paint_hint(self, painter: QPainter) -> None:
@@ -132,9 +164,9 @@ class _OverlayWindow(QWidget):
         if box.right() > self.width() - 6:
             box.moveRight(self.width() - 6)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(20, 22, 28, 205))
+        painter.setBrush(_hint_bg())
         painter.drawRoundedRect(box, 8, 8)
-        painter.setPen(QColor(235, 238, 245))
+        painter.setPen(_hint_text())
         painter.drawText(box, Qt.AlignmentFlag.AlignCenter, text)
 
     # -- 输入 -------------------------------------------------------------------
