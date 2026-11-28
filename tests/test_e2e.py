@@ -25,6 +25,7 @@ class Collect:
         self.partials: list[tuple[float, int, str]] = []
         self.committed_items: list[tuple[float, int, str]] = []
         self.lines: list[tuple[float, int, str, str, float]] = []
+        self.refined_items: list[tuple[float, int, list, str, str, float]] = []
         self.statuses: list[str] = []
         self.errors: list[str] = []
         self.stats_data: list[dict] = []
@@ -43,6 +44,10 @@ class Collect:
     def translated(self, seg_id, src, dst, latency):
         self.lines.append((self._t(), seg_id, src, dst, latency))
         print(f"[{self._t():6.2f}s] 译文 #{seg_id} ({latency * 1000:.0f}ms): {dst}")
+
+    def refined(self, utt_id, seg_ids, src, dst, latency):
+        self.refined_items.append((self._t(), utt_id, list(seg_ids), src, dst, latency))
+        print(f"[{self._t():6.2f}s] 精修 #{utt_id} ({len(seg_ids)}段, {latency * 1000:.0f}ms): {dst}")
 
     def status(self, message):
         self.statuses.append(message)

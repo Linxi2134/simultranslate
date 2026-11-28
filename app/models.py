@@ -92,6 +92,7 @@ class LiveConfig:
     src_lang: str = "auto"
     tgt_lang: str = "zh"
     tts: bool = False
+    refine: bool = True
     num_threads: int = 2
     mt_mode: str = "quality"  # quality | fast
 

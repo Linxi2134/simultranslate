@@ -1,0 +1,2 @@
+# PyInstaller（打包 EXE 用，普通用户不需要）
+pyinstaller>=6.0

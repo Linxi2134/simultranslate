@@ -13,7 +13,7 @@ from pathlib import Path
 
 APP_NAME = "SimulTranslate"
 APP_NAME_CN = "同传小译"
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 ASR_MODEL_NAME = "sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20"
 MT_MODEL_NAME = "nllb-200-distilled-600M-ct2-int8"
@@ -63,6 +63,7 @@ class LiveSettings:
     src_lang: str = "auto"
     tgt_lang: str = "zh"
     tts: bool = False
+    refine: bool = True  # 句末整句重译（更准，延迟略增）
 
 
 @dataclass
@@ -109,6 +110,7 @@ class AppSettings:
     hotkeys: HotkeySettings = field(default_factory=HotkeySettings)
     live_mt_mode: str = "quality"   # 同传：NLLB（质量优先，单句约 0.3s）
     screen_mt_mode: str = "quality"  # 屏幕翻译：NLLB（质量优先）
+    ui_preset: str = "standard"
     last_region: dict | None = None
 
     def save(self, path: Path | None = None) -> None:
@@ -140,6 +142,8 @@ class AppSettings:
                 if k in valid and v is not None:
                     setattr(sub, k, v)
         cfg.last_region = data.get("last_region")
+        if data.get("ui_preset") in UI_PRESETS:
+            cfg.ui_preset = data["ui_preset"]
         for key, attr in (("live_mt_mode", "live_mt_mode"), ("screen_mt_mode", "screen_mt_mode")):
             if data.get(key) in ("fast", "quality"):
                 setattr(cfg, attr, data[key])
@@ -148,6 +152,37 @@ class AppSettings:
             cfg.live_mt_mode = data["mt_mode"]
             cfg.screen_mt_mode = data["mt_mode"]
         return cfg
+
+
+UI_PRESETS: dict[str, dict] = {
+    "standard": {
+        "sub_font": 32, "sub_opacity": 0.82, "sub_width": 1100, "sub_lines": 3,
+        "sub_show_original": True, "sub_pos": "bottom",
+        "screen_font": 20, "screen_opacity": 0.95, "screen_show_original": False,
+    },
+    "large": {
+        "sub_font": 42, "sub_opacity": 0.90, "sub_width": 1320, "sub_lines": 2,
+        "sub_show_original": True, "sub_pos": "bottom",
+        "screen_font": 24, "screen_opacity": 0.95, "screen_show_original": False,
+    },
+    "minimal": {
+        "sub_font": 30, "sub_opacity": 0.88, "sub_width": 900, "sub_lines": 2,
+        "sub_show_original": False, "sub_pos": "bottom",
+        "screen_font": 22, "screen_opacity": 0.95, "screen_show_original": False,
+    },
+    "cinema": {
+        "sub_font": 46, "sub_opacity": 0.92, "sub_width": 1480, "sub_lines": 2,
+        "sub_show_original": False, "sub_pos": "bottom",
+        "screen_font": 20, "screen_opacity": 0.95, "screen_show_original": False,
+    },
+}
+
+UI_PRESET_LABELS = [
+    ("standard", "标准（默认）"),
+    ("large", "大字幕"),
+    ("minimal", "极简（仅译文）"),
+    ("cinema", "影院（大屏/投影）"),
+]
 
 
 def model_status() -> dict[str, bool]:

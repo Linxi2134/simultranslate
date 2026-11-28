@@ -20,6 +20,7 @@ class LiveEvents(Protocol):
     def partial(self, seg_id: int, text: str) -> None: ...
     def committed(self, seg_id: int, text: str) -> None: ...
     def translated(self, seg_id: int, src: str, dst: str, latency: float) -> None: ...
+    def refined(self, utt_id: int, seg_ids: list[int], src: str, dst: str, latency: float) -> None: ...
     def status(self, message: str) -> None: ...
     def error(self, message: str) -> None: ...
     def stats(self, data: dict) -> None: ...
@@ -69,10 +70,12 @@ class LivePipeline:
         self._source = source
         self._stop = threading.Event()
         self._audio_q: queue.Queue[np.ndarray | None] = queue.Queue(maxsize=200)
-        self._mt_q: queue.Queue[tuple[int, str, float]] = queue.Queue()
+        self._mt_q: queue.Queue[tuple] = queue.Queue()
         self._threads: list[threading.Thread] = []
         self._stats = _Stats()
         self._next_id = 1
+        self._utt_id = 1
+        self._utt_items: list[tuple[int, str]] = []
         self._asr_seconds = 0.0
         self._lock = threading.Lock()
         # TTS 朗读会把译文播到扬声器，loopback 会把它再录进来形成回环；
@@ -109,7 +112,7 @@ class LivePipeline:
         except queue.Full:
             pass
         try:
-            self._mt_q.put_nowait((-1, "", 0.0))
+            self._mt_q.put_nowait((-1, "", 0.0, None))
         except queue.Full:
             pass
         if self._source is not None:
@@ -235,6 +238,7 @@ class LivePipeline:
         last_text = ""
         seg = self._segmenter
         seg.reset()
+        self._utt_items = []
         last_stats = 0.0
         idle_since = time.monotonic()
         while not self._stop.is_set():
@@ -244,6 +248,7 @@ class LivePipeline:
                 if rest:
                     self._submit(seg_id, rest)
                     seg_id += 1
+                self._finish_utterance()
                 stream.reset()
                 seg.reset()
                 last_text = ""
@@ -256,6 +261,7 @@ class LivePipeline:
                 rest = seg.flush(time.monotonic())
                 if rest:
                     self._submit(seg_id, rest)
+                self._finish_utterance()
                 self.events.status("音频已结束")
                 self._stop.set()
                 break
@@ -285,6 +291,7 @@ class LivePipeline:
                 if rest:
                     self._submit(seg_id, rest)
                     seg_id += 1
+                self._finish_utterance()
                 stream.reset()
                 seg.reset()
                 last_text = ""
@@ -303,19 +310,45 @@ class LivePipeline:
         if not text:
             return
         self._stats.segments += 1
+        self._utt_items.append((seg_id, text))
         self.events.committed(seg_id, text)
         try:
-            self._mt_q.put((seg_id, text, time.perf_counter()), timeout=0.5)
+            self._mt_q.put((seg_id, text, time.perf_counter(), None), timeout=0.5)
         except queue.Full:
             pass
+
+    def _finish_utterance(self) -> None:
+        """整句结束：把本句所有片段拼起来，交给同一 MT 线程做一次精修翻译。"""
+        items = self._utt_items
+        self._utt_items = []
+        if not getattr(self.cfg, "refine", True):
+            self._utt_id += 1
+            return
+        if len(items) >= 2:
+            full = self._join_texts([t for _, t in items])
+            try:
+                self._mt_q.put(
+                    (-2, full, time.perf_counter(), (self._utt_id, [i for i, _ in items])),
+                    timeout=0.5,
+                )
+            except queue.Full:
+                pass
+        self._utt_id += 1
+
+    @staticmethod
+    def _join_texts(texts: list[str]) -> str:
+        joined = "".join(texts)
+        cjk = sum(1 for ch in joined if "\u3400" <= ch <= "\u9fff")
+        sep = "" if cjk > len(joined) * 0.3 else " "
+        return sep.join(texts)
 
     def _mt_loop(self) -> None:
         while not self._stop.is_set():
             try:
-                seg_id, text, t_commit = self._mt_q.get(timeout=0.3)
+                seg_id, text, t_commit, meta = self._mt_q.get(timeout=0.3)
             except queue.Empty:
                 continue
-            if seg_id < 0:
+            if seg_id == -1:
                 break
             t0 = time.perf_counter()
             try:
@@ -329,6 +362,10 @@ class LivePipeline:
                 self.events.error(f"翻译失败：{exc}")
                 continue
             latency = time.perf_counter() - t_commit
+            if seg_id == -2:
+                utt_id, ids = meta  # type: ignore[misc]
+                self.events.refined(utt_id, list(ids), text, dst, latency)
+                continue
             self._stats.latencies.append(latency)
             self.events.translated(seg_id, text, dst, latency)
             if self._speaker is not None and dst:

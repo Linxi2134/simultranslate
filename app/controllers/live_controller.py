@@ -23,6 +23,9 @@ class _Events:
     def translated(self, seg_id: int, src: str, dst: str, latency: float) -> None:
         self.ctrl.translated.emit(int(seg_id), src, dst, float(latency))
 
+    def refined(self, utt_id: int, seg_ids: list, src: str, dst: str, latency: float) -> None:
+        self.ctrl.refined.emit(int(utt_id), list(seg_ids), src, dst, float(latency))
+
     def status(self, message: str) -> None:
         self.ctrl.status.emit(str(message))
 
@@ -37,6 +40,7 @@ class LiveController(QObject):
     partial = Signal(int, str)
     committed = Signal(int, str)
     translated = Signal(int, str, str, float)
+    refined = Signal(int, list, str, str, float)
     status = Signal(str)
     error = Signal(str)
     runningChanged = Signal(bool)

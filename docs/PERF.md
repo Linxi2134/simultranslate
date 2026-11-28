@@ -81,3 +81,9 @@
 .venv\Scripts\python.exe -X utf8 tests\test_mt_fast.py
 .venv\Scripts\python.exe -X utf8 tests\test_screen_e2e.py
 ```
+
+## 同传整句精修
+
+- 片段翻译照常实时上屏（约 0.3s/段）；检测到句末停顿后，把该句所有片段拼成完整句子再用 NLLB 重译，并用最终译文替换片段字幕。
+- 实测整句精修耗时：中文 4 段一句约 1.7s（含等待前面片段翻译完成），英文 5 段一句约 2.1s；最终字幕明显更连贯（例：「We're going to talk about AI applications in real-time translation, which are all running locally.」）。
+- 可在同传页关闭「句末整句精修」以降低 CPU 占用；关闭后保留片段直译结果。

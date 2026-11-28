@@ -318,6 +318,16 @@ class SubtitleWindow(QWidget):
             self._hint_label.setVisible(not self._lines)
         self._wake()
 
+    def replace_last(self, count: int, src: str, dst: str) -> None:
+        """整句精修：删掉最后 count 条片段字幕，换成整句译文。"""
+        n = max(0, min(int(count), len(self._lines)))
+        for _ in range(n):
+            item = self._lines.pop()
+            self._lines_box.removeWidget(item)
+            item.setParent(None)
+            item.deleteLater()
+        self.add_line(src, dst)
+
     def add_line(self, src: str, dst: str) -> None:
         """追加一条双语字幕；超出 max_lines 时丢弃最旧的一条。"""
         src = (src or "").strip()

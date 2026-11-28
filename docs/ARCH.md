@@ -205,3 +205,8 @@ class ScreenController(QObject):
 
 20. **字幕窗拖动/缩放**：SubtitleWindow 在关闭点击穿透后可拖动（双击复位、右下角调宽度、Ctrl+滚轮调字号）；位置/宽度/字号存入 SubtitleSettings，position=custom 时按保存坐标摆放。主界面「移动字幕」按钮切换点击穿透。
 21. **屏幕面板缩放**：ScreenPanel 右下角拖拽改宽高（manual_size），Ctrl+滚轮调字号；尺寸/位置/字号分别存 ScreenSettings.panel_size / panel_pos / font_size。
+
+22. **句末整句精修**：LivePipeline 按 utterance 累积已提交片段；endpoint 时把整句放入同一 MT 队列（标记 -2），在片段译文之后输出 
+efined(utt_id, seg_ids, src, dst, latency)；UI 用整句译文替换对应片段行/字幕。LiveConfig.refine 可关闭。
+23. **界面预设**：config.UI_PRESETS 定义 standard/large/minimal/cinema 四套字号/透明度/宽度/原文开关；设置页切换后写回 AppSettings 并重新应用。
+24. **EXE 打包**：SimulTranslate.spec + 打包EXE.bat（PyInstaller onedir），只打包代码与 RapidOCR 模型，识别/翻译模型仍放 %LOCALAPPDATA%。

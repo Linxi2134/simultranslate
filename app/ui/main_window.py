@@ -55,7 +55,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.config import APP_NAME_CN, MODELS_DIR, VERSION, model_status
+from app.config import (
+    APP_NAME_CN,
+    MODELS_DIR,
+    UI_PRESET_LABELS,
+    UI_PRESETS,
+    VERSION,
+    model_status,
+)
 from app.models import LiveConfig, ScreenConfig, ScreenRegion, TranslatedLine
 from app.ui import theme
 from app.ui.screen_panel import ScreenPanel
@@ -282,6 +289,7 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._populate_language_combos()
         self._init_tray()
+        self.cb_ui_preset.currentIndexChanged.connect(self._on_ui_preset_changed)
         self.cb_sub_click.toggled.connect(self._on_sub_click_toggled)
         self.subtitle.moved.connect(self._on_subtitle_moved)
         self.subtitle.resized.connect(self._on_subtitle_resized)
@@ -551,6 +559,9 @@ class MainWindow(QMainWindow):
 
         self.cb_tts = QCheckBox("语音朗读译文（TTS，可选）", src_card)
         grid.addWidget(self.cb_tts, 5, 0, 1, 3)
+        self.cb_refine = QCheckBox("句末整句精修（更准，约 +0.3~1s 延迟）", src_card)
+        self.cb_refine.setChecked(True)
+        grid.addWidget(self.cb_refine, 6, 0, 1, 3)
         src_lay.addLayout(grid)
         src_lay.addStretch(1)
         top.addWidget(src_card, 3)
@@ -713,6 +724,16 @@ class MainWindow(QMainWindow):
         page, lay = self._page_shell(
             "设置", "字幕外观、全局热键与模型目录；保存后立即生效。"
         )
+
+        preset_card, preset_lay = _make_card(
+            "界面预设", "一键切换字幕/面板的字号、透明度与宽度；切换后仍可手动微调。"
+        )
+        self.cb_ui_preset = _ComboBox(preset_card)
+        for code, label in UI_PRESET_LABELS:
+            self.cb_ui_preset.addItem(label, code)
+        self.cb_ui_preset.setMaximumWidth(260)
+        preset_lay.addWidget(self.cb_ui_preset)
+        lay.addWidget(preset_card)
 
         sub_card, sub_lay = _make_card("字幕样式")
         grid = QGridLayout()
@@ -902,6 +923,7 @@ class MainWindow(QMainWindow):
                 ("partial", self._on_live_partial),
                 ("committed", self._on_live_committed),
                 ("translated", self._on_live_translated),
+                ("refined", self._on_live_refined),
                 ("status", self._on_live_status),
                 ("error", self._on_live_error),
                 ("runningChanged", self._on_live_running),
@@ -1015,6 +1037,7 @@ class MainWindow(QMainWindow):
         if s.live.tgt_lang:
             self._select_data(self.cb_tgt_lang, s.live.tgt_lang)
         self.cb_tts.setChecked(bool(s.live.tts))
+        self.cb_refine.setChecked(bool(getattr(s.live, "refine", True)))
         self._fill_devices(select_id=s.live.device_id or "")
         if s.live.file_path:
             self._audio_file = s.live.file_path
@@ -1031,6 +1054,11 @@ class MainWindow(QMainWindow):
         # 翻译引擎
         self._select_data(self.cb_live_mt, getattr(s, "live_mt_mode", "quality"))
         self._select_data(self.cb_screen_mt, getattr(s, "screen_mt_mode", "quality"))
+
+        # 界面预设
+        self.cb_ui_preset.blockSignals(True)
+        self._select_data(self.cb_ui_preset, getattr(s, "ui_preset", "standard"))
+        self.cb_ui_preset.blockSignals(False)
 
         # 字幕
         sub = s.subtitle
@@ -1121,6 +1149,7 @@ class MainWindow(QMainWindow):
             src_lang=self.cb_src_lang.currentData() or "auto",
             tgt_lang=self.cb_tgt_lang.currentData() or "zh",
             tts=self.cb_tts.isChecked(),
+            refine=self.cb_refine.isChecked(),
             mt_mode=self.cb_live_mt.currentData() or self.settings.live_mt_mode,
         )
 
@@ -1257,6 +1286,34 @@ class MainWindow(QMainWindow):
         while table.rowCount() > self.LIVE_ROWS_MAX:
             table.removeRow(table.rowCount() - 1)
         self._update_metrics()
+
+    def _on_live_refined(self, utt_id: int, seg_ids: list, src: str, dst: str, latency: float) -> None:
+        """整句结束后的精修译文：替换该句的片段译文。"""
+        table = self.live_table
+        n = min(len(seg_ids or []), table.rowCount())
+        for _ in range(n):
+            table.removeRow(0)
+        table.insertRow(0)
+        stamp = time.strftime("%H:%M:%S")
+        values = [
+            (stamp, theme.MUTED),
+            (src, theme.MUTED),
+            (dst, theme.TEXT),
+            (f"{float(latency) * 1000:.0f} ms" if latency else "—", theme.MUTED),
+        ]
+        for col, (text, color) in enumerate(values):
+            item = QTableWidgetItem(str(text))
+            item.setForeground(QBrush(QColor(color)))
+            if col == 2:
+                f = item.font()
+                f.setWeight(QFont.Weight.DemiBold)
+                item.setFont(f)
+            table.setItem(0, col, item)
+        while table.rowCount() > self.LIVE_ROWS_MAX:
+            table.removeRow(table.rowCount() - 1)
+        self.subtitle.replace_last(len(seg_ids or []), src, dst)
+        self.subtitle.set_partial("")
+        self.log(f"整句精修 #{utt_id}：{dst[:40]}")
 
     def _on_live_status(self, msg: str) -> None:
         self.live_status.setText(str(msg))
@@ -1525,6 +1582,24 @@ class MainWindow(QMainWindow):
     def _on_show_original_toggled(self, on: bool) -> None:
         self.panel.set_style(show_original=bool(on))
 
+    def _on_ui_preset_changed(self) -> None:
+        key = self.cb_ui_preset.currentData()
+        preset = UI_PRESETS.get(key or "")
+        if not preset:
+            return
+        s = self.settings
+        s.ui_preset = key
+        s.subtitle.font_size = int(preset["sub_font"])
+        s.subtitle.opacity = float(preset["sub_opacity"])
+        s.subtitle.width = int(preset["sub_width"])
+        s.subtitle.max_lines = int(preset["sub_lines"])
+        s.subtitle.show_original = bool(preset["sub_show_original"])
+        s.screen.font_size = int(preset["screen_font"])
+        s.screen.opacity = float(preset["screen_opacity"])
+        s.screen.show_original = bool(preset["screen_show_original"])
+        self.apply_settings()
+        self.log(f"界面预设：{self.cb_ui_preset.currentText()}")
+
     def toggle_subtitle(self) -> None:
         self.subtitle.toggle()
         self._sync_exclude_rects()
@@ -1632,6 +1707,7 @@ class MainWindow(QMainWindow):
         s.live.src_lang = self.cb_src_lang.currentData() or "auto"
         s.live.tgt_lang = self.cb_tgt_lang.currentData() or "zh"
         s.live.tts = self.cb_tts.isChecked()
+        s.live.refine = self.cb_refine.isChecked()
         s.live.file_path = getattr(self, "_audio_file", "") or s.live.file_path
 
         s.screen.interval_s = float(self.sb_interval.value())
@@ -1647,6 +1723,7 @@ class MainWindow(QMainWindow):
         s.subtitle.max_lines = self.sb_sub_lines.value()
         s.subtitle.idle_hide_s = float(self.sb_sub_idle.value())
         s.subtitle.show_original = self.cb_sub_orig.isChecked()
+        s.ui_preset = self.cb_ui_preset.currentData() or "standard"
         s.subtitle.click_through = bool(self.cb_sub_click.isChecked())
         custom = self.subtitle.custom_pos
         s.subtitle.pos = [custom.x(), custom.y()] if custom is not None else None
