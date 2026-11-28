@@ -384,12 +384,18 @@ class ScreenPanel(QWidget):
             lx, ly, lw, lh = avail.width() * 0.15, avail.height() * 0.15, 600, 300
 
         if self._cover:
-            # 精确覆盖选区
+            # 精确覆盖选区（用户拖动过则保持手动位置）
             w = int(_clamp(lw, 120, avail.width()))
             h = int(_clamp(lh, 40, avail.height()))
             x = int(_clamp(lx, avail.left(), avail.right() - w))
             y = int(_clamp(ly, avail.top(), avail.bottom() - h))
             self.setFixedSize(w, h)
+            if self._manual_pos is not None:
+                x = int(_clamp(self._manual_pos.x(), avail.left() + 2,
+                               max(avail.left() + 2, avail.right() - w - 2)))
+                y = int(_clamp(self._manual_pos.y(), avail.top() + 2,
+                               max(avail.top() + 2, avail.bottom() - h - 2)))
+                self._manual_pos = QPoint(x, y)
             self.move(x, y)
             self._title.setVisible(False)
             self._btn_original.setVisible(False)
@@ -469,7 +475,6 @@ class ScreenPanel(QWidget):
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if (
             event.button() == Qt.MouseButton.LeftButton
-            and not self._cover
             and not self._at_button(event.position().toPoint())
         ):
             self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
@@ -499,7 +504,7 @@ class ScreenPanel(QWidget):
         super().mouseReleaseEvent(event)
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:  # noqa: N802
-        if event.button() == Qt.MouseButton.LeftButton and not self._cover:
+        if event.button() == Qt.MouseButton.LeftButton:
             self.reset_position()
             self.moved.emit(QPoint(self.pos()))
             event.accept()
@@ -519,8 +524,7 @@ class ScreenPanel(QWidget):
         event.accept()
 
     def enterEvent(self, event) -> None:  # noqa: N802
-        if not self._cover:
-            self.setCursor(Qt.CursorShape.OpenHandCursor)
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
         super().enterEvent(event)
 
     def leaveEvent(self, event) -> None:  # noqa: N802

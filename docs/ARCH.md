@@ -200,5 +200,5 @@ class ScreenController(QObject):
 16. **GPU**：pp/engine/gpu.py 探测 DirectML/CUDA。AMD/Intel 下 OCR 走 DirectML（RapidOCR det_use_dml/rec_use_dml，实测 156→90ms）；CTranslate2/sherpa-onnx 无 AMD 后端，翻译/识别保持 CPU；NVIDIA 平台自动 device=cuda / provider=cuda。SIMULTRANS_GPU=0 可关闭。
 17. **屏幕 OCR 自适应**：纯英文区域第一次走 Windows OCR，之后直接走 Windows OCR（稳定后约 12ms/帧），中文/混排走 RapidOCR+DirectML。
 
-18. **面板拖动/位置记忆**：ScreenPanel 支持按住拖动、双击复位、右键菜单；moved/geometryChanged 信号同步到 MainWindow，位置存 ScreenSettings.panel_pos。
+18. **面板拖动/位置记忆**：ScreenPanel 支持普通/覆盖两种模式按住拖动、双击复位、右键菜单；moved/geometryChanged 信号同步到 MainWindow，位置存 ScreenSettings.panel_pos。
 19. **避免屏幕翻译「翻译自己」**：普通模式把面板/字幕窗与选区的交集矩形在截图后涂黑（ScreenPipeline.exclude_rects）；覆盖模式在抓图前临时隐藏面板（UI 线程同步抓图，约 50ms）再恢复，OCR 才能读到下面的原文；不会把面板自己的译文再翻译一遍。
