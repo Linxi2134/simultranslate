@@ -182,7 +182,7 @@ python -m venv .venv
 
 ### 直接运行 EXE（不需要 Python）
 
-1. 从 [Releases](https://github.com/Linxi2134/simultranslate/releases) 下载 `SimulTranslate-v1.7.0-win64.zip`
+1. 从 [Releases](https://github.com/Linxi2134/simultranslate/releases) 下载 `SimulTranslate-v1.7.1-win64.zip`
 2. 解压到任意目录，双击 `SimulTranslate.exe`
 3. 首次运行若没有模型，会自动提示；也可先运行仓库里的 `下载模型.bat`，或执行 `tools\fetch_models.py --all`
 
@@ -294,8 +294,6 @@ EXE 只打包程序与 OCR 模型，不包含 1.1GB 翻译/识别模型（模型
 实现上会用 Windows `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` 把覆盖层从自己的截图中排除，因此不会把译文再 OCR/翻译一遍；不支持该 API 的系统会退化为抓图时短暂隐藏覆盖层。
 
 > 持续覆盖是逐帧重新识别，CPU 占用比一次性覆盖高；刷新间隔建议 1~2 秒。
-
-> 持续覆盖当前为源码/本地预览，暂未另发 Release；确认效果后再随下个版本打包。
 
 ## 性能实测（本机 Ryzen 5 5600 / 16GB / 无独显）
 
