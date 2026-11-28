@@ -125,6 +125,10 @@ class SubtitleWindow(QWidget):
 
     #: 用户可见状态变化（便于主窗口同步按钮）
     visibilityChanged = Signal(bool)
+    moved = Signal(QPoint)
+    fontSizeChanged = Signal(int)
+    resized = Signal()
+    positionReset = Signal()
 
     IDLE_FADE_MS = 480
 
@@ -135,6 +139,11 @@ class SubtitleWindow(QWidget):
         self._lines: list[_LineItem] = []
         self._idle_hidden = False
         self._drag_offset: QPoint | None = None
+        self._drag_moved = False
+        self._custom_pos: QPoint | None = None
+        self._resizing = False
+        self._resize_start = QPoint()
+        self._resize_start_width = 0
         self._relayout_pending = False
 
         self.setWindowTitle("同传小译 · 字幕")
@@ -245,7 +254,11 @@ class SubtitleWindow(QWidget):
         if opacity is not None:
             s.opacity = _clamp(float(opacity), 0.15, 1.0)
         if position is not None:
-            s.position = position if position in ("bottom", "center", "top") else "bottom"
+            if position == "custom":
+                s.position = "custom"
+            else:
+                s.position = position if position in ("bottom", "center", "top") else "bottom"
+                self._custom_pos = None
         if show_original is not None:
             s.show_original = bool(show_original)
         if max_lines is not None:
@@ -270,6 +283,27 @@ class SubtitleWindow(QWidget):
 
     def set_font_size(self, px: int) -> None:
         self.apply_style(font_size=px)
+
+    def set_custom_pos(self, pos: QPoint | None) -> None:
+        """设置/恢复拖动后的自定义位置；None 表示回到按 position 定位。"""
+        self._custom_pos = QPoint(pos) if pos is not None else None
+        if self._custom_pos is not None:
+            self._style.position = "custom"
+        elif self._style.position == "custom":
+            self._style.position = "bottom"
+        self._relayout()
+
+    @property
+    def custom_pos(self) -> QPoint | None:
+        return self._custom_pos
+
+    @property
+    def position(self) -> str:
+        return self._style.position
+
+    @property
+    def style_width(self) -> int:
+        return int(self._style.width)
 
     def set_partial(self, text: str) -> None:
         """显示灰色斜体的实时识别文本；空串隐藏。"""
@@ -383,6 +417,12 @@ class SubtitleWindow(QWidget):
         self.setFixedHeight(h)
         y_off = int(avail.height() * 0.06)
         pos = self._style.position
+        if self._custom_pos is not None:
+            x = int(_clamp(self._custom_pos.x(), avail.left(), avail.right() - width))
+            y = int(_clamp(self._custom_pos.y(), avail.top(), avail.bottom() - h))
+            self.setGeometry(x, y, width, h)
+            self._custom_pos = QPoint(x, y)
+            return
         if pos == "top":
             y = avail.top() + y_off
         elif pos == "center":
@@ -448,27 +488,102 @@ class SubtitleWindow(QWidget):
             self.visibilityChanged.emit(False)
 
     # -------------------------------------------------------------- 交互
+    def _at_resize_corner(self, pos: QPoint) -> bool:
+        return pos.x() >= self.width() - 18 and pos.y() >= self.height() - 18
+
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if not self._click_through and event.button() == Qt.MouseButton.LeftButton:
+            p = event.position().toPoint()
+            if self._at_resize_corner(p):
+                self._resizing = True
+                self._resize_start = event.globalPosition().toPoint()
+                self._resize_start_width = self.width()
+                self.setCursor(Qt.CursorShape.SizeFDiagCursor)
+                self._wake(force=True)
+                event.accept()
+                return
             self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            self._drag_moved = False
+            self._wake(force=True)
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
             event.accept()
             return
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if not self._click_through and self._resizing:
+            delta = event.globalPosition().toPoint() - self._resize_start
+            scr = self._screen()
+            max_w = int(scr.availableGeometry().width() * 0.95) if scr else 1800
+            width = int(_clamp(self._resize_start_width + delta.x(), 360, max_w))
+            self._style.width = width
+            self.setFixedWidth(width)
+            self._relayout()
+            event.accept()
+            return
         if (
             not self._click_through
             and self._drag_offset is not None
             and event.buttons() & Qt.MouseButton.LeftButton
         ):
             self.move(event.globalPosition().toPoint() - self._drag_offset)
+            self._drag_moved = True
             event.accept()
             return
+        if not self._click_through:
+            if self._at_resize_corner(event.position().toPoint()):
+                self.setCursor(Qt.CursorShape.SizeFDiagCursor)
+            elif self._drag_offset is None:
+                self.setCursor(Qt.CursorShape.OpenHandCursor)
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
-        self._drag_offset = None
+        if self._resizing and event.button() == Qt.MouseButton.LeftButton:
+            self._resizing = False
+            self.unsetCursor()
+            self.resized.emit()
+            event.accept()
+            return
+        if self._drag_offset is not None and event.button() == Qt.MouseButton.LeftButton:
+            self._drag_offset = None
+            self.unsetCursor()
+            if self._drag_moved:
+                self._custom_pos = self.pos()
+                self._style.position = "custom"
+                self.moved.emit(QPoint(self.pos()))
+            event.accept()
+            return
         super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        if not self._click_through and event.button() == Qt.MouseButton.LeftButton:
+            self.set_custom_pos(None)
+            self.positionReset.emit()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        if not self._click_through and event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            delta = event.angleDelta().y()
+            if delta:
+                new_size = int(_clamp(self._style.font_size + (2 if delta > 0 else -2), 16, 72))
+                if new_size != self._style.font_size:
+                    self.apply_style(font_size=new_size)
+                    self.fontSizeChanged.emit(new_size)
+                event.accept()
+                return
+        super().wheelEvent(event)
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        if not self._click_through:
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        if self._drag_offset is None:
+            self.unsetCursor()
+        super().leaveEvent(event)
 
     def sizeHint(self) -> QSize:  # noqa: N802
         base = super().sizeHint()

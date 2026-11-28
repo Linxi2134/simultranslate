@@ -17,7 +17,7 @@ import os
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QPoint, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -77,7 +77,7 @@ FALLBACK_LANGS: list[tuple[str, str]] = [
 ]
 
 SOURCE_LABELS = [("loopback", "系统声音"), ("mic", "麦克风"), ("file", "音频文件")]
-POSITION_LABELS = [("bottom", "底部"), ("center", "居中"), ("top", "顶部")]
+POSITION_LABELS = [("bottom", "底部"), ("center", "居中"), ("top", "顶部"), ("custom", "自定义（拖动）")]
 MODEL_LABELS = [("asr", "ASR"), ("mt_fast", "快译"), ("mt", "MT"), ("ocr", "OCR"), ("tts", "TTS")]
 
 
@@ -264,6 +264,8 @@ class MainWindow(QMainWindow):
         self.panel = ScreenPanel()
         self.panel.closed.connect(self._on_panel_closed)
         self.panel.moved.connect(self._on_panel_moved)
+        self.panel.resized.connect(self._on_panel_resized)
+        self.panel.reset.connect(self._on_panel_reset)
         self.panel.geometryChanged.connect(self._sync_exclude_rects)
         pos = getattr(self.settings.screen, "panel_pos", None)
         if isinstance(pos, (list, tuple)) and len(pos) == 2:
@@ -280,6 +282,12 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._populate_language_combos()
         self._init_tray()
+        self.cb_sub_click.toggled.connect(self._on_sub_click_toggled)
+        self.subtitle.moved.connect(self._on_subtitle_moved)
+        self.subtitle.resized.connect(self._on_subtitle_resized)
+        self.subtitle.positionReset.connect(self._on_subtitle_reset)
+        self.subtitle.fontSizeChanged.connect(self._on_subtitle_font_size)
+        self.panel.fontSizeChanged.connect(self._on_panel_font_size)
         self.apply_settings()
         self.bind_controllers()
         self.set_model_status(model_status())
@@ -589,6 +597,13 @@ class MainWindow(QMainWindow):
         self.btn_subtitle.setObjectName("GhostBtn")
         self.btn_subtitle.clicked.connect(self.toggle_subtitle)
         ctl_lay.addWidget(self.btn_subtitle)
+
+        self.btn_sub_move = QPushButton("移动字幕", ctl_card)
+        self.btn_sub_move.setObjectName("GhostBtn")
+        self.btn_sub_move.setCheckable(True)
+        self.btn_sub_move.setToolTip("开启后字幕窗可拖动/滚轮缩放；完成后取消勾选恢复点击穿透")
+        self.btn_sub_move.toggled.connect(self._on_sub_move_toggled)
+        ctl_lay.addWidget(self.btn_sub_move)
         top.addWidget(ctl_card, 2)
         lay.addLayout(top)
 
@@ -991,6 +1006,7 @@ class MainWindow(QMainWindow):
     def apply_settings(self) -> None:
         """把 settings 同步到所有控件与字幕/面板样式。"""
         s = self.settings
+        self._applying_settings = True
 
         # 同传
         self._select_data(self.cb_source, s.live.source)
@@ -1024,7 +1040,8 @@ class MainWindow(QMainWindow):
         self.sb_sub_lines.setValue(int(sub.max_lines))
         self.sb_sub_idle.setValue(float(sub.idle_hide_s))
         self.cb_sub_orig.setChecked(bool(sub.show_original))
-        self.cb_sub_click.setChecked(bool(self.subtitle.click_through))
+        self.cb_sub_click.setChecked(bool(getattr(sub, "click_through", True)))
+        self.btn_sub_move.setChecked(not bool(getattr(sub, "click_through", True)))
         self.subtitle.apply_style(
             font_size=sub.font_size,
             opacity=sub.opacity,
@@ -1034,11 +1051,25 @@ class MainWindow(QMainWindow):
             idle_hide_s=sub.idle_hide_s,
             width=getattr(sub, "width", 1100),
         )
+        pos = getattr(sub, "pos", None)
+        if isinstance(pos, (list, tuple)) and len(pos) == 2:
+            try:
+                self.subtitle.set_custom_pos(QPoint(int(pos[0]), int(pos[1])))
+                self._select_data(self.cb_sub_pos, "custom")
+            except Exception:  # noqa: BLE001
+                pass
         self.panel.set_style(
             font_size=s.screen.font_size,
             opacity=s.screen.opacity,
             show_original=s.screen.show_original,
         )
+        size = getattr(s.screen, "panel_size", None)
+        if isinstance(size, (list, tuple)) and len(size) == 2:
+            try:
+                self.panel.set_manual_size(QSize(int(size[0]), int(size[1])))
+            except Exception:  # noqa: BLE001
+                pass
+        self._applying_settings = False
 
         # 热键
         hk = s.hotkeys
@@ -1386,6 +1417,34 @@ class MainWindow(QMainWindow):
             pass
         self._sync_exclude_rects()
 
+    def _on_panel_resized(self) -> None:
+        try:
+            self.settings.screen.panel_size = [self.panel.width(), self.panel.height()]
+        except Exception:  # noqa: BLE001
+            pass
+        self._sync_exclude_rects()
+
+    def _on_panel_reset(self) -> None:
+        self.settings.screen.panel_pos = None
+        self.settings.screen.panel_size = None
+        self._sync_exclude_rects()
+
+    def _on_subtitle_reset(self) -> None:
+        self.settings.subtitle.pos = None
+        self.settings.subtitle.position = "bottom"
+        self._select_data(self.cb_sub_pos, "bottom")
+        self._sync_exclude_rects()
+
+    def _on_subtitle_moved(self, pos: QPoint) -> None:
+        self.settings.subtitle.pos = [int(pos.x()), int(pos.y())]
+        self.settings.subtitle.position = "custom"
+        self._select_data(self.cb_sub_pos, "custom")
+        self._sync_exclude_rects()
+
+    def _on_subtitle_resized(self) -> None:
+        self.settings.subtitle.width = self.subtitle.style_width
+        self._sync_exclude_rects()
+
     def _on_grab_requested(self, card) -> None:
         """UI 线程抓图：覆盖模式先临时隐藏面板，让 OCR 看到下面的原文。"""
         hidden = False
@@ -1472,6 +1531,29 @@ class MainWindow(QMainWindow):
         self.btn_subtitle.setText(
             "隐藏字幕窗" if self.subtitle.isVisible() else "显示字幕窗"
         )
+
+    def _on_sub_click_toggled(self, checked: bool) -> None:
+        self.settings.subtitle.click_through = bool(checked)
+        self.subtitle.set_click_through(bool(checked))
+        self.btn_sub_move.blockSignals(True)
+        self.btn_sub_move.setChecked(not bool(checked))
+        self.btn_sub_move.blockSignals(False)
+
+    def _on_sub_move_toggled(self, on: bool) -> None:
+        self.cb_sub_click.setChecked(not bool(on))
+        if on and not getattr(self, "_applying_settings", False):
+            self.subtitle.show_()
+            self.btn_subtitle.setText("隐藏字幕窗")
+            self.log("字幕可拖动：按住拖动，Ctrl+滚轮缩放，拖右下角调宽度，双击复位")
+
+    def _on_subtitle_font_size(self, size: int) -> None:
+        self.settings.subtitle.font_size = int(size)
+        self.sb_sub_font.blockSignals(True)
+        self.sb_sub_font.setValue(int(size))
+        self.sb_sub_font.blockSignals(False)
+
+    def _on_panel_font_size(self, size: int) -> None:
+        self.settings.screen.font_size = int(size)
 
     # ==================================================================
     # 设置动作
@@ -1565,6 +1647,22 @@ class MainWindow(QMainWindow):
         s.subtitle.max_lines = self.sb_sub_lines.value()
         s.subtitle.idle_hide_s = float(self.sb_sub_idle.value())
         s.subtitle.show_original = self.cb_sub_orig.isChecked()
+        s.subtitle.click_through = bool(self.cb_sub_click.isChecked())
+        custom = self.subtitle.custom_pos
+        s.subtitle.pos = [custom.x(), custom.y()] if custom is not None else None
+        s.subtitle.width = self.subtitle.style_width
+        if custom is not None:
+            s.subtitle.position = "custom"
+        s.screen.panel_pos = (
+            [self.panel.pos().x(), self.panel.pos().y()]
+            if self.panel.manual_pos is not None
+            else s.screen.panel_pos
+        )
+        s.screen.panel_size = (
+            [self.panel.width(), self.panel.height()]
+            if self.panel.manual_size is not None
+            else None
+        )
 
         s.hotkeys = self._collect_hotkeys()
         if self._region is not None:

@@ -202,3 +202,6 @@ class ScreenController(QObject):
 
 18. **面板拖动/位置记忆**：ScreenPanel 支持普通/覆盖两种模式按住拖动、双击复位、右键菜单；moved/geometryChanged 信号同步到 MainWindow，位置存 ScreenSettings.panel_pos。
 19. **避免屏幕翻译「翻译自己」**：普通模式把面板/字幕窗与选区的交集矩形在截图后涂黑（ScreenPipeline.exclude_rects）；覆盖模式在抓图前临时隐藏面板（UI 线程同步抓图，约 50ms）再恢复，OCR 才能读到下面的原文；不会把面板自己的译文再翻译一遍。
+
+20. **字幕窗拖动/缩放**：SubtitleWindow 在关闭点击穿透后可拖动（双击复位、右下角调宽度、Ctrl+滚轮调字号）；位置/宽度/字号存入 SubtitleSettings，position=custom 时按保存坐标摆放。主界面「移动字幕」按钮切换点击穿透。
+21. **屏幕面板缩放**：ScreenPanel 右下角拖拽改宽高（manual_size），Ctrl+滚轮调字号；尺寸/位置/字号分别存 ScreenSettings.panel_size / panel_pos / font_size。

@@ -69,11 +69,13 @@ class LiveSettings:
 class SubtitleSettings:
     font_size: int = 32
     opacity: float = 0.82
-    position: str = "bottom"  # bottom | center | top
+    position: str = "bottom"  # bottom | center | top | custom
     show_original: bool = True
     max_lines: int = 3
     idle_hide_s: float = 12.0
     width: int = 1100
+    click_through: bool = True
+    pos: list[int] | None = None  # 拖动后的自定义位置 [x, y]（逻辑像素）
 
 
 @dataclass
@@ -86,6 +88,7 @@ class ScreenSettings:
     opacity: float = 0.95
     show_original: bool = False
     panel_pos: list[int] | None = None  # 用户拖动的面板位置 [x, y]（逻辑像素）
+    panel_size: list[int] | None = None  # 用户拖动缩放的面板尺寸 [w, h]
 
 
 @dataclass

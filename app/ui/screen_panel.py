@@ -103,7 +103,10 @@ class ScreenPanel(QWidget):
 
     closed = Signal()
     moved = Signal(QPoint)
+    resized = Signal()
+    reset = Signal()
     geometryChanged = Signal()
+    fontSizeChanged = Signal(int)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -116,8 +119,12 @@ class ScreenPanel(QWidget):
         self._style_show_original = False
         self._region: ScreenRegion | None = None
         self._manual_pos: QPoint | None = None
+        self._manual_size: QSize | None = None
         self._drag_offset: QPoint | None = None
         self._drag_moved = False
+        self._resizing = False
+        self._resize_start = QPoint()
+        self._resize_start_size = QSize()
         self._max_height = _MAX_HEIGHT
         self._fit_pending = False
 
@@ -406,12 +413,16 @@ class ScreenPanel(QWidget):
         self._btn_original.setVisible(True)
         self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
 
-        # 宽度：以选区宽度为基准，太窄则用最小宽度
+        # 宽度：以选区宽度为基准，太窄则用最小宽度；用户拖过右下角则用其尺寸
         content_w = int(_clamp(max(lw, _MIN_WIDTH), _MIN_WIDTH, min(760, avail.width() - 40)))
+        if self._manual_size is not None:
+            content_w = int(_clamp(self._manual_size.width(), _MIN_WIDTH, min(900, avail.width() - 40)))
         self.setFixedWidth(content_w)
         natural_h = self._natural_height(content_w)
         max_h = int(min(self._max_height, avail.height() * 0.85))
         h = int(_clamp(natural_h, 70, max_h))
+        if self._manual_size is not None:
+            h = int(_clamp(self._manual_size.height(), 70, max_h))
         self.setFixedHeight(h)
 
         # 用户手动拖过：保持手动位置（屏幕分辨率变化时夹回可视范围）
@@ -460,8 +471,24 @@ class ScreenPanel(QWidget):
         if self.isVisible():
             self._fit_and_place()
 
-    def reset_position(self) -> None:
+    def set_manual_size(self, size: QSize | None) -> None:
+        """恢复/设置用户拖动缩放后的面板尺寸。"""
+        self._manual_size = QSize(size) if size is not None else None
+        if self.isVisible():
+            self._fit_and_place()
+
+    @property
+    def manual_size(self) -> QSize | None:
+        return self._manual_size
+
+    @property
+    def manual_pos(self) -> QPoint | None:
+        return self._manual_pos
+
+    def reset_position(self, reset_size: bool = False) -> None:
         self._manual_pos = None
+        if reset_size:
+            self._manual_size = None
         self._fit_and_place()
 
     def _at_button(self, pos: QPoint) -> bool:
@@ -472,27 +499,61 @@ class ScreenPanel(QWidget):
             w = w.parentWidget()
         return False
 
+    def _at_resize_corner(self, pos: QPoint) -> bool:
+        return (
+            not self._cover
+            and pos.x() >= self.width() - 18
+            and pos.y() >= self.height() - 18
+        )
+
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
-        if (
-            event.button() == Qt.MouseButton.LeftButton
-            and not self._at_button(event.position().toPoint())
-        ):
-            self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
-            self._drag_moved = False
-            self.setCursor(Qt.CursorShape.ClosedHandCursor)
-            event.accept()
-            return
+        if event.button() == Qt.MouseButton.LeftButton:
+            p = event.position().toPoint()
+            if self._at_resize_corner(p):
+                self._resizing = True
+                self._resize_start = event.globalPosition().toPoint()
+                self._resize_start_size = self.size()
+                self.setCursor(Qt.CursorShape.SizeFDiagCursor)
+                event.accept()
+                return
+            if not self._at_button(p):
+                self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+                self._drag_moved = False
+                self.setCursor(Qt.CursorShape.ClosedHandCursor)
+                event.accept()
+                return
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if self._resizing:
+            delta = event.globalPosition().toPoint() - self._resize_start
+            w = int(_clamp(self._resize_start_size.width() + delta.x(), _MIN_WIDTH, 900))
+            h = int(_clamp(self._resize_start_size.height() + delta.y(), 70, 700))
+            self.setFixedSize(w, h)
+            self._manual_size = QSize(w, h)
+            self.geometryChanged.emit()
+            event.accept()
+            return
         if self._drag_offset is not None:
             self.move(event.globalPosition().toPoint() - self._drag_offset)
             self._drag_moved = True
             event.accept()
             return
+        if self._at_resize_corner(event.position().toPoint()):
+            self.setCursor(Qt.CursorShape.SizeFDiagCursor)
+        else:
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if self._resizing and event.button() == Qt.MouseButton.LeftButton:
+            self._resizing = False
+            self._manual_size = self.size()
+            self.unsetCursor()
+            self.resized.emit()
+            self.geometryChanged.emit()
+            event.accept()
+            return
         if self._drag_offset is not None and event.button() == Qt.MouseButton.LeftButton:
             self._manual_pos = self.pos()
             self._drag_offset = None
@@ -505,20 +566,32 @@ class ScreenPanel(QWidget):
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
-            self.reset_position()
-            self.moved.emit(QPoint(self.pos()))
+            self.reset_position(reset_size=True)
+            self.reset.emit()
             event.accept()
             return
         super().mouseDoubleClickEvent(event)
 
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            delta = event.angleDelta().y()
+            if delta:
+                new_size = int(_clamp(self._style_font + (2 if delta > 0 else -2), 10, 40))
+                if new_size != self._style_font:
+                    self.set_style(font_size=new_size)
+                    self.fontSizeChanged.emit(new_size)
+                event.accept()
+                return
+        super().wheelEvent(event)
+
     def contextMenuEvent(self, event) -> None:  # noqa: N802
         menu = QMenu(self)
-        act_reset = menu.addAction("跟随选区（重置位置）")
+        act_reset = menu.addAction("跟随选区（重置位置/大小）")
         act_close = menu.addAction("关闭面板")
         act = menu.exec(event.globalPos())
         if act is act_reset:
-            self.reset_position()
-            self.moved.emit(QPoint(self.pos()))
+            self.reset_position(reset_size=True)
+            self.reset.emit()
         elif act is act_close:
             self.close_panel()
         event.accept()
