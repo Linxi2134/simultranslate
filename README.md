@@ -5,7 +5,7 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D4.svg)](#系统要求)
 [![Python](https://img.shields.io/badge/python-3.10--3.12-3776AB.svg)](#安装与启动)
 
-> 纯本地、CPU 推理的 Windows 桌面软件：**实时同声传译** + **屏幕小范围翻译**，全部使用 0.xB 级小模型，无需联网、无独显也能跑。默认四套界面主题（深色 / 浅色 / 科技蓝 / 纯白蓝），可选 B站 Index-Translate 在线高精度引擎。
+> 纯本地、CPU 推理的 Windows 桌面软件：**实时同声传译** + **屏幕小范围翻译**，全部使用 0.xB 级小模型，无需联网、无独显也能跑。界面按 Windows 11 Fluent 设计语言重做，默认跟随系统浅色/深色，可选 B站 Index-Translate 在线高精度引擎。
 
 GitHub: <https://github.com/Linxi2134/simultranslate>
 
@@ -45,7 +45,7 @@ GitHub: <https://github.com/Linxi2134/simultranslate>
 ### 3. 其它
 - 全局热键：`Ctrl+Alt+S` 框选、`Ctrl+Alt+T` 立即翻译、`Ctrl+Alt+H` 字幕开关、`Ctrl+Alt+L` 同传开始/停止、`Ctrl+Alt+P` 面板开关、`Ctrl+Alt+Q` 退出
 - 主窗口：模型准备状态、运行时长、已翻译句数、平均延迟、RTF、字幕表、日志、GPU 状态
-- **界面主题**：深色 / 浅色 / 科技蓝 / 纯白蓝 四套配色，标题栏圆点或设置页下拉即点即换，主窗口、字幕窗、屏幕面板、框选遮罩全部跟随
+- **界面**：Windows 11 Fluent 风格，Segoe UI Variable 字体、4px 栅格、浅色/深色/跟随系统三档；标题栏、导航、卡片、表格、复选框全部重做，主窗口、字幕窗、屏幕面板、阅读窗、覆盖层、框选遮罩共用一套设计语言
 - **本地模型准备状态**：底部「模型 x/5」总览 + ASR/MT/快译/OCR/TTS 胶囊（已下载/加载中/就绪/缺失/在线）；设置页可看详情、重新检测、后台预热
 - **自动更新**：EXE 版可在「设置 → 关于与更新」检查新版本，一键下载并自动替换、重启；可勾选「发现新版本后自动下载并安装」实现无人值守更新
 - **B站语音译文字**：可选 S2TT-2B/9B，句末把整句音频发给 Index-Echo，最终字幕用语音直译结果替换；S2ST-2B/9B 可把整句语音译成目标语语音（保留音色）
@@ -56,22 +56,27 @@ GitHub: <https://github.com/Linxi2134/simultranslate>
 
 ![字幕窗](docs/img/subtitle.png)
 
-### 界面主题
+### 界面
 
-标题栏右侧的 4 个小圆点，或「设置 → 外观 → 界面主题」下拉，可即时切换整套配色；主窗口、悬停卡片、字幕窗、屏幕面板、框选遮罩会一起换肤。
+按 **Windows 11 Fluent** 设计语言重做（v1.7.2）。不是换配色，是整套视觉系统：
+
+- **字体**：西文 Segoe UI Variable（Text / Display），中文微软雅黑 UI；标题 26px、正文 13px、说明 12px
+- **配色**：浅色 `#F3F3F3` 底 + 白色卡片，深色 `#202020` 底 + `#2C2C2C` 卡片；单一强调色 `#0067C0`（深色 `#60CDFF`），只在主操作出现
+- **控件**：4px 圆角、1px 描边、底边加深的 Fluent 按钮；输入框聚焦时下边框变强调色；复选框为实心强调色方块 + 白色勾
+- **布局**：统一 4px 栅格，标签列固定宽度，一屏只有一个主按钮；去掉卡片套卡片的边框，改用底色分层
+- **原生**：Win11 圆角窗口 + 深色标题栏（DWM），标题栏自带最小化/最大化/关闭
+
+主题三档：**跟随系统 / 浅色 / 深色**。标题栏右侧「◐」按钮或「设置 → 外观 → 界面主题」下拉即点即换，所有窗口一起换肤。
 
 | 主题 | 适用场景 |
 |---|---|
-| 深色（默认） | 夜间、全屏看视频/会议，不刺眼 |
-| 浅色 | 白天办公、明亮环境，接近系统设置风格 |
-| 科技蓝 | 深蓝底 + 青色高亮，偏「专业工具」观感 |
-| 纯白蓝 | 纯白卡片 + 亮蓝主色，最清爽 |
+| 跟随系统（默认） | 跟随 Windows 的应用主题，白天夜晚自动一致 |
+| 浅色 | 白天办公、明亮环境，和系统设置页同一套观感 |
+| 深色 | 夜间、全屏看视频/会议，不刺眼 |
 
 ![浅色主题](docs/img/theme_light.png)
 
-![科技蓝主题](docs/img/theme_blue.png)
-
-![纯白蓝主题](docs/img/theme_white.png)
+![深色主题](docs/img/theme_dark.png)
 
 ### 在线高精度引擎（可选）
 
@@ -182,7 +187,7 @@ python -m venv .venv
 
 ### 直接运行 EXE（不需要 Python）
 
-1. 从 [Releases](https://github.com/Linxi2134/simultranslate/releases) 下载 `SimulTranslate-v1.7.1-win64.zip`
+1. 从 [Releases](https://github.com/Linxi2134/simultranslate/releases) 下载 `SimulTranslate-v1.7.2-win64.zip`
 2. 解压到任意目录，双击 `SimulTranslate.exe`
 3. 首次运行若没有模型，会自动提示；也可先运行仓库里的 `下载模型.bat`，或执行 `tools\fetch_models.py --all`
 

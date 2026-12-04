@@ -29,16 +29,22 @@ class _Paragraph(QWidget):
         super().__init__(parent)
         self._line = line
         self._heading = heading
+        self._font_px = 19
+        self._show_source = True
+        self._src = ""
+        self._dst = ""
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(5)
         self.src_label = QLabel(self)
         self.src_label.setObjectName("ReaderSrc")
         self.src_label.setWordWrap(True)
+        self.src_label.setTextFormat(Qt.TextFormat.RichText)
         self.src_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.dst_label = QLabel(self)
         self.dst_label.setObjectName("ReaderHeading" if heading else "ReaderPara")
         self.dst_label.setWordWrap(True)
+        self.dst_label.setTextFormat(Qt.TextFormat.RichText)
         self.dst_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.dst_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
         lay.addWidget(self.src_label)
@@ -47,28 +53,50 @@ class _Paragraph(QWidget):
 
     def set_line(self, line: TranslatedLine) -> None:
         self._line = line
-        self.src_label.setText((line.src or "").strip())
-        self.dst_label.setText((line.dst or line.src or "").strip())
+        self._src = (line.src or "").strip()
+        self._dst = (line.dst or line.src or "").strip()
         self._heading = _is_heading(line)
         self.dst_label.setObjectName("ReaderHeading" if self._heading else "ReaderPara")
         self.dst_label.style().unpolish(self.dst_label)
         self.dst_label.style().polish(self.dst_label)
+        self._render()
 
     def apply_style(self, font_px: int, show_source: bool) -> None:
-        src_px = max(11, int(font_px * 0.68))
+        self._font_px = int(font_px)
+        self._show_source = bool(show_source)
+        self._render()
+
+    def _render(self) -> None:
+        src_px = max(11, int(self._font_px * 0.66))
+        dst_px = int(self._font_px * (1.25 if self._heading else 1.0))
         for label, px, bold in (
             (self.src_label, src_px, False),
-            (self.dst_label, int(font_px * (1.25 if self._heading else 1.0)), self._heading),
+            (self.dst_label, dst_px, self._heading),
         ):
             f = QFont(theme.font_family())
             f.setPixelSize(px)
             f.setBold(bold)
             label.setFont(f)
-        self.src_label.setStyleSheet(f"color: {theme.MUTED}; background: transparent;")
-        self.dst_label.setStyleSheet(
-            f"color: {theme.TEXT}; background: transparent;"
-        )
-        self.src_label.setVisible(bool(show_source and self.src_label.text().strip()))
+        self.src_label.setText(_rich(self._src, 1.6, src_px, False, theme.MUTED))
+        self.dst_label.setText(_rich(self._dst, 1.72, dst_px, self._heading, theme.TEXT))
+        self.src_label.setVisible(bool(self._show_source and self._src))
+
+
+def _rich(text: str, line_height: float, px: int, bold: bool = False, color: str = "") -> str:
+    """把纯文本包成富文本。
+
+    QLabel 的 QSS 没有 line-height，且富文本用的是 QTextDocument 自己的字号，
+    所以行高、字号、颜色都写进 HTML。
+    """
+    from html import escape
+
+    body = escape(text or "").replace("\n", "<br>")
+    css = f"line-height:{int(line_height * 100)}%;font-size:{px}px;"
+    if bold:
+        css += "font-weight:600;"
+    if color:
+        css += f"color:{color};"
+    return f'<div style="{css}">{body}</div>'
 
 
 def _is_heading(line: TranslatedLine) -> bool:
@@ -88,14 +116,46 @@ class ReaderWindow(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("同传小译 · 整页翻译")
-        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
-        self.resize(760, 820)
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.Window
+            | Qt.WindowType.WindowStaysOnTopHint
+        )
+        self.resize(780, 840)
         self._lines: list[TranslatedLine] = []
-        self._font_px = 20
+        self._font_px = 19
         self._show_source = True
+        self._drag_pos: QPoint | None = None
         self._build_ui()
         self.apply_theme()
         theme.on_changed(self._on_theme_changed)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        """按住标题栏区域拖动窗口（无边框窗口没有系统标题栏）。"""
+        if event.button() == Qt.MouseButton.LeftButton and event.position().y() <= 52:
+            handle = self.windowHandle()
+            if handle is not None and hasattr(handle, "startSystemMove"):
+                try:
+                    if handle.startSystemMove():
+                        event.accept()
+                        return
+                except Exception:  # noqa: BLE001
+                    pass
+            self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if self._drag_pos is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag_pos)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        self._drag_pos = None
+        super().mouseReleaseEvent(event)
 
     def _on_theme_changed(self, _name: str = "") -> None:
         self.apply_theme()
@@ -114,10 +174,17 @@ class ReaderWindow(QWidget):
 
         header = QFrame(root)
         header.setObjectName("ReaderHeader")
-        header.setFixedHeight(58)
+        header.setFixedHeight(52)
         head = QHBoxLayout(header)
-        head.setContentsMargins(18, 0, 10, 0)
-        head.setSpacing(10)
+        head.setContentsMargins(20, 0, 8, 0)
+        head.setSpacing(6)
+
+        def _sep() -> QFrame:
+            line = QFrame(header)
+            line.setFixedSize(1, 16)
+            line.setStyleSheet(f"background: {theme.rgba(theme.TEXT, 0.10)};")
+            return line
+
         title = QLabel("整页翻译", header)
         title.setObjectName("ReaderTitle")
         head.addWidget(title)
@@ -128,32 +195,42 @@ class ReaderWindow(QWidget):
 
         self.btn_refresh = QPushButton("重新识别", header)
         self.btn_refresh.setObjectName("GhostBtn")
+        self.btn_refresh.setFixedHeight(28)
         self.btn_refresh.clicked.connect(self.refreshRequested.emit)
         head.addWidget(self.btn_refresh)
+
+        head.addWidget(_sep())
 
         self.btn_source = QPushButton("双语", header)
         self.btn_source.setObjectName("GhostBtn")
         self.btn_source.setCheckable(True)
         self.btn_source.setChecked(True)
+        self.btn_source.setFixedHeight(28)
         self.btn_source.toggled.connect(self._on_source_toggled)
         head.addWidget(self.btn_source)
 
         self.btn_small = QPushButton("A−", header)
         self.btn_small.setObjectName("SmallBtn")
+        self.btn_small.setFixedSize(36, 28)
         self.btn_small.clicked.connect(lambda: self._change_font(-2))
         head.addWidget(self.btn_small)
         self.btn_big = QPushButton("A+", header)
         self.btn_big.setObjectName("SmallBtn")
+        self.btn_big.setFixedSize(36, 28)
         self.btn_big.clicked.connect(lambda: self._change_font(2))
         head.addWidget(self.btn_big)
 
+        head.addWidget(_sep())
+
         self.btn_copy = QPushButton("复制译文", header)
         self.btn_copy.setObjectName("GhostBtn")
+        self.btn_copy.setFixedHeight(28)
         self.btn_copy.clicked.connect(self._copy)
         head.addWidget(self.btn_copy)
 
         self.btn_overlay = QPushButton("覆盖原文", header)
         self.btn_overlay.setObjectName("GhostBtn")
+        self.btn_overlay.setFixedHeight(28)
         self.btn_overlay.setToolTip("把译文直接画在原文段落位置（覆盖层）")
         self.btn_overlay.clicked.connect(self.overlayRequested.emit)
         head.addWidget(self.btn_overlay)
@@ -162,6 +239,7 @@ class ReaderWindow(QWidget):
         self.btn_top.setObjectName("GhostBtn")
         self.btn_top.setCheckable(True)
         self.btn_top.setChecked(True)
+        self.btn_top.setFixedHeight(28)
         self.btn_top.toggled.connect(self._on_top_toggled)
         head.addWidget(self.btn_top)
 
@@ -178,8 +256,8 @@ class ReaderWindow(QWidget):
         self.content = QWidget()
         self.content.setObjectName("ReaderBody")
         self.content_lay = QVBoxLayout(self.content)
-        self.content_lay.setContentsMargins(30, 24, 30, 28)
-        self.content_lay.setSpacing(20)
+        self.content_lay.setContentsMargins(40, 30, 40, 36)
+        self.content_lay.setSpacing(22)
         self.content_lay.addStretch(1)
         self.scroll.setWidget(self.content)
         root_lay.addWidget(self.scroll, 1)
@@ -225,7 +303,7 @@ class ReaderWindow(QWidget):
         if region is not None and screen is not None:
             x, y, w, h = region.logical_rect()
             geo = screen.availableGeometry()
-            width = min(780, max(560, int(geo.width() * 0.42)))
+            width = min(820, max(560, int(geo.width() * 0.42)))
             height = min(860, max(520, int(geo.height() * 0.82)))
             px = int(x + w + 16)
             if px + width > geo.right() - 8:
@@ -236,7 +314,7 @@ class ReaderWindow(QWidget):
             self.resize(width, height)
             self.move(QPoint(px, py))
         else:
-            self.resize(760, 820)
+            self.resize(780, 840)
             self.move(QGuiApplication.primaryScreen().availableGeometry().center() - self.rect().center())
         self.show()
         self.raise_()

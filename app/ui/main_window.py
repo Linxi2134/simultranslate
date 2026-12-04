@@ -1,4 +1,4 @@
-"""主窗口：同传 / 屏幕翻译 / 设置 三页深色控制面板。
+"""主窗口：同传 / 屏幕翻译 / 设置 三页控制面板（Fluent 风格）。
 
 契约::
 
@@ -17,7 +17,7 @@ import os
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, QPointF, QRectF, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -43,6 +43,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QProgressDialog,
@@ -102,7 +103,7 @@ class _TitleBar(QFrame):
     def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
         self.setObjectName("TitleBar")
-        self.setFixedHeight(60)
+        self.setFixedHeight(48)
         self._drag_pos: QPoint | None = None
         self._moved = False
 
@@ -162,55 +163,6 @@ class _ComboBox(QComboBox):
         painter.end()
 
 
-class _ThemeDot(QPushButton):
-    """标题栏上的主题切换圆点（18x18，用该主题自身的面板色填充）。"""
-
-    def __init__(self, key: str, palette: theme.Theme, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.theme_key = key
-        self._palette = palette
-        self._ring = theme.TEXT
-        self.setObjectName("ThemeDot")
-        self.setCheckable(True)
-        self.setFixedSize(18, 18)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setToolTip(f"主题：{palette.label}")
-        self.toggled.connect(self._sync_check)
-        self._restyle()
-
-    def _sync_check(self, checked: bool = False) -> None:
-        """选中时显示勾，避免四个色点里看不出当前主题。"""
-        self.setText("✓" if checked else "")
-
-    def set_ring_color(self, color: str) -> None:
-        """主题切换后刷新“选中描边”颜色。"""
-        if color != self._ring:
-            self._ring = color
-            self._restyle()
-
-    def _restyle(self) -> None:
-        t = self._palette
-        contrast = "#ffffff" if t.dark else "#0b1220"
-        self.setStyleSheet(
-            f"""
-            #ThemeDot {{
-                background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
-                    stop:0 {t.panel}, stop:1 {t.bg});
-                border: 2px solid {t.border_strong};
-                border-radius: 9px;
-                color: {contrast};
-                font-size: 8pt;
-                font-weight: 700;
-                padding: 0px;
-                min-width: 18px; max-width: 18px;
-                min-height: 18px; max-height: 18px;
-            }}
-            #ThemeDot:hover {{ border: 2px solid {t.primary_hover}; }}
-            #ThemeDot:checked {{ border: 2px solid {t.primary}; }}
-            """
-        )
-
-
 class _Table(QTableWidget):
     """带空表占位提示的表格：行数变化时自动显 / 隐中间的灰字提示。"""
 
@@ -267,14 +219,14 @@ def _make_card(
     card = QFrame()
     card.setObjectName("Card")
     lay = QVBoxLayout(card)
-    lay.setContentsMargins(16, 11, 16, 12)
-    lay.setSpacing(9)
+    lay.setContentsMargins(20, 16, 20, 18)
+    lay.setSpacing(12)
     head = QHBoxLayout()
     head.setContentsMargins(0, 0, 0, 0)
     head.setSpacing(8)
     col = QVBoxLayout()
     col.setContentsMargins(0, 0, 0, 0)
-    col.setSpacing(1)
+    col.setSpacing(2)
     t = QLabel(title, card)
     t.setObjectName("CardTitle")
     col.addWidget(t)
@@ -300,8 +252,8 @@ def _stat_card(parent: QWidget, label: str) -> tuple[QFrame, QLabel]:
     box = QFrame(parent)
     box.setObjectName("StatCard")
     lay = QVBoxLayout(box)
-    lay.setContentsMargins(11, 4, 11, 5)
-    lay.setSpacing(0)
+    lay.setContentsMargins(0, 2, 0, 6)
+    lay.setSpacing(1)
     value = QLabel("—", box)
     value.setObjectName("StatValue")
     cap = QLabel(label, box)
@@ -328,7 +280,7 @@ def _status_row(parent: QWidget, text: str = "就绪") -> tuple[QHBoxLayout, QLa
     return row, dot, lb
 
 
-def _form_label(text: str, parent: QWidget, width: int = 0) -> QLabel:
+def _form_label(text: str, parent: QWidget, width: int = 88) -> QLabel:
     lb = QLabel(text, parent)
     lb.setObjectName("Muted")
     if width:
@@ -437,8 +389,8 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(f"{APP_NAME_CN} · 本地实时同传")
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Window)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setMinimumSize(1000, 660)
-        self.resize(1180, 780)
+        self.setMinimumSize(1020, 700)
+        self.resize(1180, 820)
 
         self.subtitle = SubtitleWindow()
         self.panel = ScreenPanel()
@@ -564,73 +516,58 @@ class MainWindow(QMainWindow):
     def _build_titlebar(self) -> _TitleBar:
         self.titlebar = _TitleBar(self.root)
         tb = QHBoxLayout(self.titlebar)
-        tb.setContentsMargins(16, 0, 10, 0)
-        tb.setSpacing(10)
+        tb.setContentsMargins(14, 0, 6, 0)
+        tb.setSpacing(8)
         vcenter = Qt.AlignmentFlag.AlignVCenter
 
         # Logo
         self._logo = QLabel("译", self.titlebar)
         self._logo.setObjectName("LogoMark")
-        self._logo.setFixedSize(34, 34)
+        self._logo.setFixedSize(26, 26)
         self._logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
         tb.addWidget(self._logo, 0, vcenter)
+        tb.addSpacing(2)
 
-        # 名称 + 副标题（竖排）
-        brand = QVBoxLayout()
-        brand.setContentsMargins(0, 0, 0, 0)
-        brand.setSpacing(0)
         self._app_title = QLabel(APP_NAME_CN, self.titlebar)
         self._app_title.setObjectName("AppTitle")
-        self._app_sub = QLabel("本地实时同传 · 屏幕翻译 · 0.6B 模型", self.titlebar)
-        self._app_sub.setObjectName("AppSubtitle")
-        brand.addWidget(self._app_title)
-        brand.addWidget(self._app_sub)
-        tb.addLayout(brand)
+        tb.addWidget(self._app_title, 0, vcenter)
 
-        # 版本号胶囊
+        # 版本号
         self._version_chip = QLabel(f"v{VERSION}", self.titlebar)
         self._version_chip.setObjectName("VersionChip")
         self._version_chip.setAlignment(Qt.AlignmentFlag.AlignCenter)
         tb.addWidget(self._version_chip, 0, vcenter)
-        tb.addSpacing(4)
+        tb.addSpacing(6)
 
-        # 运行状态：圆点 + 徽标（固定 24 高，垂直居中）
+        # 运行状态：圆点 + 文本（无底色，避免标题栏堆徽标）
         self._status_dot = QLabel("●", self.titlebar)
         self._status_dot.setObjectName("Dot")
-        self._status_dot.setFixedWidth(12)
+        self._status_dot.setFixedWidth(10)
         self._status_dot.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._status_dot.setStyleSheet(f"color: {theme.MUTED};")
+        self._status_dot.setStyleSheet(f"color: {theme.MUTED}; font-size: 9px;")
         tb.addWidget(self._status_dot, 0, vcenter)
 
         self._title_state = QLabel("空闲", self.titlebar)
-        self._title_state.setObjectName("Badge")
-        self._title_state.setFixedHeight(24)
+        self._title_state.setObjectName("TitleState")
         self._title_state.setAlignment(Qt.AlignmentFlag.AlignCenter)
         tb.addWidget(self._title_state, 0, vcenter)
         tb.addStretch(1)
 
-        # 主题切换：4 个圆点
-        theme_lb = QLabel("主题", self.titlebar)
-        theme_lb.setObjectName("Muted")
-        f = theme_lb.font()
-        f.setPointSizeF(8.0)
-        theme_lb.setFont(f)
-        tb.addWidget(theme_lb, 0, vcenter)
+        # 主题：图标按钮 + 菜单
+        self._theme_menu = QMenu(self.titlebar)
+        self._theme_actions: dict[str, object] = {}
+        for key, label in theme.THEME_CHOICES:
+            act = self._theme_menu.addAction(label)
+            act.setCheckable(True)
+            act.triggered.connect(lambda _=False, k=key: self._set_theme(k))
+            self._theme_actions[key] = act
 
-        dots = QHBoxLayout()
-        dots.setContentsMargins(0, 0, 0, 0)
-        dots.setSpacing(5)
-        self._theme_group = QButtonGroup(self)
-        self._theme_group.setExclusive(True)
-        self._theme_dots: dict[str, _ThemeDot] = {}
-        for key, palette in theme.THEMES.items():
-            dot = _ThemeDot(key, palette, self.titlebar)
-            dot.clicked.connect(lambda _=False, k=key: self._set_theme(k))
-            self._theme_group.addButton(dot)
-            self._theme_dots[key] = dot
-            dots.addWidget(dot, 0, vcenter)
-        tb.addLayout(dots)
-        tb.addSpacing(6)
+        self._btn_theme = QPushButton("◐", self.titlebar)
+        self._btn_theme.setObjectName("IconBtn")
+        self._btn_theme.setToolTip("外观：跟随系统 / 浅色 / 深色")
+        self._btn_theme.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_theme.clicked.connect(self._show_theme_menu)
+        tb.addWidget(self._btn_theme, 0, vcenter)
 
         # 窗口按钮
         self._btn_min = QPushButton("–", self.titlebar)
@@ -639,6 +576,12 @@ class MainWindow(QMainWindow):
         self._btn_min.clicked.connect(self.showMinimized)
         tb.addWidget(self._btn_min, 0, vcenter)
 
+        self._btn_max = QPushButton("□", self.titlebar)
+        self._btn_max.setObjectName("WinBtn")
+        self._btn_max.setToolTip("最大化")
+        self._btn_max.clicked.connect(self._toggle_max)
+        tb.addWidget(self._btn_max, 0, vcenter)
+
         self._btn_close = QPushButton("✕", self.titlebar)
         self._btn_close.setObjectName("WinCloseBtn")
         self._btn_close.setToolTip("关闭")
@@ -646,19 +589,26 @@ class MainWindow(QMainWindow):
         tb.addWidget(self._btn_close, 0, vcenter)
         return self.titlebar
 
+    def _toggle_max(self) -> None:
+        if self.isMaximized():
+            self.showNormal()
+            self._btn_max.setText("□")
+        else:
+            self.showMaximized()
+            self._btn_max.setText("❐")
+
+    def _show_theme_menu(self) -> None:
+        btn = self._btn_theme
+        self._theme_menu.exec(btn.mapToGlobal(QPoint(0, btn.height() + 4)))
+
     # ------------------------------------------------------------ 左侧导航
     def _build_nav(self, parent: QWidget) -> QFrame:
         nav = QFrame(parent)
         nav.setObjectName("NavBar")
-        nav.setFixedWidth(200)
+        nav.setFixedWidth(196)
         nav_lay = QVBoxLayout(nav)
-        nav_lay.setContentsMargins(12, 14, 12, 12)
-        nav_lay.setSpacing(6)
-
-        section = QLabel("导航", nav)
-        section.setObjectName("NavSection")
-        nav_lay.addWidget(section)
-        nav_lay.addSpacing(2)
+        nav_lay.setContentsMargins(8, 10, 8, 10)
+        nav_lay.setSpacing(2)
 
         self._nav_group = QButtonGroup(self)
         self._nav_group.setExclusive(True)
@@ -675,8 +625,8 @@ class MainWindow(QMainWindow):
             btn.setCheckable(True)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.setToolTip(tip)
-            btn.setMinimumHeight(40)
-            btn.setIconSize(QSize(18, 18))
+            btn.setMinimumHeight(34)
+            btn.setIconSize(QSize(16, 16))
             btn.clicked.connect(lambda _=False, i=idx: self._switch_page(i))
             btn.toggled.connect(lambda _=False: self._refresh_nav_icons())
             self._nav_group.addButton(btn, idx)
@@ -687,8 +637,8 @@ class MainWindow(QMainWindow):
         foot = QFrame(nav)
         foot.setObjectName("NavFoot")
         foot_lay = QVBoxLayout(foot)
-        foot_lay.setContentsMargins(12, 9, 12, 9)
-        foot_lay.setSpacing(3)
+        foot_lay.setContentsMargins(10, 6, 10, 4)
+        foot_lay.setSpacing(2)
         self._nav_hint = QLabel("Ctrl+Alt+S 框选\nCtrl+Alt+L 同传", foot)
         self._nav_hint.setObjectName("NavHint")
         self._nav_hint.setWordWrap(True)
@@ -703,10 +653,10 @@ class MainWindow(QMainWindow):
     def _build_statusbar(self) -> QFrame:
         status = QFrame(self.root)
         status.setObjectName("StatusBar")
-        status.setFixedHeight(40)
+        status.setFixedHeight(32)
         sb = QHBoxLayout(status)
-        sb.setContentsMargins(16, 0, 8, 0)
-        sb.setSpacing(8)
+        sb.setContentsMargins(16, 0, 6, 0)
+        sb.setSpacing(10)
         vcenter = Qt.AlignmentFlag.AlignVCenter
 
         self._model_summary = QLabel("模型 ?", status)
@@ -717,22 +667,23 @@ class MainWindow(QMainWindow):
         self._latency_label = QLabel("延迟  —", status)
         self._latency_label.setObjectName("StatusText")
         sb.addWidget(self._latency_label, 0, vcenter)
+        sb.addStretch(1)
 
+        # 单项模型徽标：仅用于 tooltip / 汇总，不在状态栏占位
         self._badges: dict[str, QLabel] = {}
         for key, name in MODEL_LABELS:
             lb = QLabel(f"{name} ?", status)
             lb.setObjectName("Chip")
             lb.setToolTip(f"{name} 模型状态")
+            lb.setVisible(False)
             self._badges[key] = lb
-            sb.addWidget(lb, 0, vcenter)
-        sb.addStretch(1)
 
         self._btn_log = QPushButton("日志", status)
         self._btn_log.setObjectName("GhostBtn")
         self._btn_log.setCheckable(True)
         self._btn_log.setToolTip("显示/隐藏运行日志")
         self._btn_log.setFixedHeight(24)
-        self._btn_log.setStyleSheet("font-size: 8.5pt; padding: 2px 10px;")
+        self._btn_log.setStyleSheet("font-size: 12px; padding: 1px 10px;")
         self._btn_log.toggled.connect(self._toggle_log)
         sb.addWidget(self._btn_log, 0, vcenter)
 
@@ -752,17 +703,14 @@ class MainWindow(QMainWindow):
     def _page_shell(
         self, title: str, desc: str, eyebrow: str = ""
     ) -> tuple[QWidget, QVBoxLayout]:
+        """页面骨架：标题 + 说明 + 内容。``eyebrow`` 保留参数但不再渲染。"""
         page = QWidget()
         lay = QVBoxLayout(page)
-        lay.setContentsMargins(26, 20, 26, 20)
+        lay.setContentsMargins(28, 20, 28, 20)
         lay.setSpacing(16)
         head = QVBoxLayout()
         head.setContentsMargins(0, 0, 0, 0)
-        head.setSpacing(1)
-        if eyebrow:
-            eb = QLabel(eyebrow, page)
-            eb.setObjectName("Eyebrow")
-            head.addWidget(eb)
+        head.setSpacing(4)
         t = QLabel(title, page)
         t.setObjectName("PageTitle")
         d = QLabel(desc, page)
@@ -790,15 +738,16 @@ class MainWindow(QMainWindow):
         )
         grid = QGridLayout()
         grid.setHorizontalSpacing(10)
-        grid.setVerticalSpacing(7)
+        grid.setVerticalSpacing(5)
         grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(3, 1)
 
-        grid.addWidget(_form_label("音源", src_card, 64), 0, 0)
+        grid.addWidget(_form_label("音源", src_card), 0, 0)
         self.cb_source = _ComboBox(src_card)
         for code, label in SOURCE_LABELS:
             self.cb_source.addItem(label, code)
         self.cb_source.currentIndexChanged.connect(self._on_source_changed)
-        grid.addWidget(self.cb_source, 0, 1)
+        grid.addWidget(self.cb_source, 0, 1, 1, 3)
 
         self.btn_file = QPushButton("选择文件…", src_card)
         self.btn_file.setObjectName("GhostBtn")
@@ -806,24 +755,25 @@ class MainWindow(QMainWindow):
         self.btn_file.setVisible(False)
         grid.addWidget(self.btn_file, 0, 2)
 
-        grid.addWidget(_form_label("设备", src_card, 64), 1, 0)
+        grid.addWidget(_form_label("设备", src_card), 1, 0)
         self.cb_device = _ComboBox(src_card)
         self.cb_device.setMinimumWidth(150)
-        grid.addWidget(self.cb_device, 1, 1)
+        grid.addWidget(self.cb_device, 1, 1, 1, 2)
         self.btn_refresh_dev = QPushButton("刷新", src_card)
         self.btn_refresh_dev.setObjectName("GhostBtn")
+        self.btn_refresh_dev.setFixedWidth(64)
         self.btn_refresh_dev.clicked.connect(lambda: self._fill_devices(force=True))
-        grid.addWidget(self.btn_refresh_dev, 1, 2)
+        grid.addWidget(self.btn_refresh_dev, 1, 3)
 
-        grid.addWidget(_form_label("源语言", src_card, 64), 2, 0)
+        # 语言对放同一行，省一行高度
+        grid.addWidget(_form_label("源语言", src_card), 2, 0)
         self.cb_src_lang = _ComboBox(src_card)
-        grid.addWidget(self.cb_src_lang, 2, 1, 1, 2)
-
-        grid.addWidget(_form_label("目标语言", src_card, 64), 3, 0)
+        grid.addWidget(self.cb_src_lang, 2, 1)
+        grid.addWidget(_form_label("目标语言", src_card, 72), 2, 2)
         self.cb_tgt_lang = _ComboBox(src_card)
-        grid.addWidget(self.cb_tgt_lang, 3, 1, 1, 2)
+        grid.addWidget(self.cb_tgt_lang, 2, 3)
 
-        grid.addWidget(_form_label("翻译引擎", src_card, 64), 4, 0)
+        grid.addWidget(_form_label("翻译引擎", src_card), 3, 0)
         self.cb_live_mt = _ComboBox(src_card)
         self.cb_live_mt.addItem("高质量：NLLB-600M（本地推荐，约 0.3s/句）", "quality")
         self.cb_live_mt.addItem(
@@ -836,15 +786,22 @@ class MainWindow(QMainWindow):
             "在线·预览：B站 Index-Translate-35B-A3B（较慢，质量最高）", "bili-35b"
         )
         self.cb_live_mt.addItem("快速：Opus-MT（本地，省 CPU，片段译文较粗）", "fast")
-        grid.addWidget(self.cb_live_mt, 4, 1, 1, 2)
+        grid.addWidget(self.cb_live_mt, 3, 1, 1, 3)
 
-        self.cb_tts = QCheckBox("语音朗读译文（TTS，可选）", src_card)
-        grid.addWidget(self.cb_tts, 5, 0, 1, 3)
-        self.cb_refine = QCheckBox("句末整句精修（更准，约 +0.3~1s 延迟）", src_card)
+        self.cb_tts = QCheckBox("语音朗读译文（TTS）", src_card)
+        self.cb_tts.setToolTip("译文转成语音播放（MeloTTS，本地）")
+        self.cb_refine = QCheckBox("句末整句精修", src_card)
         self.cb_refine.setChecked(True)
-        grid.addWidget(self.cb_refine, 6, 0, 1, 3)
+        self.cb_refine.setToolTip("句末用整句重新翻译，更准，约 +0.3~1s 延迟")
+        check_row = QHBoxLayout()
+        check_row.setContentsMargins(0, 2, 0, 2)
+        check_row.setSpacing(18)
+        check_row.addWidget(self.cb_tts)
+        check_row.addWidget(self.cb_refine)
+        check_row.addStretch(1)
+        grid.addLayout(check_row, 4, 0, 1, 4)
 
-        grid.addWidget(_form_label("语音译文字", src_card, 64), 7, 0)
+        grid.addWidget(_form_label("语音译文字", src_card), 5, 0)
         self.cb_speech = _ComboBox(src_card)
         self.cb_speech.addItem("本地流式：ASR + 本地翻译（默认，全离线）", "local")
         self.cb_speech.addItem("B站 S2TT-2B：语音直译字幕（在线，快）", "s2tt-2b")
@@ -854,9 +811,9 @@ class MainWindow(QMainWindow):
             "片段仍由本地 ASR/MT 实时显示。公开接口目前主要支持中文语音→英/日/西/韩等，"
             "英文→中文会自动回退本地整句精修。"
         )
-        grid.addWidget(self.cb_speech, 7, 1, 1, 2)
+        grid.addWidget(self.cb_speech, 5, 1, 1, 3)
 
-        grid.addWidget(_form_label("语音译语音", src_card, 64), 8, 0)
+        grid.addWidget(_form_label("语音译语音", src_card), 6, 0)
         self.cb_s2st = _ComboBox(src_card)
         self.cb_s2st.addItem("关闭（字幕模式）", "")
         self.cb_s2st.addItem("B站 S2ST-2B：语音译语音（在线，实验）", "2b")
@@ -865,7 +822,7 @@ class MainWindow(QMainWindow):
             "句末上传整句音频，播放保留音色的目标语语音；公开接口目前主要支持中文语音"
             "→英/日/西/韩，其他方向会跳过。播放期间会暂停采集以避免回环。"
         )
-        grid.addWidget(self.cb_s2st, 8, 1, 1, 2)
+        grid.addWidget(self.cb_s2st, 6, 1, 1, 3)
         src_lay.addLayout(grid)
         src_lay.addStretch(1)
         top.addWidget(src_card, 3)
@@ -879,11 +836,11 @@ class MainWindow(QMainWindow):
         row.setSpacing(8)
         self.btn_start_live = QPushButton("开始同传", ctl_card)
         self.btn_start_live.setObjectName("PrimaryBtn")
-        self.btn_start_live.setMinimumHeight(40)
+        self.btn_start_live.setMinimumHeight(34)
         self.btn_start_live.clicked.connect(self._on_start_live)
         self.btn_stop_live = QPushButton("停止", ctl_card)
         self.btn_stop_live.setObjectName("DangerBtn")
-        self.btn_stop_live.setMinimumHeight(40)
+        self.btn_stop_live.setMinimumHeight(34)
         self.btn_stop_live.setEnabled(False)
         self.btn_stop_live.clicked.connect(self._on_stop_live)
         row.addWidget(self.btn_start_live, 1)
@@ -906,17 +863,21 @@ class MainWindow(QMainWindow):
 
         self.btn_subtitle = QPushButton("显示字幕窗", ctl_card)
         self.btn_subtitle.setObjectName("GhostBtn")
-        self.btn_subtitle.setMinimumHeight(28)
+        self.btn_subtitle.setMinimumHeight(30)
         self.btn_subtitle.clicked.connect(self.toggle_subtitle)
-        ctl_lay.addWidget(self.btn_subtitle)
 
         self.btn_sub_move = QPushButton("移动字幕", ctl_card)
         self.btn_sub_move.setObjectName("GhostBtn")
         self.btn_sub_move.setCheckable(True)
-        self.btn_sub_move.setMinimumHeight(28)
+        self.btn_sub_move.setMinimumHeight(30)
         self.btn_sub_move.setToolTip("开启后字幕窗可拖动/滚轮缩放；完成后取消勾选恢复点击穿透")
         self.btn_sub_move.toggled.connect(self._on_sub_move_toggled)
-        ctl_lay.addWidget(self.btn_sub_move)
+
+        sub_row = QHBoxLayout()
+        sub_row.setSpacing(8)
+        sub_row.addWidget(self.btn_subtitle, 1)
+        sub_row.addWidget(self.btn_sub_move, 1)
+        ctl_lay.addLayout(sub_row)
         top.addWidget(ctl_card, 2)
         lay.addLayout(top)
 
@@ -952,8 +913,8 @@ class MainWindow(QMainWindow):
             "区域与识别", "先框选区域，再按间隔截图识别。"
         )
         self.btn_region = QPushButton("框选区域", region_card)
-        self.btn_region.setObjectName("PrimaryBtn")
-        self.btn_region.setMinimumHeight(40)
+        self.btn_region.setObjectName("GhostBtn")
+        self.btn_region.setMinimumHeight(36)
         self.btn_region.clicked.connect(self._on_select_region)
         region_lay.addWidget(self.btn_region)
 
@@ -976,19 +937,22 @@ class MainWindow(QMainWindow):
 
         reader_row = QHBoxLayout()
         reader_row.setSpacing(8)
-        reader_row.addWidget(self.btn_reader, 1)
-        reader_row.addWidget(self.btn_overlay, 1)
+        self.btn_reader.setFixedWidth(176)
+        self.btn_overlay.setFixedWidth(176)
+        reader_row.addWidget(self.btn_reader)
+        reader_row.addWidget(self.btn_overlay)
+        reader_row.addStretch(1)
         region_lay.addLayout(reader_row)
         region_lay.addWidget(_divider(region_card))
 
         grid = QGridLayout()
         grid.setHorizontalSpacing(10)
-        grid.setVerticalSpacing(8)
+        grid.setVerticalSpacing(6)
         grid.setColumnStretch(1, 1)
-        grid.addWidget(_form_label("目标语言", region_card, 64), 0, 0)
+        grid.addWidget(_form_label("目标语言", region_card), 0, 0)
         self.cb_screen_tgt = _ComboBox(region_card)
         grid.addWidget(self.cb_screen_tgt, 0, 1)
-        grid.addWidget(_form_label("翻译引擎", region_card, 64), 1, 0)
+        grid.addWidget(_form_label("翻译引擎", region_card), 1, 0)
         self.cb_screen_mt = _ComboBox(region_card)
         self.cb_screen_mt.addItem("高质量：NLLB-600M（本地推荐）", "quality")
         self.cb_screen_mt.addItem("在线·快：B站 Index-Translate-2B", "bili-2b")
@@ -996,7 +960,7 @@ class MainWindow(QMainWindow):
         self.cb_screen_mt.addItem("在线·预览：B站 Index-Translate-35B-A3B", "bili-35b")
         self.cb_screen_mt.addItem("快速：Opus-MT（更省 CPU）", "fast")
         grid.addWidget(self.cb_screen_mt, 1, 1)
-        grid.addWidget(_form_label("刷新间隔", region_card, 64), 2, 0)
+        grid.addWidget(_form_label("刷新间隔", region_card), 2, 0)
         self.sb_interval = QDoubleSpinBox(region_card)
         self.sb_interval.setRange(0.3, 10.0)
         self.sb_interval.setSingleStep(0.1)
@@ -1032,11 +996,11 @@ class MainWindow(QMainWindow):
         actions.setSpacing(8)
         self.btn_start_screen = QPushButton("开始", param_card)
         self.btn_start_screen.setObjectName("PrimaryBtn")
-        self.btn_start_screen.setMinimumHeight(40)
+        self.btn_start_screen.setMinimumHeight(34)
         self.btn_start_screen.clicked.connect(self._on_start_screen)
         self.btn_stop_screen = QPushButton("停止", param_card)
         self.btn_stop_screen.setObjectName("DangerBtn")
-        self.btn_stop_screen.setMinimumHeight(40)
+        self.btn_stop_screen.setMinimumHeight(34)
         self.btn_stop_screen.setEnabled(False)
         self.btn_stop_screen.clicked.connect(self._on_stop_screen)
         actions.addWidget(self.btn_start_screen, 1)
@@ -1046,8 +1010,13 @@ class MainWindow(QMainWindow):
         self.btn_panel = QPushButton("显示悬浮面板", param_card)
         self.btn_panel.setObjectName("GhostBtn")
         self.btn_panel.setMinimumHeight(30)
+        self.btn_panel.setFixedWidth(132)
         self.btn_panel.clicked.connect(self.toggle_panel)
-        param_lay.addWidget(self.btn_panel)
+        panel_row = QHBoxLayout()
+        panel_row.setContentsMargins(0, 0, 0, 0)
+        panel_row.addWidget(self.btn_panel)
+        panel_row.addStretch(1)
+        param_lay.addLayout(panel_row)
         top.addWidget(param_card, 3)
         lay.addLayout(top)
 
@@ -1080,7 +1049,7 @@ class MainWindow(QMainWindow):
         )
         a_grid = QGridLayout()
         a_grid.setHorizontalSpacing(12)
-        a_grid.setVerticalSpacing(9)
+        a_grid.setVerticalSpacing(6)
         a_grid.setColumnStretch(1, 1)
         a_grid.setColumnStretch(3, 1)
         a_grid.addWidget(_form_label("界面主题", appear_card), 0, 0)
@@ -1103,7 +1072,7 @@ class MainWindow(QMainWindow):
         )
         grid = QGridLayout()
         grid.setHorizontalSpacing(12)
-        grid.setVerticalSpacing(8)
+        grid.setVerticalSpacing(6)
         for col in (1, 3, 5, 7):
             grid.setColumnStretch(col, 1)
 
@@ -1161,7 +1130,7 @@ class MainWindow(QMainWindow):
         )
         hk_grid = QGridLayout()
         hk_grid.setHorizontalSpacing(12)
-        hk_grid.setVerticalSpacing(7)
+        hk_grid.setVerticalSpacing(5)
         hk_grid.setColumnStretch(1, 1)
         self.hk_fields: dict[str, QLineEdit] = {}
         from app.ui.hotkeys import ACTION_LABELS, DEFAULT_MAPPING
@@ -1176,6 +1145,7 @@ class MainWindow(QMainWindow):
             le = QLineEdit(hk_card)
             le.setText(spec)
             le.setPlaceholderText("Ctrl+Alt+S")
+            le.setMaximumWidth(360)
             self.hk_fields[action] = le
             hk_grid.addWidget(le, r, 1)
             r += 1
@@ -1320,7 +1290,7 @@ class MainWindow(QMainWindow):
         table = _Table(0, len(headers), placeholder, parent)
         table.setHorizontalHeaderLabels(headers)
         table.verticalHeader().setVisible(False)
-        table.verticalHeader().setDefaultSectionSize(34)
+        table.verticalHeader().setDefaultSectionSize(32)
         table.setShowGrid(False)
         table.setWordWrap(True)
         table.setAlternatingRowColors(True)
@@ -2666,17 +2636,17 @@ class MainWindow(QMainWindow):
     def _update_title_state(self) -> None:
         if self._live_running and self._screen_running:
             self._title_state.setText("同传 + 屏幕翻译")
-            obj, color = "BadgeOk", theme.SUCCESS
+            color = theme.SUCCESS
         elif self._live_running:
             self._title_state.setText("同传中")
-            obj, color = "BadgeOk", theme.SUCCESS
+            color = theme.SUCCESS
         elif self._screen_running:
             self._title_state.setText("屏幕翻译中")
-            obj, color = "BadgeOk", theme.PRIMARY
+            color = theme.PRIMARY
         else:
             self._title_state.setText("空闲")
-            obj, color = "Badge", theme.MUTED
-        self._set_badge_style(obj)
+            color = theme.MUTED
+        self._title_state.setStyleSheet(f"color: {color}; font-size: 12px;")
         self._set_dot_color(self._status_dot, color)
         self._set_dot_color(getattr(self, "_live_dot", None), color)
         self._set_dot_color(
@@ -2685,14 +2655,8 @@ class MainWindow(QMainWindow):
         )
 
     def _set_badge_style(self, object_name: str) -> None:
-        """切换徽标 objectName 并重刷 QSS（Badge / BadgeOk / BadgeOff）。"""
-        lb = getattr(self, "_title_state", None)
-        if lb is None:
-            return
-        if lb.objectName() != object_name:
-            lb.setObjectName(object_name)
-        lb.style().unpolish(lb)
-        lb.style().polish(lb)
+        """兼容旧接口：标题状态文本不再使用底色徽标。"""
+        return
 
     @staticmethod
     def _set_dot_color(dot: QLabel | None, color: str) -> None:
@@ -2708,21 +2672,24 @@ class MainWindow(QMainWindow):
             self._set_theme(str(key))
 
     def _set_theme(self, key: str) -> None:
-        """切换界面主题：非法 key 直接忽略；同步主题点、导航图标、表格文字色。"""
-        if key not in theme.THEMES:
-            return
-        palette = theme.THEMES[key]
-        changed = key != theme.theme_name()
+        """切换界面主题：system / light / dark（兼容旧的 blue / white 键）。"""
+        key = {"blue": "dark", "white": "light"}.get(key, key)
+        if key not in ("system", "light", "dark"):
+            key = theme.DEFAULT_THEME
+        resolved = theme.resolve_name(key)
+        changed = resolved != theme.theme_name() or key != theme.theme_choice()
         self.settings.theme = key
 
         app = QApplication.instance()
         if app is not None and (changed or not getattr(app, "_simul_theme_font", None)):
             theme.apply(app, key)
 
-        # 4 个主题点：选中态 + 描边色跟随当前主题文字色
-        for dot_key, dot in getattr(self, "_theme_dots", {}).items():
-            dot.setChecked(dot_key == key)
-            dot.set_ring_color(theme.TEXT)
+        # 标题栏主题菜单：勾选当前项
+        for menu_key, act in getattr(self, "_theme_actions", {}).items():
+            try:
+                act.setChecked(menu_key == key)
+            except Exception:  # noqa: BLE001
+                pass
 
         # 设置页下拉（防递归）
         combo = getattr(self, "cb_theme", None)
@@ -2734,8 +2701,15 @@ class MainWindow(QMainWindow):
         self._refresh_nav_icons()
         self._refresh_table_colors()
         self._update_title_state()
+        try:
+            from app.ui import win_effects
+
+            win_effects.set_dark_mode(win_effects.hwnd_of(self), theme.theme().dark)
+        except Exception:  # noqa: BLE001
+            pass
         if changed and self._theme_ready and hasattr(self, "log_view"):
-            self.log(f"已切换主题：{palette.label}")
+            label = theme.THEMES[resolved].label
+            self.log(f"已切换主题：{label}")
 
     def _refresh_nav_icons(self) -> None:
         """按选中态给三个导航按钮换图标颜色（未选中 MUTED / 选中 PRIMARY）。"""
@@ -2988,6 +2962,31 @@ class MainWindow(QMainWindow):
 
     def is_screen_running(self) -> bool:
         return self._screen_running
+
+    # ---------------------------------------------------------- 原生窗口效果
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        if not getattr(self, "_native_ready", False):
+            self._native_ready = True
+            QTimer.singleShot(0, self._apply_native_effects)
+
+    def _apply_native_effects(self) -> None:
+        """Win11：圆角 + 深色标题栏。
+
+        Mica 材质实测会被壁纸细节干扰（导航栏半透明会透出桌面），这里默认
+        只用纯色 Fluent 底色，保留 ``theme.set_mica()`` 供以后做开关。
+        """
+        try:
+            from app.ui import win_effects
+
+            win_effects.polish_window(self, dark=theme.theme().dark, backdrop=False)
+        except Exception:  # noqa: BLE001 - 原生效果失败不影响界面
+            log.debug("原生窗口效果不可用", exc_info=True)
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange and hasattr(self, "_btn_max"):
+            self._btn_max.setText("❐" if self.isMaximized() else "□")
 
     # ---------------------------------------------------------- 事件
     def closeEvent(self, event) -> None:  # noqa: N802

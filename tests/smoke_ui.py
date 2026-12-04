@@ -47,6 +47,12 @@ def _parse_args() -> argparse.Namespace:
         action="store_true",
         help="跳过全局热键注册（热键被其它实例占用时用）",
     )
+    ap.add_argument(
+        "--theme",
+        default="system",
+        choices=["system", "light", "dark"],
+        help="截图使用的主题",
+    )
     return ap.parse_args()
 
 
@@ -182,10 +188,11 @@ def main() -> int:
     shots_dir.mkdir(parents=True, exist_ok=True)
 
     app = QApplication(sys.argv[:1])
-    theme.apply(app)
+    theme.apply(app, ARGS.theme)
     print(f"[UI] Python {sys.version.split()[0]} / Qt {QGuiApplication.platformName()}")
 
     settings = AppSettings()
+    settings.theme = ARGS.theme
     settings.subtitle.position = "bottom"
     settings.subtitle.max_lines = 3
     settings.subtitle.idle_hide_s = 0.0  # 截图期间不淡出

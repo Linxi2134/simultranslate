@@ -13,7 +13,7 @@ from pathlib import Path
 
 APP_NAME = "SimulTranslate"
 APP_NAME_CN = "同传小译"
-VERSION = "1.7.1"
+VERSION = "1.7.2"
 
 ASR_MODEL_NAME = "sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20"
 MT_MODEL_NAME = "nllb-200-distilled-600M-ct2-int8"
@@ -122,7 +122,7 @@ class AppSettings:
     hotkeys: HotkeySettings = field(default_factory=HotkeySettings)
     live_mt_mode: str = "quality"   # quality | fast | bili(-2b/-9b/-35b)
     screen_mt_mode: str = "quality"  # quality | fast | bili(-2b/-9b/-35b)
-    theme: str = "dark"             # dark | light | blue | white
+    theme: str = "system"           # system | light | dark（旧值 blue/white 自动迁移）
     auto_update: bool = True        # 启动时检查 GitHub Releases（仅 EXE）
     auto_install_update: bool = False  # 发现新版本后自动下载安装（仅 EXE）
     ui_preset: str = "standard"
@@ -157,7 +157,7 @@ class AppSettings:
                 if k in valid and v is not None:
                     setattr(sub, k, v)
         cfg.last_region = data.get("last_region")
-        if data.get("theme") in ("dark", "light", "blue", "white"):
+        if data.get("theme") in ("system", "dark", "light", "blue", "white"):
             cfg.theme = data["theme"]
         if isinstance(data.get("auto_update"), bool):
             cfg.auto_update = data["auto_update"]

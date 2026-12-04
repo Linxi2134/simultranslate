@@ -236,7 +236,7 @@ class SubtitleWindow(QWidget):
             "#SubCard {\n"
             f"    background: {theme.rgba(theme.SUB_BG, 0.955)};\n"
             f"    border: 1px solid {theme.rgba(theme.SUB_BORDER, 0.45)};\n"
-            "    border-radius: 16px;\n"
+            "    border-radius: 8px;\n"
             "}\n"
         )
 
@@ -244,8 +244,8 @@ class SubtitleWindow(QWidget):
         """按当前主题重套卡片、左侧 accent、字幕行与 partial/hint 颜色。"""
         self._card.setStyleSheet(self._card_qss())
         self._accent.setStyleSheet(
-            f"background: {theme.PRIMARY}; border-top-left-radius: 16px;"
-            f"border-bottom-left-radius: 16px;"
+            f"background: {theme.PRIMARY}; border-top-left-radius: 8px;"
+            f"border-bottom-left-radius: 8px;"
         )
         self._partial_label.setStyleSheet(
             f"color: {theme.MUTED}; background: transparent;"

@@ -37,7 +37,8 @@ app/ui/region_picker.py 框选
 app/ui/reader_window.py 整页阅读窗口
 app/ui/overlay_window.py 段落覆盖层
 app/ui/hotkeys.py       全局热键
-app/ui/theme.py         样式
+app/ui/theme.py         Fluent 设计令牌 + 全局 QSS
+app/ui/win_effects.py   DWM 原生窗口效果（圆角 / 深色标题栏 / Mica）
 tools/fetch_models.py   模型下载
 tests/                  各模块自测
 docs/                   架构与性能报告
@@ -214,7 +215,7 @@ class ScreenController(QObject):
 22. **句末整句精修**：LivePipeline 按 utterance 累积已提交片段；endpoint 时把整句放入同一 MT 队列（标记 -2），在片段译文之后输出 `refined(utt_id, seg_ids, src, dst, latency)`；UI 用整句译文替换对应片段行/字幕。LiveConfig.refine 可关闭。
 23. **界面预设**：config.UI_PRESETS 定义 standard/large/minimal/cinema 四套字号/透明度/宽度/原文开关；设置页切换后写回 AppSettings 并重新应用。
 24. **EXE 打包**：SimulTranslate.spec + 打包EXE.bat（PyInstaller onedir），只打包代码与 RapidOCR 模型，识别/翻译模型仍放 %LOCALAPPDATA%。
-25. **主题系统**：app/ui/theme.py 定义 dark/light/blue/white 四套 `Theme` 调色板，`build_qss(theme)` 生成全局 QSS；`theme.apply(app, key)` 同步模块级大写常量、刷新 QPalette/QSS，并通知 `on_changed` 回调；标题栏 4 个圆点与设置页 `cb_theme` 双向同步，主题存 `AppSettings.theme`。字幕窗/屏幕面板/框选遮罩在回调里重套内联样式。
+25. **主题系统（v1.7.2 已重做，见第 36 条）**：app/ui/theme.py 定义 light/dark 两套 `Theme` 调色板，`build_qss(theme)` 生成全局 QSS；`theme.apply(app, key)` 同步模块级大写常量、刷新 QPalette/QSS，并通知 `on_changed` 回调；标题栏 4 个圆点与设置页 `cb_theme` 双向同步，主题存 `AppSettings.theme`。字幕窗/屏幕面板/框选遮罩在回调里重套内联样式。
 26. **B站 Index-Translate 在线引擎**：app/engine/mt_bili.py 封装官方 OpenAI 兼容接口；`HybridTranslator` 支持 `bili-2b / bili-9b / bili-35b` 三档（`BILI_MODELS` 映射），失败自动回退本地 NLLB，连续失败冷却 20s；UI 引擎项与底部「MT 在线」胶囊联动。
 27. **主窗口视觉重构**：标题栏 Logo/主题点、左侧图标导航、页头 Eyebrow、卡片化分区、2×2 指标格、胶囊模型状态；`_set_theme()` 统一切换并刷新导航图标、表格行前景色与日志。
 28. **自动更新**：app/update.py 检查 GitHub Releases（6h 缓存、只认 `-win64.zip`、zip slip 校验、HTTPS 下载）；app/ui/update_manager.py 用后台线程发信号；下载完成后生成 `%TEMP%\SimulTranslate-update-*.bat`，等待 EXE 退出→robocopy 覆盖→自动重启。源码模式只提示不替换。
@@ -225,3 +226,4 @@ class ScreenController(QObject):
 33. **整页阅读模式**：ScreenPipeline 的段落翻译结果（`TranslatedLine` 列表）传给 `ReaderWindow`，按原文顺序渲染为可滚动文章；支持双语/仅译文、字号、复制、置顶、重新识别。入口是屏幕翻译页「整页翻译（阅读模式）」，使用 `translate_once` 一次性抓取，不与周期面板冲突。
 34. **沉浸式覆盖层**：`OverlayWindow` 拿到选区 + `TranslatedLine.box` + `ScreenPipeline.last_image`，在每个段落框处采样背景色、绘制同色块和自适应字号译文；窗口无边框置顶，右键刷新/隐藏、Esc 关闭。只覆盖文字块，保留页面其它内容。
 35. **持续覆盖**：屏幕翻译页「持续覆盖（随屏幕刷新）」复用周期 `ScreenPipeline`，每条 `lines` 信号更新 `OverlayWindow`；覆盖层 `WA_TransparentForMouseEvents` 鼠标穿透，`SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` 将自己从截图排除，页面可滚动且不会翻译自己。
+36. **Fluent 界面重做**：`theme.py` 改为 Windows 11 Fluent 令牌（`#F3F3F3`/`#202020` 底色、白色/`#2C2C2C` 卡片、单一强调色 `#0067C0`/`#60CDFF`），字号走 px 阶梯（13 / 14 / 22 / 26），QSS 只写结构与颜色；`theme.apply(app, "system" | "light" | "dark")` 支持跟随系统（读注册表 `AppsUseLightTheme`）。`win_effects.py` 用 ctypes 调 DWM：`DWMWA_USE_IMMERSIVE_DARK_MODE` 深色标题栏、`DWMWA_WINDOW_CORNER_PREFERENCE` 圆角，Mica 接口保留但默认关闭（壁纸细节会透过半透明导航）。标题栏改为 48px 自定义栏（图标按钮 + 主题菜单 + 最小化/最大化/关闭），`_ThemeDot` 四色圆点已删除。

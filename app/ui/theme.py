@@ -1,33 +1,42 @@
-"""主题系统：深色 / 浅色 / 科技蓝 / 纯白蓝 四套配色 + 全局 QSS。
+"""Fluent 设计系统：Windows 11 配色、字号阶梯与全局 QSS。
 
 用法::
 
     from app.ui import theme
-    theme.apply(QApplication.instance(), "dark")   # 启动时
-    theme.apply(QApplication.instance(), "light")  # 运行中切换
+    theme.apply(QApplication.instance(), "system")   # 启动（跟随系统）
+    theme.apply(QApplication.instance(), "dark")     # 运行中切换
 
 约定：
 
-- ``THEMES`` 是四套 :class:`Theme` 调色板；``apply()`` 会同步更新本模块的
-  大写颜色常量（``theme.TEXT`` 等），旧代码无需改动即可跟随主题。
+- ``THEMES`` 只有 ``light`` / ``dark`` 两套真实调色板；用户可选项多一个
+  ``system``（跟随系统），由 :func:`resolve_name` 解析成实际调色板。
+- ``apply()`` 会同步更新本模块的大写颜色常量（``theme.TEXT`` 等），
+  旧代码无需改动即可跟随主题。
 - 需要重绘的浮层（字幕窗、屏幕面板、选区遮罩）用 ``theme.on_changed(fn)``
   注册回调，在主题切换后重新套用内联样式。
 - QSS 里的 objectName（``#Card`` / ``#NavBtn`` / ``#PrimaryBtn`` …）是各窗口
   与主题之间的契约，新增控件时优先复用这些名字。
+- ``mica=True`` 时窗口外壳透明，交给 DWM 的 Mica 材质透出（仅 Win11 22H2+），
+  否则使用纯色背景。
 
 只依赖 PySide6-Essentials。
 """
 from __future__ import annotations
 
+import tempfile
 from dataclasses import dataclass, fields
+from pathlib import Path
 from typing import Callable
 
-from PySide6.QtGui import QColor, QFont, QFontDatabase, QPalette
+from PySide6.QtCore import QPointF, Qt
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QGuiApplication, QPainter, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import QApplication
+
+from app.ui import win_effects
 
 
 # --------------------------------------------------------------------------
-# 调色板
+# 调色板（Windows 11 Fluent）
 # --------------------------------------------------------------------------
 @dataclass(frozen=True)
 class Theme:
@@ -58,124 +67,101 @@ class Theme:
     sub_bg: str
     sub_border: str
     panel_bg: str
+    #: 三级文字（更弱的说明文字）
+    faint: str = "#8A8A8A"
+    #: 卡片在 Mica 上的薄膜色（含 alpha 由 QSS 组合）
+    card: str = "#FFFFFF"
 
     def as_dict(self) -> dict[str, object]:
         return {f.name: getattr(self, f.name) for f in fields(self)}
 
 
 THEMES: dict[str, Theme] = {
-    "dark": Theme(
-        key="dark",
-        label="深色",
-        dark=True,
-        bg="#101318",
-        bg_deep="#0b0e13",
-        panel="#171b22",
-        panel_hover="#20252e",
-        elevated="#1f242d",
-        primary="#4c8dff",
-        primary_hover="#6aa1ff",
-        primary_pressed="#3a76e0",
-        on_primary="#0a1220",
-        grad_from="#4c8dff",
-        grad_to="#8b5cf6",
-        success="#34c759",
-        warning="#ff9f0a",
-        error="#ff453a",
-        text="#e8ecf3",
-        muted="#8a93a3",
-        border="#252b36",
-        border_strong="#394150",
-        sub_bg="#0a0d12",
-        sub_border="#788aa4",
-        panel_bg="#141820",
-    ),
     "light": Theme(
         key="light",
         label="浅色",
         dark=False,
-        bg="#eef2f8",
-        bg_deep="#e5ebf4",
-        panel="#ffffff",
-        panel_hover="#f2f6fd",
-        elevated="#f8fafd",
-        primary="#2563eb",
-        primary_hover="#3b7bf0",
-        primary_pressed="#1d4fd0",
-        on_primary="#ffffff",
-        grad_from="#2563eb",
-        grad_to="#7c3aed",
-        success="#16a34a",
-        warning="#d97706",
-        error="#dc2626",
-        text="#16202e",
-        muted="#5f6b7a",
-        border="#dde3ec",
-        border_strong="#c4cedd",
-        sub_bg="#ffffff",
-        sub_border="#b9c4d6",
-        panel_bg="#ffffff",
+        bg="#F3F3F3",
+        bg_deep="#EBEBEB",
+        panel="#FFFFFF",
+        panel_hover="#F5F5F5",
+        elevated="#FFFFFF",
+        primary="#0067C0",
+        primary_hover="#0F7BD1",
+        primary_pressed="#005BA8",
+        on_primary="#FFFFFF",
+        grad_from="#0067C0",
+        grad_to="#0067C0",
+        success="#0F7B0F",
+        warning="#9D5D00",
+        error="#C42B1C",
+        text="#1B1B1B",
+        muted="#5C5C5C",
+        border="#E3E3E3",
+        border_strong="#D2D2D2",
+        sub_bg="#F3F3F3",
+        sub_border="#B6B6B6",
+        panel_bg="#FFFFFF",
+        faint="#8A8A8A",
+        card="#FFFFFF",
     ),
-    "blue": Theme(
-        key="blue",
-        label="科技蓝",
+    "dark": Theme(
+        key="dark",
+        label="深色",
         dark=True,
-        bg="#06101f",
-        bg_deep="#081627",
-        panel="#0d1f36",
-        panel_hover="#12304f",
-        elevated="#11294a",
-        primary="#38bdf8",
-        primary_hover="#5fcdfb",
-        primary_pressed="#0ea5e9",
-        on_primary="#04121f",
-        grad_from="#38bdf8",
-        grad_to="#6366f1",
-        success="#34d399",
-        warning="#fbbf24",
-        error="#fb7185",
-        text="#e6f1ff",
-        muted="#8ba7c7",
-        border="#16304e",
-        border_strong="#1e4468",
-        sub_bg="#04101d",
-        sub_border="#2d5b82",
-        panel_bg="#081a2e",
-    ),
-    "white": Theme(
-        key="white",
-        label="纯白蓝",
-        dark=False,
-        bg="#ffffff",
-        bg_deep="#f3f7ff",
-        panel="#f8faff",
-        panel_hover="#edf4ff",
-        elevated="#ffffff",
-        primary="#1d6ef2",
-        primary_hover="#3b84f7",
-        primary_pressed="#1559cc",
-        on_primary="#ffffff",
-        grad_from="#1d6ef2",
-        grad_to="#0ea5e9",
-        success="#15803d",
-        warning="#b45309",
-        error="#b91c1c",
-        text="#101a2c",
-        muted="#66758c",
-        border="#e3eaf6",
-        border_strong="#c9d8f0",
-        sub_bg="#ffffff",
-        sub_border="#afc4e4",
-        panel_bg="#ffffff",
+        bg="#202020",
+        bg_deep="#1A1A1A",
+        panel="#2C2C2C",
+        panel_hover="#333333",
+        elevated="#2D2D2D",
+        primary="#60CDFF",
+        primary_hover="#7ED8FF",
+        primary_pressed="#48B8E8",
+        on_primary="#101010",
+        grad_from="#60CDFF",
+        grad_to="#60CDFF",
+        success="#6CCB5F",
+        warning="#FCE100",
+        error="#FF99A4",
+        text="#F5F5F5",
+        muted="#B9B9B9",
+        border="#3B3B3B",
+        border_strong="#4C4C4C",
+        sub_bg="#202020",
+        sub_border="#4C4C4C",
+        panel_bg="#2C2C2C",
+        faint="#9A9A9A",
+        card="#2C2C2C",
     ),
 }
 
-THEME_LABELS: list[tuple[str, str]] = [(t.key, t.label) for t in THEMES.values()]
+#: 用户可选主题（含"跟随系统"）
+THEME_CHOICES: list[tuple[str, str]] = [
+    ("system", "跟随系统"),
+    ("light", "浅色"),
+    ("dark", "深色"),
+]
+THEME_LABELS = THEME_CHOICES
 
-DEFAULT_THEME = "dark"
+#: 默认选项：跟随系统
+DEFAULT_THEME = "system"
 
-#: 当前主题（模块级大写常量由 apply() 同步）
-_name: str = DEFAULT_THEME
+#: 当前实际调色板名（light / dark）
+_name: str = "light"
+#: 当前用户选择（可能为 system）
+_choice: str = DEFAULT_THEME
+_mica: bool = False
+
+_listeners: list[Callable[[str], None]] = []
+
+
+def resolve_name(choice: str) -> str:
+    """把用户选择（system / light / dark）解析成真实调色板 key。"""
+    if choice == "system":
+        return "light" if win_effects.system_uses_light_theme() else "dark"
+    if choice in THEMES:
+        return choice
+    return "light"
 
 
 def _sync_globals(t: Theme) -> None:
@@ -186,7 +172,7 @@ def _sync_globals(t: Theme) -> None:
         g[f.name.upper()] = getattr(t, f.name)
 
 
-_sync_globals(THEMES[DEFAULT_THEME])
+_sync_globals(THEMES[_name])
 
 COLORS: dict[str, str] = {
     "bg": BG,
@@ -206,14 +192,28 @@ COLORS: dict[str, str] = {
     "border_strong": BORDER_STRONG,
 }
 
-FONT_FAMILY_CANDIDATES = ("Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", "Arial")
-DEFAULT_FONT_SIZE = 10
+#: Segoe UI Variable 是 Win11 的系统字体；中文回退微软雅黑
+FONT_FAMILY_CANDIDATES = (
+    "Segoe UI Variable Text",
+    "Segoe UI",
+    "Microsoft YaHei UI",
+    "Microsoft YaHei",
+    "Arial",
+)
+FONT_DISPLAY_CANDIDATES = (
+    "Segoe UI Variable Display",
+    "Segoe UI",
+    "Microsoft YaHei UI",
+    "Microsoft YaHei",
+)
 
-_listeners: list[Callable[[str], None]] = []
+#: 正文字号（px）
+DEFAULT_FONT_SIZE = 13
 
 
 def _refresh_colors() -> None:
     t = THEMES[_name]
+    COLORS.clear()
     COLORS.update(
         {
             "bg": t.bg,
@@ -238,16 +238,25 @@ def _refresh_colors() -> None:
 # --------------------------------------------------------------------------
 # 工具函数
 # --------------------------------------------------------------------------
-def font_family() -> str:
-    """优先中文字体，缺失则回退 Segoe UI。"""
+def _pick(candidates: tuple[str, ...], default: str = "Segoe UI") -> str:
     try:
         families = set(QFontDatabase.families())
     except Exception:  # noqa: BLE001 - 字体数据库不可用时直接回退
         families = set()
-    for fam in FONT_FAMILY_CANDIDATES:
+    for fam in candidates:
         if fam in families:
             return fam
-    return "Segoe UI"
+    return default
+
+
+def font_family() -> str:
+    """正文西文字体（Segoe UI Variable Text）。"""
+    return _pick(FONT_FAMILY_CANDIDATES)
+
+
+def display_font_family() -> str:
+    """标题西文字体（Segoe UI Variable Display）。"""
+    return _pick(FONT_DISPLAY_CANDIDATES)
 
 
 def qcolor(name: str, alpha: float | None = None) -> QColor:
@@ -271,11 +280,21 @@ def theme() -> Theme:
 
 
 def theme_name() -> str:
+    """当前实际调色板名（light / dark）。"""
     return _name
 
 
+def theme_choice() -> str:
+    """当前用户选择（system / light / dark）。"""
+    return _choice
+
+
+def is_mica() -> bool:
+    return _mica
+
+
 def on_changed(callback: Callable[[str], None]) -> None:
-    """注册主题切换回调（参数为新的主题 key）。重复注册会被忽略。"""
+    """注册主题切换回调（参数为新的调色板 key）。重复注册会被忽略。"""
     if callback not in _listeners:
         _listeners.append(callback)
 
@@ -296,293 +315,293 @@ def _notify() -> None:
 
 
 # --------------------------------------------------------------------------
+# 勾选图标（QSS 里没有矢量勾，运行时画一张 PNG）
+# --------------------------------------------------------------------------
+_CHECK_CACHE: dict[str, str] = {}
+
+
+def check_icon(color: str, size: int = 14) -> str:
+    """生成勾选图标并返回 QSS ``url()`` 可用的正斜杠路径；失败返回空串。"""
+    if QGuiApplication.instance() is None:
+        return ""
+    key = f"{color}-{size}"
+    cached = _CHECK_CACHE.get(key)
+    if cached and Path(cached).exists():
+        return cached
+    try:
+        pm = QPixmap(size, size)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        pen = QPen(QColor(color), 1.9)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        f = size / 14.0
+        p.drawPolyline(
+            [
+                QPointF(3.0 * f, 7.2 * f),
+                QPointF(5.8 * f, 10.2 * f),
+                QPointF(11.2 * f, 4.2 * f),
+            ]
+        )
+        p.end()
+        out_dir = Path(tempfile.gettempdir()) / "simul_theme"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        path = out_dir / f"check_{color.strip('#')}_{size}.png"
+        pm.save(str(path), "PNG")
+        url = str(path).replace("\\", "/")
+        _CHECK_CACHE[key] = url
+        return url
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+# --------------------------------------------------------------------------
 # QSS
 # --------------------------------------------------------------------------
-def build_qss(t: Theme) -> str:
+def _font_css() -> str:
+    """QSS 用的字体名；导入期尚无 QApplication 时返回静态回退值。"""
+    if QGuiApplication.instance() is None:
+        return "Segoe UI"
+    return font_family()
+
+
+def build_qss(t: Theme, mica: bool = False) -> str:
     """按主题生成全局 QSS（objectName 契约见模块文档）。"""
+    family = _font_css()
+    # Mica 模式下外壳透明，只给内容层薄膜色
+    shell = "transparent" if mica else t.bg
+    nav_bg = rgba(t.bg_deep, 0.34) if mica else t.bg_deep
+    bar_bg = rgba(t.bg_deep, 0.28) if mica else t.bg_deep
+    card_bg = rgba(t.panel, 0.76) if mica else t.panel
+    input_bg = rgba(t.elevated, 0.90) if mica else t.elevated
+    field_bg = rgba(t.text, 0.035) if t.dark else rgba("#000000", 0.030)
+    hover_layer = rgba("#FFFFFF", 0.055) if t.dark else rgba("#000000", 0.042)
+    pressed_layer = rgba("#FFFFFF", 0.030) if t.dark else rgba("#000000", 0.020)
+    check = check_icon("#FFFFFF" if not t.dark else "#101010")
+    check_css = f"image: url({check});" if check else "image: none;"
+    accent_border = rgba(t.primary, 0.55)
+
     return f"""
 * {{ outline: 0; }}
 QWidget {{
     color: {t.text};
     background: transparent;
-    font-size: 10pt;
+    font-family: "{family}", "Microsoft YaHei UI";
 }}
-QMainWindow, QDialog {{ background: {t.bg}; }}
+QMainWindow, QDialog {{ background: {shell}; }}
 QToolTip {{
-    background: {t.elevated};
+    background: {t.panel};
     color: {t.text};
-    border: 1px solid {t.border_strong};
-    border-radius: 7px;
+    border: 1px solid {t.border};
+    border-radius: 4px;
     padding: 6px 9px;
+    font-size: 12px;
 }}
 
 /* ---------------- 外框 / 标题栏 ---------------- */
 #Root {{
-    background: {t.bg};
-    border: 1px solid {t.border_strong};
-    border-radius: 14px;
+    background: {shell};
+    border: 1px solid {rgba(t.text, 0.10)};
+    border-radius: 8px;
 }}
-#TitleBar {{
-    background: {t.bg_deep};
-    border-top-left-radius: 14px;
-    border-top-right-radius: 14px;
-    border-bottom: 1px solid {t.border};
-}}
+#TitleBar {{ background: {bar_bg}; }}
 #LogoMark {{
-    background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
-        stop:0 {t.grad_from}, stop:1 {t.grad_to});
-    border-radius: 9px;
-    color: #ffffff;
-    font-size: 13pt;
-    font-weight: 700;
+    background: {t.primary};
+    border-radius: 6px;
+    color: {t.on_primary};
+    font-size: 13px;
+    font-weight: 600;
 }}
 #AppTitle {{
     color: {t.text};
-    font-size: 13pt;
+    font-size: 13px;
     font-weight: 600;
 }}
-#AppSubtitle {{
-    color: {t.muted};
-    font-size: 8.5pt;
-}}
-#VersionChip {{
-    color: {t.muted};
-    background: {t.elevated};
-    border: 1px solid {t.border};
-    border-radius: 8px;
-    padding: 1px 7px;
-    font-size: 8pt;
-}}
-#WinBtn {{
+#AppSubtitle {{ color: {t.muted}; font-size: 11px; }}
+#VersionChip {{ color: {t.faint}; font-size: 11px; }}
+#WinBtn, #WinCloseBtn {{
     background: transparent;
     border: none;
-    border-radius: 7px;
-    color: {t.muted};
-    font-size: 12pt;
+    border-radius: 4px;
+    color: {t.text};
+    font-size: 12px;
     padding: 0px;
-    min-width: 34px;
-    max-width: 34px;
-    min-height: 28px;
-    max-height: 28px;
+    min-width: 44px;
+    max-width: 44px;
+    min-height: 30px;
+    max-height: 30px;
 }}
-#WinBtn:hover {{ background: {t.panel_hover}; color: {t.text}; }}
-#WinCloseBtn {{
-    background: transparent;
-    border: none;
-    border-radius: 7px;
+#WinBtn:hover {{ background: {hover_layer}; }}
+#WinBtn:pressed {{ background: {pressed_layer}; }}
+#WinCloseBtn:hover {{ background: #C42B1C; color: #FFFFFF; }}
+#TitleState {{
     color: {t.muted};
-    font-size: 12pt;
-    min-width: 34px;
-    max-width: 34px;
-    min-height: 28px;
-    max-height: 28px;
+    font-size: 12px;
 }}
-#WinCloseBtn:hover {{ background: {t.error}; color: #ffffff; }}
 
 /* ---------------- 侧栏 ---------------- */
 #NavBar {{
-    background: {t.bg_deep};
-    border-right: 1px solid {t.border};
-    border-bottom-left-radius: 14px;
+    background: {nav_bg};
+    border: none;
+    border-right: 1px solid {rgba(t.text, 0.08)};
 }}
 #NavSection {{
-    color: {t.muted};
-    font-size: 8pt;
-    font-weight: 600;
-    padding: 0 12px;
+    color: {t.faint};
+    font-size: 11px;
+    font-weight: 400;
+    padding: 0 10px;
 }}
 #NavBtn {{
     background: transparent;
     border: none;
-    border-left: 3px solid transparent;
-    color: {t.muted};
-    text-align: left;
-    padding: 10px 12px 10px 13px;
-    font-size: 10.5pt;
-    border-radius: 8px;
-}}
-#NavBtn:hover {{ background: {t.panel}; color: {t.text}; }}
-#NavBtn:checked {{
-    background: {rgba(t.primary, 0.15)};
     color: {t.text};
+    text-align: left;
+    padding: 7px 10px 7px 12px;
+    font-size: 13px;
+    border-radius: 4px;
+    border-left: 3px solid transparent;
+}}
+#NavBtn:hover {{ background: {hover_layer}; }}
+#NavBtn:checked {{
+    background: {hover_layer};
     border-left: 3px solid {t.primary};
     font-weight: 600;
 }}
-#NavHint {{
-    color: {t.muted};
-    font-size: 8pt;
-    padding: 2px 4px;
-}}
-#NavFoot {{
-    background: {t.panel};
-    border: 1px solid {t.border};
-    border-radius: 9px;
-}}
+#NavHint {{ color: {t.faint}; font-size: 11px; }}
+#NavFoot {{ background: transparent; border: none; }}
 
 /* ---------------- 内容区 / 页头 ---------------- */
-#ContentArea {{ background: {t.bg}; }}
+#ContentArea {{ background: {shell}; }}
 #PageTitle {{
     color: {t.text};
-    font-size: 19pt;
+    font-size: 26px;
     font-weight: 600;
 }}
-#PageDesc {{
-    color: {t.muted};
-    font-size: 9.5pt;
-}}
-#Eyebrow {{
-    color: {t.primary};
-    font-size: 8pt;
-    font-weight: 700;
-}}
-#Hint {{ color: {t.muted}; font-size: 8.8pt; }}
+#PageDesc {{ color: {t.muted}; font-size: 13px; }}
+#Eyebrow {{ color: {t.muted}; font-size: 11px; }}
+#Hint {{ color: {t.muted}; font-size: 12px; }}
 #Muted {{ color: {t.muted}; }}
 #SectionTitle {{
     color: {t.text};
-    font-size: 10pt;
+    font-size: 14px;
     font-weight: 600;
 }}
-#Divider {{ background: {t.border}; max-height: 1px; min-height: 1px; border: none; }}
+#Divider {{ background: {rgba(t.text, 0.08)}; max-height: 1px; min-height: 1px; border: none; }}
 
 /* ---------------- 卡片 / 指标 ---------------- */
 #Card {{
-    background: {t.panel};
-    border: 1px solid {t.border};
-    border-radius: 12px;
+    background: {card_bg};
+    border: 1px solid {rgba(t.text, 0.08)};
+    border-radius: 8px;
 }}
-#CardAccent {{
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-        stop:0 {t.grad_from}, stop:1 {t.grad_to});
-    border-radius: 2px;
-    min-width: 3px;
-    max-width: 3px;
-}}
+#CardAccent {{ background: {t.primary}; border-radius: 1px; min-width: 2px; max-width: 2px; }}
 #CardTitle {{
     color: {t.text};
-    font-size: 11pt;
+    font-size: 14px;
     font-weight: 600;
 }}
-#CardHint {{
-    color: {t.muted};
-    font-size: 8.8pt;
-}}
-#StatCard {{
-    background: {t.bg_deep};
-    border: 1px solid {t.border};
-    border-radius: 10px;
-}}
+#CardHint {{ color: {t.muted}; font-size: 12px; }}
+#StatCard {{ background: transparent; border: none; }}
 #StatValue {{
     color: {t.text};
-    font-size: 18pt;
-    font-weight: 700;
-}}
-#StatLabel {{
-    color: {t.muted};
-    font-size: 8.3pt;
-}}
-#MetricValue {{
-    color: {t.text};
-    font-size: 15pt;
+    font-size: 22px;
     font-weight: 600;
 }}
-#MetricLabel {{
-    color: {t.muted};
-    font-size: 9pt;
-}}
-#PathLabel {{
+#StatLabel {{ color: {t.muted}; font-size: 11px; }}
+#MetricValue {{
     color: {t.text};
-    background: {t.bg_deep};
-    border: 1px solid {t.border};
-    border-radius: 7px;
-    padding: 7px 10px;
+    font-size: 15px;
+    font-weight: 600;
+}}
+#MetricLabel {{ color: {t.muted}; font-size: 12px; }}
+#PathLabel {{
+    color: {t.muted};
+    background: {field_bg};
+    border: 1px solid {rgba(t.text, 0.08)};
+    border-radius: 4px;
+    padding: 6px 10px;
     font-family: "Consolas", "Cascadia Mono", monospace;
-    font-size: 9pt;
+    font-size: 12px;
 }}
 
 /* ---------------- 整页阅读 ---------------- */
 #ReaderRoot {{
-    background: {t.bg};
-    border: 1px solid {t.border_strong};
-    border-radius: 10px;
+    background: {t.panel};
+    border: 1px solid {rgba(t.text, 0.12)};
+    border-radius: 8px;
 }}
-#ReaderHeader {{
-    background: {t.bg_deep};
-    border-top-left-radius: 10px;
-    border-top-right-radius: 10px;
-    border-bottom: 1px solid {t.border};
-}}
+#ReaderHeader {{ background: {t.panel}; border-bottom: 1px solid {rgba(t.text, 0.08)}; }}
 #ReaderTitle {{
     color: {t.text};
-    font-size: 13pt;
+    font-size: 15px;
     font-weight: 600;
 }}
-#ReaderMeta {{ color: {t.muted}; font-size: 9pt; }}
-#ReaderBody {{ background: {t.bg}; }}
+#ReaderMeta {{ color: {t.faint}; font-size: 12px; }}
+#ReaderBody {{ background: {t.panel}; }}
 #ReaderPara {{ color: {t.text}; }}
 #ReaderSrc {{ color: {t.muted}; }}
 #ReaderHeading {{ color: {t.text}; font-weight: 600; }}
-#ReaderStatus {{ color: {t.muted}; font-size: 9pt; }}
+#ReaderStatus {{ color: {t.faint}; font-size: 12px; }}
 
 /* ---------------- 按钮 ---------------- */
 QPushButton {{
-    background: {t.elevated};
-    border: 1px solid {t.border_strong};
-    border-radius: 8px;
+    background: {input_bg};
+    border: 1px solid {rgba(t.text, 0.10)};
+    border-bottom-color: {rgba(t.text, 0.18)};
+    border-radius: 4px;
     color: {t.text};
-    padding: 7px 16px;
-    font-size: 10pt;
+    padding: 5px 14px;
+    font-size: 13px;
+    min-height: 20px;
 }}
-QPushButton:hover {{
-    background: {t.panel_hover};
-    border-color: {t.primary};
-}}
-QPushButton:pressed {{ background: {t.panel}; }}
+QPushButton:hover {{ background: {t.panel_hover}; }}
+QPushButton:pressed {{ background: {pressed_layer}; color: {t.muted}; }}
 QPushButton:disabled {{
-    background: {t.panel};
-    border-color: {t.border};
-    color: {t.muted};
+    background: {rgba(t.text, 0.03)};
+    border-color: {rgba(t.text, 0.06)};
+    color: {t.faint};
 }}
 #PrimaryBtn {{
-    background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
-        stop:0 {t.grad_from}, stop:1 {t.grad_to});
-    border: none;
+    background: {t.primary};
+    border: 1px solid {rgba(t.text, 0.10)};
+    border-bottom-color: rgba(0, 0, 0, 0.20);
     color: {t.on_primary};
     font-weight: 600;
-    padding: 9px 22px;
-    border-radius: 9px;
+    padding: 7px 18px;
+    border-radius: 4px;
 }}
-#PrimaryBtn:hover {{
-    background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
-        stop:0 {t.primary_hover}, stop:1 {t.grad_to});
-}}
+#PrimaryBtn:hover {{ background: {t.primary_hover}; }}
 #PrimaryBtn:pressed {{ background: {t.primary_pressed}; }}
 #PrimaryBtn:disabled {{
-    background: {t.panel};
-    border: 1px solid {t.border};
-    color: {t.muted};
+    background: {rgba(t.text, 0.05)};
+    border-color: transparent;
+    color: {t.faint};
 }}
 #DangerBtn {{
-    background: {rgba(t.error, 0.10)};
-    border: 1px solid {rgba(t.error, 0.55)};
-    color: {t.error};
-    font-weight: 600;
-    padding: 9px 22px;
-    border-radius: 9px;
+    background: {input_bg};
+    border: 1px solid {rgba(t.text, 0.10)};
+    border-bottom-color: {rgba(t.text, 0.18)};
+    color: {t.text};
+    padding: 7px 18px;
+    border-radius: 4px;
 }}
-#DangerBtn:hover {{ background: {rgba(t.error, 0.18)}; }}
+#DangerBtn:hover {{ background: {t.panel_hover}; }}
 #DangerBtn:disabled {{
-    background: {t.panel};
-    border-color: {t.border};
-    color: {t.muted};
+    background: {rgba(t.text, 0.03)};
+    border-color: {rgba(t.text, 0.06)};
+    color: {t.faint};
 }}
 #GhostBtn {{
     background: transparent;
-    border: 1px solid {t.border_strong};
+    border: 1px solid {rgba(t.text, 0.10)};
     color: {t.muted};
-    padding: 5px 12px;
-    border-radius: 7px;
+    padding: 4px 12px;
+    border-radius: 4px;
 }}
-#GhostBtn:hover {{ color: {t.text}; border-color: {t.primary}; }}
+#GhostBtn:hover {{ background: {hover_layer}; color: {t.text}; }}
+#GhostBtn:checked {{ background: {hover_layer}; color: {t.text}; border-color: {accent_border}; }}
 #LinkBtn {{
     background: transparent;
     border: none;
@@ -590,42 +609,64 @@ QPushButton:disabled {{
     padding: 2px 4px;
 }}
 #LinkBtn:hover {{ color: {t.primary_hover}; }}
-#SmallBtn {{ padding: 4px 10px; font-size: 9pt; border-radius: 7px; }}
+#SmallBtn {{
+    background: transparent;
+    border: 1px solid {rgba(t.text, 0.10)};
+    border-radius: 4px;
+    color: {t.text};
+    padding: 0px;
+    font-size: 12px;
+    min-height: 18px;
+}}
+#SmallBtn:hover {{ background: {hover_layer}; }}
+#IconBtn {{
+    background: transparent;
+    border: none;
+    border-radius: 4px;
+    color: {t.muted};
+    padding: 0px;
+    min-width: 32px;
+    max-width: 32px;
+    min-height: 28px;
+    max-height: 28px;
+}}
+#IconBtn:hover {{ background: {hover_layer}; color: {t.text}; }}
 
 /* ---------------- 输入类 ---------------- */
 QComboBox, QLineEdit, QSpinBox, QDoubleSpinBox {{
-    background: {t.elevated};
-    border: 1px solid {t.border_strong};
-    border-radius: 8px;
+    background: {input_bg};
+    border: 1px solid {rgba(t.text, 0.10)};
+    border-bottom-color: {rgba(t.text, 0.22)};
+    border-radius: 4px;
     color: {t.text};
-    padding: 6px 10px;
+    padding: 3px 9px;
     min-height: 20px;
     selection-background-color: {t.primary};
     selection-color: {t.on_primary};
 }}
-QComboBox:hover, QLineEdit:hover, QSpinBox:hover, QDoubleSpinBox:hover,
+QComboBox:hover, QLineEdit:hover, QSpinBox:hover, QDoubleSpinBox:hover {{
+    background: {t.panel_hover};
+}}
 QComboBox:focus, QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus {{
-    border-color: {t.primary};
+    border-bottom: 2px solid {t.primary};
+    padding-bottom: 3px;
 }}
 QComboBox:disabled, QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled {{
-    background: {t.panel};
-    color: {t.muted};
-    border-color: {t.border};
+    background: {rgba(t.text, 0.03)};
+    color: {t.faint};
+    border-color: {rgba(t.text, 0.06)};
 }}
-QComboBox::drop-down {{
-    border: none;
-    width: 24px;
-    background: transparent;
-}}
+QComboBox::drop-down {{ border: none; width: 26px; background: transparent; }}
 QComboBox QAbstractItemView {{
-    background: {t.elevated};
-    border: 1px solid {t.border_strong};
+    background: {t.panel};
+    border: 1px solid {rgba(t.text, 0.12)};
     border-radius: 8px;
     color: {t.text};
     selection-background-color: {t.primary};
     selection-color: {t.on_primary};
     padding: 4px;
     outline: 0;
+    font-size: 13px;
 }}
 QSpinBox::up-button, QDoubleSpinBox::up-button,
 QSpinBox::down-button, QDoubleSpinBox::down-button {{
@@ -634,80 +675,75 @@ QSpinBox::down-button, QDoubleSpinBox::down-button {{
     border: none;
     background: transparent;
 }}
-QCheckBox {{ spacing: 8px; color: {t.text}; }}
+QCheckBox {{ spacing: 8px; color: {t.text}; font-size: 13px; }}
 QCheckBox::indicator {{
-    width: 17px;
-    height: 17px;
-    border-radius: 5px;
-    border: 1px solid {t.border_strong};
-    background: {t.elevated};
+    width: 18px;
+    height: 18px;
+    border-radius: 4px;
+    border: 1px solid {rgba(t.text, 0.42)};
+    background: {input_bg};
 }}
 QCheckBox::indicator:hover {{ border-color: {t.primary}; }}
 QCheckBox::indicator:checked {{
     background: {t.primary};
     border-color: {t.primary};
-    image: none;
+    {check_css}
 }}
-QCheckBox:disabled {{ color: {t.muted}; }}
-QRadioButton {{ spacing: 8px; color: {t.text}; }}
-QSlider::groove:horizontal {{
-    height: 4px;
-    background: {t.border_strong};
-    border-radius: 2px;
-}}
+QCheckBox:disabled {{ color: {t.faint}; }}
+QRadioButton {{ spacing: 8px; color: {t.text}; font-size: 13px; }}
+QSlider::groove:horizontal {{ height: 4px; background: {rgba(t.text, 0.20)}; border-radius: 2px; }}
 QSlider::sub-page:horizontal {{ background: {t.primary}; border-radius: 2px; }}
 QSlider::handle:horizontal {{
-    background: {t.text};
+    background: {t.primary};
     width: 14px;
     height: 14px;
-    margin: -6px 0;
+    margin: -5px 0;
     border-radius: 7px;
 }}
 QSlider::handle:horizontal:hover {{ background: {t.primary_hover}; }}
 
 /* ---------------- 表格 / 列表 ---------------- */
 QTableWidget, QTableView, QListWidget {{
-    background: {t.bg_deep};
-    alternate-background-color: {rgba(t.panel, 0.65)};
-    border: 1px solid {t.border};
-    border-radius: 9px;
+    background: transparent;
+    alternate-background-color: transparent;
+    border: none;
     color: {t.text};
     gridline-color: transparent;
-    selection-background-color: {rgba(t.primary, 0.20)};
+    selection-background-color: {rgba(t.primary, 0.14)};
     selection-color: {t.text};
 }}
 QTableWidget::item, QListWidget::item {{
-    padding: 7px 8px;
+    padding: 5px 8px;
     border: none;
-    border-bottom: 1px solid {rgba(t.border, 0.55)};
+    border-bottom: 1px solid {rgba(t.text, 0.06)};
 }}
 QTableWidget::item:selected, QListWidget::item:selected {{
-    background: {rgba(t.primary, 0.20)};
+    background: {rgba(t.primary, 0.14)};
     color: {t.text};
 }}
 QHeaderView::section {{
-    background: {t.panel};
+    background: transparent;
     color: {t.muted};
     border: none;
-    border-bottom: 1px solid {t.border};
-    padding: 7px 8px;
-    font-size: 8.8pt;
-    font-weight: 600;
+    border-bottom: 1px solid {rgba(t.text, 0.10)};
+    padding: 6px 8px;
+    font-size: 12px;
+    font-weight: 400;
 }}
-QTableCornerButton::section {{ background: {t.panel}; border: none; }}
+QTableCornerButton::section {{ background: transparent; border: none; }}
 
 /* ---------------- 滚动条 ---------------- */
 QScrollBar:vertical {{ background: transparent; width: 10px; margin: 2px; }}
 QScrollBar::handle:vertical {{
-    background: {t.border_strong};
-    border-radius: 5px;
+    background: {rgba(t.text, 0.26)};
+    border-radius: 3px;
     min-height: 28px;
 }}
-QScrollBar::handle:vertical:hover {{ background: {t.muted}; }}
+QScrollBar::handle:vertical:hover {{ background: {rgba(t.text, 0.42)}; }}
 QScrollBar:horizontal {{ background: transparent; height: 10px; margin: 2px; }}
 QScrollBar::handle:horizontal {{
-    background: {t.border_strong};
-    border-radius: 5px;
+    background: {rgba(t.text, 0.26)};
+    border-radius: 3px;
     min-width: 28px;
 }}
 QScrollBar::add-line, QScrollBar::sub-line {{ width: 0px; height: 0px; }}
@@ -717,101 +753,78 @@ QScrollArea > QWidget > QWidget {{ background: transparent; }}
 
 /* ---------------- 日志 / 文本 ---------------- */
 QPlainTextEdit {{
-    background: {t.bg_deep};
-    border: 1px solid {t.border};
-    border-radius: 9px;
+    background: {field_bg};
+    border: 1px solid {rgba(t.text, 0.07)};
+    border-radius: 6px;
     color: {t.muted};
     font-family: "Consolas", "Cascadia Mono", monospace;
-    font-size: 9pt;
+    font-size: 12px;
     padding: 8px;
     selection-background-color: {t.primary};
     selection-color: {t.on_primary};
 }}
 QTextEdit {{
-    background: {t.bg_deep};
-    border: 1px solid {t.border};
-    border-radius: 9px;
+    background: {field_bg};
+    border: 1px solid {rgba(t.text, 0.07)};
+    border-radius: 6px;
     color: {t.text};
     padding: 8px;
 }}
 
 /* ---------------- 状态 / 徽标 ---------------- */
-#Dot {{ font-size: 11pt; }}
-#Badge {{
-    background: {t.elevated};
-    border: 1px solid {t.border_strong};
-    border-radius: 9px;
-    padding: 2px 9px;
-    font-size: 8.3pt;
+#Dot {{ font-size: 11px; }}
+#Badge, #Chip {{
+    background: {rgba(t.text, 0.06)};
+    border: none;
+    border-radius: 4px;
+    padding: 3px 8px;
+    font-size: 11px;
     color: {t.muted};
 }}
-#BadgeOk {{
-    background: {rgba(t.success, 0.13)};
-    border: 1px solid {rgba(t.success, 0.40)};
-    border-radius: 9px;
-    padding: 2px 9px;
-    font-size: 8.3pt;
+#BadgeOk, #ChipOk {{
+    background: {rgba(t.success, 0.12)};
+    border: none;
+    border-radius: 4px;
+    padding: 3px 8px;
+    font-size: 11px;
     color: {t.success};
 }}
-#BadgeOff {{
-    background: {rgba(t.warning, 0.12)};
-    border: 1px solid {rgba(t.warning, 0.38)};
-    border-radius: 9px;
-    padding: 2px 9px;
-    font-size: 8.3pt;
+#BadgeOff, #ChipWarn {{
+    background: {rgba(t.warning, 0.14)};
+    border: none;
+    border-radius: 4px;
+    padding: 3px 8px;
+    font-size: 11px;
     color: {t.warning};
 }}
 #StatusBar {{
-    background: {t.bg_deep};
-    border-top: 1px solid {t.border};
-    border-bottom-left-radius: 14px;
-    border-bottom-right-radius: 14px;
+    background: {bar_bg};
+    border: none;
+    border-top: 1px solid {rgba(t.text, 0.08)};
 }}
-#StatusText {{ color: {t.muted}; font-size: 8.5pt; }}
-#Chip {{
-    background: {t.panel};
-    border: 1px solid {t.border};
-    border-radius: 9px;
-    padding: 2px 9px;
-    font-size: 8.2pt;
-    color: {t.muted};
-}}
-#ChipOk {{
-    background: {rgba(t.success, 0.12)};
-    border: 1px solid {rgba(t.success, 0.35)};
-    border-radius: 9px;
-    padding: 2px 9px;
-    font-size: 8.2pt;
-    color: {t.success};
-}}
-#ChipWarn {{
-    background: {rgba(t.warning, 0.10)};
-    border: 1px solid {rgba(t.warning, 0.32)};
-    border-radius: 9px;
-    padding: 2px 9px;
-    font-size: 8.2pt;
-    color: {t.warning};
-}}
+#StatusText {{ color: {t.faint}; font-size: 12px; }}
 
 /* ---------------- 菜单 ---------------- */
 QMenu {{
-    background: {t.elevated};
-    border: 1px solid {t.border_strong};
-    border-radius: 9px;
-    padding: 6px;
+    background: {t.panel};
+    border: 1px solid {rgba(t.text, 0.12)};
+    border-radius: 8px;
+    padding: 4px;
 }}
 QMenu::item {{
-    padding: 7px 22px 7px 14px;
-    border-radius: 6px;
+    padding: 6px 24px 6px 12px;
+    border-radius: 4px;
     color: {t.text};
+    font-size: 13px;
 }}
-QMenu::item:selected {{ background: {t.primary}; color: {t.on_primary}; }}
-QMenu::separator {{ height: 1px; background: {t.border}; margin: 5px 8px; }}
-QMenuBar {{ background: {t.bg_deep}; color: {t.text}; }}
+QMenu::item:selected {{ background: {hover_layer}; }}
+QMenu::separator {{ height: 1px; background: {rgba(t.text, 0.08)}; margin: 4px 8px; }}
+QMenuBar {{ background: {bar_bg}; color: {t.text}; }}
+QSizeGrip {{ background: transparent; }}
 """
 
 
-QSS = build_qss(THEMES[DEFAULT_THEME])
+QSS = build_qss(THEMES[_name])
 
 
 # --------------------------------------------------------------------------
@@ -822,18 +835,18 @@ def _build_palette(t: Theme) -> QPalette:
     pal = QPalette()
     pal.setColor(QPalette.ColorRole.Window, QColor(t.bg))
     pal.setColor(QPalette.ColorRole.WindowText, QColor(t.text))
-    pal.setColor(QPalette.ColorRole.Base, QColor(t.bg_deep))
+    pal.setColor(QPalette.ColorRole.Base, QColor(t.elevated))
     pal.setColor(QPalette.ColorRole.AlternateBase, QColor(t.panel))
     pal.setColor(QPalette.ColorRole.Text, QColor(t.text))
     pal.setColor(QPalette.ColorRole.Button, QColor(t.elevated))
     pal.setColor(QPalette.ColorRole.ButtonText, QColor(t.text))
-    pal.setColor(QPalette.ColorRole.BrightText, QColor("#ffffff"))
+    pal.setColor(QPalette.ColorRole.BrightText, QColor("#FFFFFF"))
     pal.setColor(QPalette.ColorRole.Highlight, QColor(t.primary))
     pal.setColor(QPalette.ColorRole.HighlightedText, QColor(t.on_primary))
-    pal.setColor(QPalette.ColorRole.ToolTipBase, QColor(t.elevated))
+    pal.setColor(QPalette.ColorRole.ToolTipBase, QColor(t.panel))
     pal.setColor(QPalette.ColorRole.ToolTipText, QColor(t.text))
     pal.setColor(QPalette.ColorRole.Link, QColor(t.primary))
-    pal.setColor(QPalette.ColorRole.PlaceholderText, QColor(t.muted))
+    pal.setColor(QPalette.ColorRole.PlaceholderText, QColor(t.faint))
     disabled = QPalette.ColorGroup.Disabled
     for role in (
         QPalette.ColorRole.WindowText,
@@ -841,28 +854,35 @@ def _build_palette(t: Theme) -> QPalette:
         QPalette.ColorRole.ButtonText,
         QPalette.ColorRole.HighlightedText,
     ):
-        pal.setColor(disabled, role, QColor(t.muted))
+        pal.setColor(disabled, role, QColor(t.faint))
     return pal
 
 
-def apply(app: "QApplication | None" = None, name: str | None = None) -> QApplication:
-    """应用主题（``name`` 省略时沿用当前/已保存主题），返回 QApplication。"""
-    global _name, QSS
+def apply(
+    app: "QApplication | None" = None,
+    name: str | None = None,
+    mica: bool | None = None,
+) -> QApplication:
+    """应用主题；``name`` 可为 system / light / dark（省略时沿用当前选择）。"""
+    global _name, _choice, _mica, QSS
     if app is None:
         app = QApplication.instance()
     if app is None:
         raise RuntimeError("theme.apply() 需要已创建的 QApplication")
 
     if name is None:
-        name = getattr(app, "_simul_theme_name", None) or _name
-    if name not in THEMES:
+        name = getattr(app, "_simul_theme_choice", None) or _choice
+    if name not in ("system", "light", "dark"):
         name = DEFAULT_THEME
-    t = THEMES[name]
-    if name != _name:
-        _name = name
+    resolved = resolve_name(name)
+    if mica is not None:
+        _mica = bool(mica) and win_effects.MICA_SUPPORTED
+    _choice = name
+    _name = resolved
+    t = THEMES[resolved]
     _sync_globals(t)
     _refresh_colors()
-    QSS = build_qss(t)
+    QSS = build_qss(t, mica=_mica)
 
     try:
         app.setStyle("Fusion")
@@ -871,31 +891,55 @@ def apply(app: "QApplication | None" = None, name: str | None = None) -> QApplic
     app.setPalette(_build_palette(t))
     family = font_family()
     font = QFont(family)
-    font.setPointSize(DEFAULT_FONT_SIZE)
+    font.setPixelSize(DEFAULT_FONT_SIZE)
     font.setHintingPreference(QFont.HintingPreference.PreferDefaultHinting)
     app.setFont(font)
     app.setStyleSheet(QSS)
-    app.setProperty("simulTheme", name)
-    setattr(app, "_simul_theme_name", name)
+    app.setProperty("simulTheme", resolved)
+    setattr(app, "_simul_theme_name", resolved)
+    setattr(app, "_simul_theme_choice", name)
     setattr(app, "_simul_theme_font", family)
     _notify()
     return app
 
 
+def set_mica(enabled: bool) -> None:
+    """切换 Mica 模式并重刷 QSS（需已 apply 过）。"""
+    global _mica, QSS
+    enabled = bool(enabled) and win_effects.MICA_SUPPORTED
+    if enabled == _mica:
+        return
+    _mica = enabled
+    app = QApplication.instance()
+    if app is None:
+        return
+    QSS = build_qss(THEMES[_name], mica=_mica)
+    app.setStyleSheet(QSS)
+    _notify()
+
+
 __all__ = [
     "Theme",
     "THEMES",
+    "THEME_CHOICES",
     "THEME_LABELS",
     "DEFAULT_THEME",
+    "DEFAULT_FONT_SIZE",
     "COLORS",
     "QSS",
     "apply",
     "build_qss",
+    "check_icon",
+    "display_font_family",
     "font_family",
+    "is_mica",
     "off_changed",
     "on_changed",
     "qcolor",
+    "resolve_name",
     "rgba",
+    "set_mica",
     "theme",
+    "theme_choice",
     "theme_name",
 ]
