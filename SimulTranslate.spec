@@ -1,7 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_all
 
-datas = []
+datas = [('assets/app.ico', 'assets'), ('assets/app.png', 'assets')]
 binaries = []
 hiddenimports = ['winrt.windows.media.ocr', 'winrt.windows.globalization', 'winrt.windows.graphics.imaging', 'winrt.windows.storage.streams', 'winrt.windows.foundation', 'winrt.windows.foundation.collections', 'winrt.system']
 tmp_ret = collect_all('rapidocr_onnxruntime')
@@ -45,6 +45,7 @@ exe = EXE(
     [],
     exclude_binaries=True,
     name='SimulTranslate',
+    icon='assets/app.ico',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -64,4 +65,5 @@ coll = COLLECT(
     upx=True,
     upx_exclude=[],
     name='SimulTranslate',
+    icon='assets/app.ico',
 )

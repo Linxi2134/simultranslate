@@ -732,6 +732,21 @@ QHeaderView::section {{
 }}
 QTableCornerButton::section {{ background: transparent; border: none; }}
 
+/* ---------------- 进度条 / 模型行 ---------------- */
+QProgressBar {{
+    background: {rgba(t.text, 0.10)};
+    border: none;
+    border-radius: 3px;
+    color: {t.muted};
+    font-size: 11px;
+    text-align: center;
+    min-height: 8px;
+    max-height: 8px;
+}}
+QProgressBar::chunk {{ background: {t.primary}; border-radius: 3px; }}
+QProgressBar#ModelBar {{ min-height: 8px; max-height: 8px; }}
+#ModelRow {{ border: none; border-bottom: 1px solid {rgba(t.text, 0.06)}; }}
+
 /* ---------------- 滚动条 ---------------- */
 QScrollBar:vertical {{ background: transparent; width: 10px; margin: 2px; }}
 QScrollBar::handle:vertical {{
@@ -803,6 +818,12 @@ QTextEdit {{
     border-top: 1px solid {rgba(t.text, 0.08)};
 }}
 #StatusText {{ color: {t.faint}; font-size: 12px; }}
+#UpdateBanner {{
+    background: {rgba(t.primary, 0.10)};
+    border: none;
+    border-bottom: 1px solid {rgba(t.primary, 0.28)};
+}}
+#UpdateBannerText {{ color: {t.text}; font-size: 12px; }}
 
 /* ---------------- 菜单 ---------------- */
 QMenu {{

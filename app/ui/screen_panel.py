@@ -207,6 +207,9 @@ class ScreenPanel(QWidget):
         self._content_lay.addStretch(1)
         self._scroll.setWidget(self._content)
         root_lay.addWidget(self._scroll, 1)
+        from app.ui import drag
+
+        self._drag = drag.install(self, self._scroll.viewport(), on_release=self._emit_moved)
 
         self._empty = QLabel("等待识别…", self._root)
         self._empty.setAlignment(Qt.AlignmentFlag.AlignLeft)
@@ -605,6 +608,11 @@ class ScreenPanel(QWidget):
         else:
             self.setCursor(Qt.CursorShape.OpenHandCursor)
         super().mouseMoveEvent(event)
+
+    def _emit_moved(self) -> None:
+        """拖动结束后保存位置（滚动区域里的拖动走 DragArea）。"""
+        self._manual_pos = self.pos()
+        self.moved.emit(QPoint(self.pos()))
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if self._resizing and event.button() == Qt.MouseButton.LeftButton:

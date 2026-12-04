@@ -261,6 +261,9 @@ class ReaderWindow(QWidget):
         self.content_lay.addStretch(1)
         self.scroll.setWidget(self.content)
         root_lay.addWidget(self.scroll, 1)
+        from app.ui import drag
+
+        self._drag = drag.install(self, self.scroll.viewport())
 
         footer = QFrame(root)
         foot = QHBoxLayout(footer)

@@ -68,6 +68,18 @@ class Application:
         from app.ui.theme import apply as apply_theme
 
         apply_theme(qapp, self.settings.theme)
+        try:
+            from pathlib import Path
+            import sys
+
+            base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[1]))
+            icon = base / "assets" / "app.ico"
+            if icon.exists():
+                from PySide6.QtGui import QIcon
+
+                qapp.setWindowIcon(QIcon(str(icon)))
+        except Exception:  # noqa: BLE001 - 图标缺失不影响启动
+            pass
         self.live = LiveController()
         self.screen = ScreenController()
 

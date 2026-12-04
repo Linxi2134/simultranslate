@@ -13,7 +13,7 @@ from pathlib import Path
 
 APP_NAME = "SimulTranslate"
 APP_NAME_CN = "同传小译"
-VERSION = "1.7.2"
+VERSION = "1.7.3"
 
 ASR_MODEL_NAME = "sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20"
 MT_MODEL_NAME = "nllb-200-distilled-600M-ct2-int8"
@@ -125,6 +125,7 @@ class AppSettings:
     theme: str = "system"           # system | light | dark（旧值 blue/white 自动迁移）
     auto_update: bool = True        # 启动时检查 GitHub Releases（仅 EXE）
     auto_install_update: bool = False  # 发现新版本后自动下载安装（仅 EXE）
+    skipped_version: str = ""       # 用户选择「忽略此版本」的版本号
     ui_preset: str = "standard"
     last_region: dict | None = None
 
@@ -163,6 +164,8 @@ class AppSettings:
             cfg.auto_update = data["auto_update"]
         if isinstance(data.get("auto_install_update"), bool):
             cfg.auto_install_update = data["auto_install_update"]
+        if isinstance(data.get("skipped_version"), str):
+            cfg.skipped_version = data["skipped_version"]
         if data.get("ui_preset") in UI_PRESETS:
             cfg.ui_preset = data["ui_preset"]
         for key, attr in (("live_mt_mode", "live_mt_mode"), ("screen_mt_mode", "screen_mt_mode")):

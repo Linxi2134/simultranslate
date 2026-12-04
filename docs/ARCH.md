@@ -39,6 +39,9 @@ app/ui/overlay_window.py 段落覆盖层
 app/ui/hotkeys.py       全局热键
 app/ui/theme.py         Fluent 设计令牌 + 全局 QSS
 app/ui/win_effects.py   DWM 原生窗口效果（圆角 / 深色标题栏 / Mica）
+app/ui/drag.py          空白处拖动窗口（QScrollArea 会吞按下事件）
+app/ui/model_downloader.py 模型下载的 Qt 线程封装
+app/engine/model_download.py 模型下载/解压/校验（带进度与断点续传）
 tools/fetch_models.py   模型下载
 tests/                  各模块自测
 docs/                   架构与性能报告
@@ -227,3 +230,7 @@ class ScreenController(QObject):
 34. **沉浸式覆盖层**：`OverlayWindow` 拿到选区 + `TranslatedLine.box` + `ScreenPipeline.last_image`，在每个段落框处采样背景色、绘制同色块和自适应字号译文；窗口无边框置顶，右键刷新/隐藏、Esc 关闭。只覆盖文字块，保留页面其它内容。
 35. **持续覆盖**：屏幕翻译页「持续覆盖（随屏幕刷新）」复用周期 `ScreenPipeline`，每条 `lines` 信号更新 `OverlayWindow`；覆盖层 `WA_TransparentForMouseEvents` 鼠标穿透，`SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` 将自己从截图排除，页面可滚动且不会翻译自己。
 36. **Fluent 界面重做**：`theme.py` 改为 Windows 11 Fluent 令牌（`#F3F3F3`/`#202020` 底色、白色/`#2C2C2C` 卡片、单一强调色 `#0067C0`/`#60CDFF`），字号走 px 阶梯（13 / 14 / 22 / 26），QSS 只写结构与颜色；`theme.apply(app, "system" | "light" | "dark")` 支持跟随系统（读注册表 `AppsUseLightTheme`）。`win_effects.py` 用 ctypes 调 DWM：`DWMWA_USE_IMMERSIVE_DARK_MODE` 深色标题栏、`DWMWA_WINDOW_CORNER_PREFERENCE` 圆角，Mica 接口保留但默认关闭（壁纸细节会透过半透明导航）。标题栏改为 48px 自定义栏（图标按钮 + 主题菜单 + 最小化/最大化/关闭），`_ThemeDot` 四色圆点已删除。
+37. **窗口拖动**：`QScrollArea` 会吃掉鼠标按下事件，导致正文/卡片/页面空白处拖不动窗口。`app/ui/drag.py` 的 `DragArea` 事件过滤器装在各页 `viewport()` 上，只在落点不是按钮/输入框/表格/可选中文字时接管，移动超过 4px 才 `move()`，松开时回调保存面板位置。主窗三页 + 阅读窗 + 屏幕面板都装了。
+38. **模型页**：侧栏新增「模型」页（第 3 个 tab）。`app/engine/model_download.py` 定义 `MODEL_SPECS`（asr/mt/mt_fast/tts/ocr）并实现下载（GitHub Releases + HuggingFace/hf-mirror、`.part` 断点续传、tar.bz2 解压、大小校验、取消）。`app/ui/model_downloader.py` 用线程 + 信号把进度送回 UI；页面每行显示状态徽标、体积、行内 `QProgressBar` 与下载按钮，顶部可「下载全部缺失」。状态每秒由 `model_cache` 刷新。
+39. **更新提示**：`_on_update_available` 同时弹置顶 `QMessageBox`（立即更新 / 稍后 / 忽略此版本）与内容区顶部常驻 `#UpdateBanner`；忽略的版本写入 `AppSettings.skipped_version`，之后自动检查不再提示（手动检查仍会提示）。运行期每 4 小时复查一次。
+40. **应用图标**：`assets/app.ico`（多尺寸 16~256，蓝底白「译」），PyInstaller `EXE(icon=...)` 写入 exe 资源，运行时 `qapp.setWindowIcon()` 从 `_MEIPASS/assets` 读取。

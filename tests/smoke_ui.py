@@ -310,14 +310,20 @@ def main() -> int:
             shots.append(("screen_page.png", shots_dir / "screen_page.png"))
             capture(win, shots_dir / "screen_page.png")
 
-            # 5) 设置页
+            # 4b) 模型页
             win._switch_page(2)
+            app.processEvents()
+            shots.append(("models_page.png", shots_dir / "models_page.png"))
+            capture(win, shots_dir / "models_page.png")
+
+            # 5) 设置页
+            win._switch_page(3)
             app.processEvents()
             shots.append(("settings_page.png", shots_dir / "settings_page.png"))
             capture(win, shots_dir / "settings_page.png")
 
             # 5b) 设置页底部（模型目录 + 保存）
-            area = win.stack.widget(2)
+            area = win.stack.widget(3)
             bar = area.verticalScrollBar() if hasattr(area, "verticalScrollBar") else None
             if bar is not None:
                 bar.setValue(bar.maximum())
@@ -325,6 +331,17 @@ def main() -> int:
                 shots.append(("settings_bottom.png", shots_dir / "settings_bottom.png"))
                 capture(win, shots_dir / "settings_bottom.png")
                 bar.setValue(0)
+
+            # 5b2) 更新提示条
+            class _FakeRelease:
+                version = "9.9.9"
+                notes = "演示用版本"
+
+            win._show_update_banner(_FakeRelease())
+            app.processEvents()
+            shots.append(("update_banner.png", shots_dir / "update_banner.png"))
+            capture(win, shots_dir / "update_banner.png")
+            win.update_banner.setVisible(False)
 
             # 5c) 同传页 + 日志面板打开
             win._switch_page(0)
@@ -370,7 +387,7 @@ def main() -> int:
             assert flags & Qt.WindowType.WindowTransparentForInput, "字幕窗应点击穿透"
             assert flags & Qt.WindowType.FramelessWindowHint, "字幕窗应无边框"
             assert win.panel.isVisible(), "屏幕面板应贴合选区显示"
-            assert win.stack.count() == 3, "应有 3 个页面"
+            assert win.stack.count() == 4, "应有 4 个页面"
             assert win._region is not None
             assert win.live_table.rowCount() >= 4, "字幕表应有示例数据"
             assert win.screen_table.rowCount() == 3

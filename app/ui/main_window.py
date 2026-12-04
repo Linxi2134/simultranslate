@@ -46,6 +46,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPlainTextEdit,
+    QProgressBar,
     QProgressDialog,
     QPushButton,
     QScrollArea,
@@ -317,6 +318,11 @@ def _make_nav_icon(kind: str, color: str) -> QIcon:
         p.drawRoundedRect(QRectF(1.8, 2.6, 14.4, 10.2), 2.0, 2.0)
         p.drawLine(QPointF(9.0, 12.8), QPointF(9.0, 15.4))
         p.drawLine(QPointF(5.7, 15.7), QPointF(12.3, 15.7))
+    elif kind == "box":
+        p.drawRoundedRect(QRectF(2.2, 3.0, 13.6, 12.0), 2.2, 2.2)
+        p.drawLine(QPointF(9.0, 6.0), QPointF(9.0, 11.6))
+        p.drawLine(QPointF(6.6, 9.4), QPointF(9.0, 11.8))
+        p.drawLine(QPointF(11.4, 9.4), QPointF(9.0, 11.8))
     else:  # sliders：三条轨道 + 三个旋钮
         for y, knob in ((4.6, 12.2), (9.0, 6.4), (13.4, 10.6)):
             p.drawLine(QPointF(2.4, y), QPointF(15.6, y))
@@ -488,7 +494,10 @@ class MainWindow(QMainWindow):
         self.stack = QStackedWidget(content)
         self.stack.addWidget(self._scroll_page(self._build_live_page()))
         self.stack.addWidget(self._scroll_page(self._build_screen_page()))
+        self.stack.addWidget(self._scroll_page(self._build_models_page()))
         self.stack.addWidget(self._scroll_page(self._build_settings_page()))
+        self.update_banner = self._build_update_banner(content)
+        content_lay.addWidget(self.update_banner)
         content_lay.addWidget(self.stack, 1)
 
         self.log_view = QPlainTextEdit(content)
@@ -617,6 +626,7 @@ class MainWindow(QMainWindow):
             [
                 ("同声传译", "实时识别并翻译系统声音/麦克风"),
                 ("屏幕翻译", "框选屏幕区域，OCR + 翻译悬浮显示"),
+                ("模型", "本地模型状态与下载进度"),
                 ("设置", "字幕样式、全局热键、模型目录"),
             ]
         ):
@@ -698,6 +708,11 @@ class MainWindow(QMainWindow):
         area.setFrameShape(QFrame.Shape.NoFrame)
         area.setWidget(page)
         area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        # 页面空白处/卡片/标签也能拖动窗口（滚动区域会吞掉按下事件）
+        from app.ui import drag
+
+        self._drag_areas = getattr(self, "_drag_areas", [])
+        self._drag_areas.append(drag.install(self, area.viewport()))
         return area
 
     def _page_shell(
@@ -1035,6 +1050,296 @@ class MainWindow(QMainWindow):
         lay.addWidget(result_card, 1)
         return page
 
+    # ---------------------------------------------------------- 模型页
+    def _build_models_page(self) -> QWidget:
+        from app.engine import model_download as md
+
+        page, lay = self._page_shell(
+            "模型",
+            "本地模型的准备状态与下载进度；全部就绪后同传与屏幕翻译都能离线运行。",
+        )
+
+        # ---- 存储位置 ----
+        store_card, store_lay = _make_card(
+            "存储位置", "模型必须放在纯 ASCII 路径下，下载后自动解压到此处。"
+        )
+        self.model_dir_label = QLabel(str(MODELS_DIR), store_card)
+        self.model_dir_label.setObjectName("PathLabel")
+        self.model_dir_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        self.model_dir_label.setWordWrap(True)
+        store_lay.addWidget(self.model_dir_label)
+
+        tools_row = QHBoxLayout()
+        tools_row.setSpacing(8)
+        btn_open = QPushButton("打开目录", store_card)
+        btn_open.setObjectName("GhostBtn")
+        btn_open.clicked.connect(self._open_models_dir)
+        tools_row.addWidget(btn_open)
+
+        self.btn_models_recheck = QPushButton("重新检测", store_card)
+        self.btn_models_recheck.setObjectName("GhostBtn")
+        self.btn_models_recheck.clicked.connect(self._recheck_models)
+        tools_row.addWidget(self.btn_models_recheck)
+
+        self.btn_models_clean = QPushButton("清理未完成", store_card)
+        self.btn_models_clean.setObjectName("GhostBtn")
+        self.btn_models_clean.setToolTip("删除 .part 临时文件与损坏的压缩包")
+        self.btn_models_clean.clicked.connect(self._clean_model_parts)
+        tools_row.addWidget(self.btn_models_clean)
+        tools_row.addStretch(1)
+
+        self.btn_models_all = QPushButton("下载全部缺失", store_card)
+        self.btn_models_all.setObjectName("PrimaryBtn")
+        self.btn_models_all.setMinimumHeight(32)
+        self.btn_models_all.clicked.connect(self._download_all_models)
+        tools_row.addWidget(self.btn_models_all)
+
+        self.btn_models_cancel = QPushButton("取消", store_card)
+        self.btn_models_cancel.setObjectName("GhostBtn")
+        self.btn_models_cancel.setMinimumHeight(32)
+        self.btn_models_cancel.setVisible(False)
+        self.btn_models_cancel.clicked.connect(self._cancel_model_download)
+        tools_row.addWidget(self.btn_models_cancel)
+        store_lay.addLayout(tools_row)
+
+        self.model_page_hint = QLabel("", store_card)
+        self.model_page_hint.setObjectName("Hint")
+        self.model_page_hint.setWordWrap(True)
+        store_lay.addWidget(self.model_page_hint)
+        lay.addWidget(store_card)
+
+        # ---- 模型列表 ----
+        list_card, list_lay = _make_card("模型列表", "", "状态实时刷新")
+        self._model_rows: dict[str, dict] = {}
+        for spec in md.MODEL_SPECS:
+            list_lay.addWidget(self._make_model_row(spec, list_card))
+        lay.addWidget(list_card)
+
+        tip = QLabel(
+            "下载源：GitHub Releases（ASR / TTS）与 HuggingFace（NLLB / Opus-MT，"
+            "失败自动切 hf-mirror 镜像）。支持断点续传，可随时关闭窗口。",
+            page,
+        )
+        tip.setObjectName("Hint")
+        tip.setWordWrap(True)
+        lay.addWidget(tip)
+        lay.addStretch(1)
+
+        # 下载器（延迟到第一次用）
+        self._model_downloader = None
+        self._model_total = 0
+        self._model_done = 0
+        return page
+
+    def _make_model_row(self, spec, parent: QWidget) -> QFrame:
+        from app.engine import model_download as md
+
+        row = QFrame(parent)
+        row.setObjectName("ModelRow")
+        box = QHBoxLayout(row)
+        box.setContentsMargins(0, 8, 0, 8)
+        box.setSpacing(12)
+
+        col = QVBoxLayout()
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(2)
+        title = QLabel(spec.title, row)
+        title.setStyleSheet("font-size: 13px; font-weight: 600;")
+        detail = QLabel(spec.detail, row)
+        detail.setObjectName("Hint")
+        detail.setWordWrap(True)
+        col.addWidget(title)
+        col.addWidget(detail)
+        box.addLayout(col, 1)
+
+        size = QLabel(md.human_size(spec.size) if spec.size else "—", row)
+        size.setObjectName("Hint")
+        size.setFixedWidth(72)
+        size.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        box.addWidget(size)
+
+        status = QLabel("检测中", row)
+        status.setObjectName("Chip")
+        status.setFixedWidth(92)
+        status.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        box.addWidget(status)
+
+        bar = QProgressBar(row)
+        bar.setObjectName("ModelBar")
+        bar.setRange(0, 1000)
+        bar.setValue(0)
+        bar.setTextVisible(False)
+        bar.setFixedSize(140, 8)
+        bar.setVisible(False)
+        box.addWidget(bar)
+
+        btn = QPushButton("下载", row)
+        btn.setObjectName("GhostBtn")
+        btn.setFixedSize(72, 28)
+        btn.clicked.connect(lambda _=False, k=spec.key: self._download_models([k]))
+        box.addWidget(btn)
+
+        self._model_rows[spec.key] = {
+            "status": status,
+            "bar": bar,
+            "btn": btn,
+            "spec": spec,
+            "note": "",
+        }
+        return row
+
+    def _refresh_model_page(self) -> None:
+        """按文件系统 + 运行时状态刷新模型页。"""
+        from app.engine import model_cache
+        from app.engine import model_download as md
+
+        states = model_cache.states()
+        downloading = bool(getattr(self, "_model_downloader", None) and self._model_downloader.running)
+        for key, row in getattr(self, "_model_rows", {}).items():
+            spec = row["spec"]
+            status = row["status"]
+            btn = row["btn"]
+            ready = md.model_ready(key, MODELS_DIR)
+            runtime = str((states.get(key) or {}).get("state") or "")
+            if downloading and self._model_downloader.is_running(key):
+                text, obj = "下载中", "Chip"
+                btn.setEnabled(False)
+            elif spec.bundled:
+                text, obj = "随程序提供", "Chip"
+                btn.setEnabled(False)
+                btn.setText("内置")
+            elif ready:
+                if runtime == "ready":
+                    text, obj = "已加载", "ChipOk"
+                elif runtime == "loading":
+                    text, obj = "加载中", "Chip"
+                elif runtime == "online":
+                    text, obj = "在线", "ChipOk"
+                else:
+                    text, obj = "已下载", "ChipOk"
+                btn.setEnabled(False)
+                btn.setText("已就绪")
+            elif spec.bundled:
+                text, obj = "随程序提供", "Chip"
+                btn.setEnabled(False)
+            else:
+                text, obj = "未下载", "ChipWarn"
+                btn.setEnabled(not downloading)
+                btn.setText("下载")
+            status.setText(text)
+            status.setObjectName(obj)
+            status.style().unpolish(status)
+            status.style().polish(status)
+            row["note"] = ""
+
+        missing = [
+            s.key for s in md.MODEL_SPECS
+            if not s.bundled and not md.model_ready(s.key, MODELS_DIR)
+        ]
+        if hasattr(self, "btn_models_all"):
+            self.btn_models_all.setEnabled(bool(missing) and not downloading)
+            self.btn_models_all.setText(
+                f"下载全部缺失（{len(missing)}）" if missing else "全部已就绪"
+            )
+
+    def _download_all_models(self) -> None:
+        from app.engine import model_download as md
+
+        missing = [
+            s.key for s in md.MODEL_SPECS
+            if not s.bundled and not md.model_ready(s.key, MODELS_DIR)
+        ]
+        if missing:
+            self._download_models(missing)
+
+    def _download_models(self, keys: list[str]) -> None:
+        from app.ui.model_downloader import ModelDownloader
+
+        if self._model_downloader is None:
+            self._model_downloader = ModelDownloader(MODELS_DIR, self)
+            self._model_downloader.started.connect(self._on_model_started)
+            self._model_downloader.progress.connect(self._on_model_progress)
+            self._model_downloader.finished.connect(self._on_model_finished)
+            self._model_downloader.allFinished.connect(self._on_model_all_finished)
+        if self._model_downloader.running:
+            return
+        keys = [k for k in keys if k in self._model_rows]
+        if not keys:
+            return
+        if not self._model_downloader.start(keys):
+            return
+        self.btn_models_cancel.setVisible(True)
+        self.btn_models_all.setEnabled(False)
+        self.model_page_hint.setText("正在下载，可继续使用其它功能…")
+        for row in self._model_rows.values():
+            row["btn"].setEnabled(False)
+        self.log(f"开始下载模型：{', '.join(keys)}")
+        self._refresh_model_page()
+
+    def _cancel_model_download(self) -> None:
+        if self._model_downloader is not None:
+            self._model_downloader.cancel()
+            self.model_page_hint.setText("正在取消…")
+
+    def _on_model_started(self, key: str) -> None:
+        row = self._model_rows.get(key)
+        if row is None:
+            return
+        row["bar"].setVisible(True)
+        row["bar"].setValue(0)
+        row["status"].setText("连接中")
+        row["status"].setObjectName("Chip")
+        row["status"].style().unpolish(row["status"])
+        row["status"].style().polish(row["status"])
+
+    def _on_model_progress(self, key: str, done: int, total: int, note: str) -> None:
+        from app.engine import model_download as md
+
+        row = self._model_rows.get(key)
+        if row is None:
+            return
+        pct = int(done * 100 / total) if total else 0
+        row["bar"].setVisible(True)
+        row["bar"].setValue(max(0, min(1000, pct * 10)))
+        row["status"].setText(f"{pct}%")
+        total_text = md.human_size(total) if total else "?"
+        self.model_page_hint.setText(
+            f"下载中：{row['spec'].title} {pct}% · "
+            f"{md.human_size(done)} / {total_text} {note}".strip()
+        )
+
+    def _on_model_finished(self, key: str, ok: bool, message: str) -> None:
+        row = self._model_rows.get(key)
+        if row is not None:
+            row["bar"].setVisible(False)
+            row["bar"].setValue(0)
+        if ok:
+            self.log(f"模型已就绪：{key}")
+        else:
+            self.log(f"模型下载失败：{key} · {message}")
+            if message != "已取消":
+                QMessageBox.warning(self, "模型下载失败", f"{key}：{message}")
+        self._refresh_model_page()
+
+    def _on_model_all_finished(self) -> None:
+        if hasattr(self, "btn_models_cancel"):
+            self.btn_models_cancel.setVisible(False)
+        self.model_page_hint.setText("下载结束，已重新检测模型状态。")
+        self._refresh_model_states(force=True)
+        self._refresh_model_page()
+
+    def _clean_model_parts(self) -> None:
+        from app.engine import model_download as md
+
+        freed = md.clean_partials(MODELS_DIR)
+        if freed:
+            self.model_page_hint.setText(f"已清理 {md.human_size(freed)} 临时文件")
+        else:
+            self.model_page_hint.setText("没有需要清理的临时文件")
+        self._refresh_model_page()
+
     # ---------------------------------------------------------- 设置页
     def _build_settings_page(self) -> QWidget:
         page, lay = self._page_shell(
@@ -1147,7 +1452,7 @@ class MainWindow(QMainWindow):
             le.setPlaceholderText("Ctrl+Alt+S")
             le.setMaximumWidth(360)
             self.hk_fields[action] = le
-            hk_grid.addWidget(le, r, 1)
+            hk_grid.addWidget(le, r, 1, Qt.AlignmentFlag.AlignLeft)
             r += 1
         hk_lay.addLayout(hk_grid)
         hk_buttons = QHBoxLayout()
@@ -1394,11 +1699,65 @@ class MainWindow(QMainWindow):
     # ==================================================================
     # 更新
     # ==================================================================
+    def _build_update_banner(self, parent: QWidget) -> QFrame:
+        """内容区顶部的更新提示条：即使错过弹窗也能看到。"""
+        bar = QFrame(parent)
+        bar.setObjectName("UpdateBanner")
+        lay = QHBoxLayout(bar)
+        lay.setContentsMargins(20, 8, 12, 8)
+        lay.setSpacing(10)
+        self._update_banner_text = QLabel("", bar)
+        self._update_banner_text.setObjectName("UpdateBannerText")
+        self._update_banner_text.setWordWrap(True)
+        lay.addWidget(self._update_banner_text, 1)
+
+        btn_now = QPushButton("立即更新", bar)
+        btn_now.setObjectName("PrimaryBtn")
+        btn_now.setFixedHeight(28)
+        btn_now.clicked.connect(self._update_banner_action)
+        lay.addWidget(btn_now)
+
+        btn_later = QPushButton("稍后", bar)
+        btn_later.setObjectName("GhostBtn")
+        btn_later.setFixedHeight(28)
+        btn_later.clicked.connect(bar.hide)
+        lay.addWidget(btn_later)
+
+        btn_skip = QPushButton("忽略此版本", bar)
+        btn_skip.setObjectName("GhostBtn")
+        btn_skip.setFixedHeight(28)
+        btn_skip.clicked.connect(self._ignore_update)
+        lay.addWidget(btn_skip)
+
+        bar.setVisible(False)
+        return bar
+
+    def _update_banner_action(self) -> None:
+        info = getattr(self, "_pending_update", None)
+        if info is None:
+            return
+        self.update_banner.setVisible(False)
+        self._start_update_install(info)
+
+    def _ignore_update(self) -> None:
+        info = getattr(self, "_pending_update", None)
+        self.update_banner.setVisible(False)
+        if info is not None:
+            self.settings.skipped_version = str(info.version)
+            try:
+                self.settings.save()
+            except Exception:  # noqa: BLE001
+                pass
+            self.log(f"已忽略版本 v{info.version}")
+            if hasattr(self, "update_status"):
+                self.update_status.setText(f"已忽略 v{info.version}，下次可在设置页手动检查")
+
     def _init_updater(self) -> None:
         from app.ui.update_manager import UpdateManager
 
         self._update_progress: QProgressDialog | None = None
         self._update_auto = False
+        self._pending_update = None
         self.updater = UpdateManager(self)
         self.updater.status.connect(self._on_update_status)
         self.updater.updateAvailable.connect(self._on_update_available)
@@ -1407,6 +1766,12 @@ class MainWindow(QMainWindow):
         self.updater.progress.connect(self._on_update_progress)
         self.updater.installing.connect(self._on_update_ready)
         QTimer.singleShot(2600, self._auto_check_update)
+
+        # 运行期间每 4 小时再查一次，长时间挂着也能收到提示
+        self._update_timer = QTimer(self)
+        self._update_timer.setInterval(4 * 3600 * 1000)
+        self._update_timer.timeout.connect(self._auto_check_update)
+        self._update_timer.start()
 
     def _on_auto_install_toggled(self, checked: bool) -> None:
         """开启自动安装时顺带开启启动检查，否则它永远不会触发。"""
@@ -1451,8 +1816,23 @@ class MainWindow(QMainWindow):
         if getattr(getattr(self, "updater", None), "manual", False):
             QMessageBox.warning(self, "更新", message)
 
+    def _show_update_banner(self, info) -> None:
+        """顶部提示条：不阻塞，错过弹窗也能看到。"""
+        if not hasattr(self, "update_banner"):
+            return
+        self._pending_update = info
+        self._update_banner_text.setText(
+            f"发现新版本 v{info.version}（当前 v{VERSION}）"
+        )
+        self.update_banner.setVisible(True)
+
     def _on_update_available(self, info) -> None:
         self.btn_check_update.setEnabled(True)
+        manual = bool(getattr(getattr(self, "updater", None), "manual", False))
+        if not manual and str(getattr(self.settings, "skipped_version", "")) == str(info.version):
+            self.log(f"发现 v{info.version}，但已在本地忽略")
+            return
+        self._show_update_banner(info)
         if not is_frozen():
             QMessageBox.information(
                 self,
@@ -1478,10 +1858,21 @@ class MainWindow(QMainWindow):
             box.setInformativeText(notes[:1600] + ("…" if len(notes) > 1600 else ""))
         box.setDetailedText(notes)
         yes = box.addButton("下载并安装", QMessageBox.ButtonRole.AcceptRole)
-        box.addButton("稍后", QMessageBox.ButtonRole.RejectRole)
+        later = box.addButton("稍后", QMessageBox.ButtonRole.RejectRole)
+        skip = box.addButton("忽略此版本", QMessageBox.ButtonRole.DestructiveRole)
+        # 全屏/多窗口下也能看到
+        box.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+        box.show()
+        box.raise_()
+        box.activateWindow()
         box.exec()
         if box.clickedButton() is yes:
+            self.update_banner.setVisible(False)
             self._start_update_install(info)
+        elif box.clickedButton() is skip:
+            self._ignore_update()
+        elif box.clickedButton() is later:
+            pass
 
     def _start_update_install(self, info, auto: bool = False) -> None:
         if getattr(getattr(self, "updater", None), "busy", False):
@@ -1608,6 +1999,11 @@ class MainWindow(QMainWindow):
             self.model_summary.setText("；".join(details))
         if hasattr(self, "_model_summary"):
             self._update_model_summary(details)
+        if getattr(self, "_model_rows", None):
+            try:
+                self._refresh_model_page()
+            except Exception:  # noqa: BLE001
+                pass
 
     def _update_model_summary(self, details: list[str]) -> None:
         keys = ("asr", "mt", "mt_fast", "ocr", "tts")
@@ -2618,6 +3014,8 @@ class MainWindow(QMainWindow):
             self.stack.setCurrentIndex(index)
             self._nav_buttons[index].setChecked(True)
             self._update_nav_hint()
+            if index == 2:  # 模型页
+                self._refresh_model_page()
 
     def _update_nav_hint(self) -> None:
         page = self.stack.currentIndex()
@@ -2713,7 +3111,7 @@ class MainWindow(QMainWindow):
 
     def _refresh_nav_icons(self) -> None:
         """按选中态给三个导航按钮换图标颜色（未选中 MUTED / 选中 PRIMARY）。"""
-        kinds = ("mic", "display", "sliders")
+        kinds = ("mic", "display", "box", "sliders")
         for kind, btn in zip(kinds, getattr(self, "_nav_buttons", [])):
             color = theme.PRIMARY if btn.isChecked() else theme.MUTED
             btn.setIcon(_make_nav_icon(kind, color))
