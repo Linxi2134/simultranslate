@@ -15,7 +15,7 @@ from pathlib import Path
 
 import numpy as np
 
-from app.config import MODELS_DIR
+from app import config as app_config
 
 MODEL_DIRS = {
     ("en", "zh"): "opus-mt-en-zh-ct2-int8",
@@ -89,7 +89,7 @@ class FastTranslator:
     """中英双向快速翻译器（线程安全、带缓存）。"""
 
     def __init__(self, models_dir: Path | None = None, threads: int = 6, beam_size: int = 2) -> None:
-        root = Path(models_dir) if models_dir else MODELS_DIR
+        root = Path(models_dir) if models_dir else app_config.MODELS_DIR
         self.models_dir = root
         self.threads = max(1, int(threads))
         self.beam_size = max(1, int(beam_size))

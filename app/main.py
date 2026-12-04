@@ -67,6 +67,11 @@ class Application:
         from app.ui.main_window import MainWindow
         from app.ui.theme import apply as apply_theme
 
+        from app import config as app_config
+
+        # 自定义模型目录必须在任何引擎加载前生效
+        app_config.set_models_dir(self.settings.models_dir or None)
+        app_config.ensure_dirs()
         apply_theme(qapp, self.settings.theme)
         try:
             from pathlib import Path

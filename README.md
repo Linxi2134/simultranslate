@@ -188,7 +188,7 @@ python -m venv .venv
 
 ### 直接运行 EXE（不需要 Python）
 
-1. 从 [Releases](https://github.com/Linxi2134/simultranslate/releases) 下载 `SimulTranslate-v1.7.3-win64.zip`
+1. 从 [Releases](https://github.com/Linxi2134/simultranslate/releases) 下载 `SimulTranslate-v1.7.4-win64.zip`
 2. 解压到任意目录，双击 `SimulTranslate.exe`
 3. 首次运行若没有模型，会自动提示；打开侧栏「模型」页点「下载全部缺失」即可（也可先运行 `下载模型.bat`，或执行 `tools\fetch_models.py --all`）
 
@@ -223,7 +223,9 @@ EXE 只打包程序与 OCR 模型，不包含 1.1GB 翻译/识别模型（模型
 | `在线` | 用 B站在线引擎，不占本地模型 |
 | `随程序提供` | OCR 这类打包在程序里的模型 |
 
-- 顶部「下载全部缺失（n）」一次补齐；「打开目录」「重新检测」「清理未完成」分别打开模型目录、重新扫描、删除 `.part` 残留
+- 顶部「下载全部缺失（n）」一次补齐；「打开目录」「更改目录…」「重新检测」「清理未完成」分别打开模型目录、切换存储位置、重新扫描、删除 `.part` 残留
+- **模型目录可改**：任意磁盘都行，但必须是纯 ASCII 路径；切换时可选择把现有模型一起移动过去（大文件会显示逐项进度），提示重启后翻译/识别生效
+- **多线下载**：同一个文件开多个连接并发下载（1/2/4/6/8/12 线程可调，默认 6），服务器不支持 Range 或文件小于 4MB 时自动退回单线
 - 支持断点续传：关掉程序再下也会接着传；下载源 GitHub Releases（ASR/TTS）+ HuggingFace（NLLB/Opus-MT），失败自动切 `hf-mirror`
 - 状态每秒刷新，下载完成后自动重新检测
 

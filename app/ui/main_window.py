@@ -61,12 +61,12 @@ from PySide6.QtWidgets import (
 
 from app.config import (
     APP_NAME_CN,
-    MODELS_DIR,
     UI_PRESET_LABELS,
     UI_PRESETS,
     VERSION,
     model_status,
 )
+from app import config as app_config
 from app.models import LiveConfig, ScreenConfig, ScreenRegion, TranslatedLine
 from app.ui import theme
 from app.ui.overlay_window import OverlayWindow
@@ -1063,7 +1063,7 @@ class MainWindow(QMainWindow):
         store_card, store_lay = _make_card(
             "存储位置", "模型必须放在纯 ASCII 路径下，下载后自动解压到此处。"
         )
-        self.model_dir_label = QLabel(str(MODELS_DIR), store_card)
+        self.model_dir_label = QLabel(str(app_config.MODELS_DIR), store_card)
         self.model_dir_label.setObjectName("PathLabel")
         self.model_dir_label.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse
@@ -1077,6 +1077,12 @@ class MainWindow(QMainWindow):
         btn_open.setObjectName("GhostBtn")
         btn_open.clicked.connect(self._open_models_dir)
         tools_row.addWidget(btn_open)
+
+        self.btn_models_dir = QPushButton("更改目录…", store_card)
+        self.btn_models_dir.setObjectName("GhostBtn")
+        self.btn_models_dir.setToolTip("把模型放到其它磁盘（必须是纯 ASCII 路径）")
+        self.btn_models_dir.clicked.connect(self._change_models_dir)
+        tools_row.addWidget(self.btn_models_dir)
 
         self.btn_models_recheck = QPushButton("重新检测", store_card)
         self.btn_models_recheck.setObjectName("GhostBtn")
@@ -1104,6 +1110,28 @@ class MainWindow(QMainWindow):
         tools_row.addWidget(self.btn_models_cancel)
         store_lay.addLayout(tools_row)
 
+        speed_row = QHBoxLayout()
+        speed_row.setSpacing(8)
+        speed_label = QLabel("多线下载", store_card)
+        speed_label.setObjectName("Muted")
+        speed_row.addWidget(speed_label)
+        self.cb_dl_threads = _ComboBox(store_card)
+        for n in (1, 2, 4, 6, 8, 12):
+            self.cb_dl_threads.addItem(f"{n} 线程", n)
+        self.cb_dl_threads.setFixedWidth(110)
+        self.cb_dl_threads.setToolTip(
+            "同一个文件用几个连接并发下载；1 = 单线。受服务器是否支持 Range 与带宽限制"
+        )
+        idx = self.cb_dl_threads.findData(int(getattr(self.settings, "download_threads", 6)))
+        self.cb_dl_threads.setCurrentIndex(max(0, idx))
+        self.cb_dl_threads.currentIndexChanged.connect(self._on_download_threads_changed)
+        speed_row.addWidget(self.cb_dl_threads)
+        tip_speed = QLabel("连接越多越快，但会占用更多带宽", store_card)
+        tip_speed.setObjectName("Hint")
+        speed_row.addWidget(tip_speed)
+        speed_row.addStretch(1)
+        store_lay.addLayout(speed_row)
+
         self.model_page_hint = QLabel("", store_card)
         self.model_page_hint.setObjectName("Hint")
         self.model_page_hint.setWordWrap(True)
@@ -1118,8 +1146,8 @@ class MainWindow(QMainWindow):
         lay.addWidget(list_card)
 
         tip = QLabel(
-            "下载源：GitHub Releases（ASR / TTS）与 HuggingFace（NLLB / Opus-MT，"
-            "失败自动切 hf-mirror 镜像）。支持断点续传，可随时关闭窗口。",
+            "下载源：GitHub Releases / HuggingFace（失败自动切 hf-mirror）；"
+            "支持断点续传与多线下载，可随时关闭窗口。",
             page,
         )
         tip.setObjectName("Hint")
@@ -1139,7 +1167,7 @@ class MainWindow(QMainWindow):
         row = QFrame(parent)
         row.setObjectName("ModelRow")
         box = QHBoxLayout(row)
-        box.setContentsMargins(0, 8, 0, 8)
+        box.setContentsMargins(0, 6, 0, 6)
         box.setSpacing(12)
 
         col = QVBoxLayout()
@@ -1201,7 +1229,7 @@ class MainWindow(QMainWindow):
             spec = row["spec"]
             status = row["status"]
             btn = row["btn"]
-            ready = md.model_ready(key, MODELS_DIR)
+            ready = md.model_ready(key, app_config.MODELS_DIR)
             runtime = str((states.get(key) or {}).get("state") or "")
             if downloading and self._model_downloader.is_running(key):
                 text, obj = "下载中", "Chip"
@@ -1236,7 +1264,7 @@ class MainWindow(QMainWindow):
 
         missing = [
             s.key for s in md.MODEL_SPECS
-            if not s.bundled and not md.model_ready(s.key, MODELS_DIR)
+            if not s.bundled and not md.model_ready(s.key, app_config.MODELS_DIR)
         ]
         if hasattr(self, "btn_models_all"):
             self.btn_models_all.setEnabled(bool(missing) and not downloading)
@@ -1249,7 +1277,7 @@ class MainWindow(QMainWindow):
 
         missing = [
             s.key for s in md.MODEL_SPECS
-            if not s.bundled and not md.model_ready(s.key, MODELS_DIR)
+            if not s.bundled and not md.model_ready(s.key, app_config.MODELS_DIR)
         ]
         if missing:
             self._download_models(missing)
@@ -1258,7 +1286,7 @@ class MainWindow(QMainWindow):
         from app.ui.model_downloader import ModelDownloader
 
         if self._model_downloader is None:
-            self._model_downloader = ModelDownloader(MODELS_DIR, self)
+            self._model_downloader = ModelDownloader(app_config.MODELS_DIR, self)
             self._model_downloader.started.connect(self._on_model_started)
             self._model_downloader.progress.connect(self._on_model_progress)
             self._model_downloader.finished.connect(self._on_model_finished)
@@ -1268,15 +1296,28 @@ class MainWindow(QMainWindow):
         keys = [k for k in keys if k in self._model_rows]
         if not keys:
             return
-        if not self._model_downloader.start(keys):
+        if not self._model_downloader.start(keys, int(getattr(self.settings, "download_threads", 6))):
             return
         self.btn_models_cancel.setVisible(True)
         self.btn_models_all.setEnabled(False)
+        if hasattr(self, "cb_dl_threads"):
+            self.cb_dl_threads.setEnabled(False)
         self.model_page_hint.setText("正在下载，可继续使用其它功能…")
         for row in self._model_rows.values():
             row["btn"].setEnabled(False)
         self.log(f"开始下载模型：{', '.join(keys)}")
         self._refresh_model_page()
+
+    def _on_download_threads_changed(self, _index: int = 0) -> None:
+        combo = getattr(self, "cb_dl_threads", None)
+        if combo is None:
+            return
+        self.settings.download_threads = int(combo.currentData() or 6)
+        try:
+            self.settings.save()
+        except Exception:  # noqa: BLE001
+            pass
+        self.log(f"多线下载：{self.settings.download_threads} 线程")
 
     def _cancel_model_download(self) -> None:
         if self._model_downloader is not None:
@@ -1326,6 +1367,8 @@ class MainWindow(QMainWindow):
     def _on_model_all_finished(self) -> None:
         if hasattr(self, "btn_models_cancel"):
             self.btn_models_cancel.setVisible(False)
+        if hasattr(self, "cb_dl_threads"):
+            self.cb_dl_threads.setEnabled(True)
         self.model_page_hint.setText("下载结束，已重新检测模型状态。")
         self._refresh_model_states(force=True)
         self._refresh_model_page()
@@ -1333,7 +1376,7 @@ class MainWindow(QMainWindow):
     def _clean_model_parts(self) -> None:
         from app.engine import model_download as md
 
-        freed = md.clean_partials(MODELS_DIR)
+        freed = md.clean_partials(app_config.MODELS_DIR)
         if freed:
             self.model_page_hint.setText(f"已清理 {md.human_size(freed)} 临时文件")
         else:
@@ -1475,7 +1518,7 @@ class MainWindow(QMainWindow):
         model_card, model_lay = _make_card(
             "模型与存储", "模型必须放在纯 ASCII 路径下。"
         )
-        self.model_path_label = QLabel(str(MODELS_DIR), model_card)
+        self.model_path_label = QLabel(str(app_config.MODELS_DIR), model_card)
         self.model_path_label.setObjectName("PathLabel")
         self.model_path_label.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse
@@ -3277,8 +3320,131 @@ class MainWindow(QMainWindow):
         if idx >= 0:
             combo.setCurrentIndex(idx)
 
+    def _change_models_dir(self) -> None:
+        """选择新的模型目录：校验 ASCII/可写，可选迁移现有模型。"""
+        from app.engine import model_cache
+
+        current = Path(app_config.MODELS_DIR)
+        picked = QFileDialog.getExistingDirectory(
+            self, "选择模型存储目录", str(current)
+        )
+        if not picked:
+            return
+        target = Path(picked).resolve()
+        if target == current:
+            return
+        if not app_config.models_dir_is_ascii(target):
+            QMessageBox.warning(
+                self,
+                "目录不可用",
+                "模型目录必须是纯 ASCII 路径（不能包含中文、空格以外的特殊字符或 emoji）。\n"
+                "部分 C++ 推理库对非 ASCII 路径会直接报错。\n\n"
+                "例如：D:\\SimulTranslate\\models",
+            )
+            return
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+            probe = target / ".simul_write_test"
+            probe.write_text("ok", encoding="utf-8")
+            probe.unlink()
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "目录不可写", f"无法写入 {target}：\n{exc}")
+            return
+
+        existing = []
+        if current.exists():
+            existing = [p for p in current.iterdir()]
+        size = 0
+        for p in existing:
+            try:
+                size += sum(f.stat().st_size for f in p.rglob("*") if f.is_file()) if p.is_dir() else p.stat().st_size
+            except OSError:
+                pass
+        move = False
+        if existing:
+            text = (
+                f"当前目录有 {len(existing)} 项模型文件（{size / 1024 ** 3:.2f} GB）。\n\n"
+                f"新目录：{target}\n\n"
+                "要不要把现有模型一起移动过去？（移动大文件需要一些时间，期间请勿关闭程序）"
+            )
+            box = QMessageBox(self)
+            box.setWindowTitle("更改模型目录")
+            box.setText(text)
+            b_move = box.addButton("移动并切换", QMessageBox.ButtonRole.AcceptRole)
+            b_keep = box.addButton("只切换目录", QMessageBox.ButtonRole.ActionRole)
+            box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+            box.exec()
+            if box.clickedButton() is b_move:
+                move = True
+            elif box.clickedButton() is not b_keep:
+                return
+
+        if move:
+            self._move_models(current, target)
+
+        self.settings.models_dir = str(target)
+        try:
+            self.settings.save()
+        except Exception:  # noqa: BLE001
+            pass
+        app_config.set_models_dir(target)
+        model_cache.refresh_states()
+        self._reset_model_downloader()
+        self._refresh_model_page()
+        self.model_dir_label.setText(str(target))
+        if hasattr(self, "model_path_label"):
+            self.model_path_label.setText(str(target))
+        self.model_page_hint.setText(
+            "模型目录已切换到 " + str(target) + "，重启程序后翻译/识别会使用新目录。"
+        )
+        self._refresh_model_states(force=True)
+        self.log(f"模型目录已切换：{target}")
+
+    def _reset_model_downloader(self) -> None:
+        """目录变了，下载器要重建（它缓存了 models_dir）。"""
+        old = getattr(self, "_model_downloader", None)
+        if old is not None:
+            try:
+                old.cancel()
+            except Exception:  # noqa: BLE001
+                pass
+        self._model_downloader = None
+
+    def _move_models(self, src: Path, dst: Path) -> None:
+        import shutil
+
+        entries = [p for p in src.iterdir()] if src.exists() else []
+        if not entries:
+            return
+        dlg = QProgressDialog("正在移动模型…", "", 0, len(entries), self)
+        dlg.setWindowTitle("移动模型")
+        dlg.setCancelButton(None)
+        dlg.setWindowModality(Qt.WindowModality.WindowModal)
+        dlg.setMinimumDuration(0)
+        dlg.setValue(0)
+        errors: list[str] = []
+        for i, entry in enumerate(entries):
+            dlg.setLabelText(f"正在移动：{entry.name}")
+            QApplication.processEvents()
+            target = dst / entry.name
+            try:
+                if target.exists():
+                    continue
+                shutil.move(str(entry), str(target))
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{entry.name}: {exc}")
+            dlg.setValue(i + 1)
+        dlg.close()
+        dlg.deleteLater()
+        if errors:
+            QMessageBox.warning(
+                self,
+                "部分文件未移动",
+                "以下文件移动失败（可能正被占用）：\n\n" + "\n".join(errors[:8]),
+            )
+
     def _open_models_dir(self) -> None:
-        path = Path(MODELS_DIR)
+        path = Path(app_config.MODELS_DIR)
         try:
             path.mkdir(parents=True, exist_ok=True)
         except Exception:  # noqa: BLE001

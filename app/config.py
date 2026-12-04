@@ -13,7 +13,7 @@ from pathlib import Path
 
 APP_NAME = "SimulTranslate"
 APP_NAME_CN = "同传小译"
-VERSION = "1.7.3"
+VERSION = "1.7.4"
 
 ASR_MODEL_NAME = "sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20"
 MT_MODEL_NAME = "nllb-200-distilled-600M-ct2-int8"
@@ -57,6 +57,34 @@ ASR_DIR: Path = MODELS_DIR / ASR_MODEL_NAME
 MT_DIR: Path = MODELS_DIR / MT_MODEL_NAME
 TTS_DIR: Path = MODELS_DIR / TTS_MODEL_NAME
 FAST_MT_DIRS: tuple[Path, ...] = tuple(MODELS_DIR / n for n in FAST_MT_MODEL_NAMES)
+
+
+def set_models_dir(path: str | Path | None) -> Path:
+    """切换模型目录（运行时全局生效，同时写回环境变量供子进程/工具使用）。
+
+    ``None`` 或空串表示恢复默认目录。返回最终使用的路径。
+    """
+    global MODELS_DIR, ASR_DIR, MT_DIR, TTS_DIR, FAST_MT_DIRS
+    if path in (None, ""):
+        os.environ.pop("SIMULTRANS_MODELS", None)
+        p = resolve_models_dir()
+    else:
+        p = Path(path).expanduser()
+        os.environ["SIMULTRANS_MODELS"] = str(p)
+    MODELS_DIR = p
+    ASR_DIR = p / ASR_MODEL_NAME
+    MT_DIR = p / MT_MODEL_NAME
+    TTS_DIR = p / TTS_MODEL_NAME
+    FAST_MT_DIRS = tuple(p / n for n in FAST_MT_MODEL_NAMES)
+    return p
+
+
+def models_dir_is_ascii(path: str | Path) -> bool:
+    try:
+        str(path).encode("ascii")
+        return True
+    except UnicodeEncodeError:
+        return False
 
 CONFIG_DIR: Path = _roaming_appdata() / APP_NAME
 CONFIG_PATH: Path = CONFIG_DIR / "config.json"
@@ -123,6 +151,8 @@ class AppSettings:
     live_mt_mode: str = "quality"   # quality | fast | bili(-2b/-9b/-35b)
     screen_mt_mode: str = "quality"  # quality | fast | bili(-2b/-9b/-35b)
     theme: str = "system"           # system | light | dark（旧值 blue/white 自动迁移）
+    models_dir: str = ""            # 自定义模型目录；空 = 默认 %LOCALAPPDATA%\\SimulTranslate\\models
+    download_threads: int = 6       # 多线下载并发连接数（1 = 单线）
     auto_update: bool = True        # 启动时检查 GitHub Releases（仅 EXE）
     auto_install_update: bool = False  # 发现新版本后自动下载安装（仅 EXE）
     skipped_version: str = ""       # 用户选择「忽略此版本」的版本号
@@ -166,6 +196,10 @@ class AppSettings:
             cfg.auto_install_update = data["auto_install_update"]
         if isinstance(data.get("skipped_version"), str):
             cfg.skipped_version = data["skipped_version"]
+        if isinstance(data.get("models_dir"), str):
+            cfg.models_dir = data["models_dir"]
+        if isinstance(data.get("download_threads"), int):
+            cfg.download_threads = max(1, min(16, data["download_threads"]))
         if data.get("ui_preset") in UI_PRESETS:
             cfg.ui_preset = data["ui_preset"]
         for key, attr in (("live_mt_mode", "live_mt_mode"), ("screen_mt_mode", "screen_mt_mode")):
