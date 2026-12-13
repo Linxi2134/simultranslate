@@ -496,8 +496,9 @@ class Translator:
             t = _FW_EXCLAM.sub("！", t)
             t = _FW_COLON.sub("：", t)
             t = _FW_SEMI.sub("；", t)
-            # 结尾单个 ASCII 句号 -> 中文句号（无论前一个字符是什么）
-            if t.endswith(".") and not t.endswith(".."):
+            # 结尾单个 ASCII 句号 -> 中文句号，仅当它前面是汉字/假名
+            # （"U.S.A."、"3." 这类以拉丁字母/数字结尾的缩写保持原样）
+            if t.endswith(".") and not t.endswith("..") and _FW_PERIOD.match(t, len(t) - 1):
                 t = t[:-1] + "。"
             t = t.strip()
         return t

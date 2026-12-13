@@ -66,6 +66,8 @@ class ModelDownloader(QObject):
                     workers=self._workers,
                 )
                 self.finished.emit(key, True, "已就绪")
+            except md._Cancelled:  # noqa: SLF001 - 取消不是失败，str(exc) 是空串
+                self.finished.emit(key, False, "已取消")
             except Exception as exc:  # noqa: BLE001 - 下载失败要把原因显示出来
                 self.finished.emit(key, False, str(exc))
             finally:

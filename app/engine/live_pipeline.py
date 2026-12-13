@@ -73,6 +73,7 @@ class LivePipeline:
         self._mt_q: queue.Queue[tuple] = queue.Queue()
         self._echo_q: queue.Queue[tuple] = queue.Queue(maxsize=8)
         self._threads: list[threading.Thread] = []
+        self._run_thread: threading.Thread | None = None
         self._stats = _Stats()
         self._next_id = 1
         self._utt_id = 1
@@ -96,7 +97,8 @@ class LivePipeline:
     # ------------------------------------------------------------------ 生命周期
     @property
     def running(self) -> bool:
-        return self._threads and not self._stop.is_set()
+        """是否还有工作线程在跑（_stop 置位后线程收尾期间仍为 True）。"""
+        return bool(self._threads) and any(t.is_alive() for t in self._threads)
 
     def stats(self) -> dict:
         return self._stats.as_dict(self._asr_seconds)
@@ -106,12 +108,16 @@ class LivePipeline:
             return
         self._stop.clear()
         self._setup()
+        # 上一次 stop() 留在队列里的哨兵/残余任务不能带到新一轮（否则 MT 线程一启动就退出）
+        self._drain(self._mt_q)
+        self._drain(self._echo_q)
         self._threads = [
             threading.Thread(target=self._capture_loop, name="live-capture", daemon=True),
             threading.Thread(target=self._run_loop, name="live-asr", daemon=True),
             threading.Thread(target=self._mt_loop, name="live-mt", daemon=True),
             threading.Thread(target=self._echo_loop, name="live-echo", daemon=True),
         ]
+        self._run_thread = self._threads[1]  # live-asr：_mt_loop 用它判断收尾是否结束
         for t in self._threads:
             t.start()
 
@@ -121,6 +127,9 @@ class LivePipeline:
             self._audio_q.put_nowait(None)
         except queue.Full:
             pass
+        # 显式停止：先丢掉排队中的待翻译/待直译任务再放哨兵，线程立即退出
+        self._drain(self._mt_q)
+        self._drain(self._echo_q)
         try:
             self._mt_q.put_nowait((-1, "", 0.0, None))
         except queue.Full:
@@ -144,6 +153,14 @@ class LivePipeline:
                 pass
         if self._echo_player is not None:
             self._echo_player.stop()
+
+    @staticmethod
+    def _drain(q: queue.Queue) -> None:
+        while True:
+            try:
+                q.get_nowait()
+            except queue.Empty:
+                return
 
     # ------------------------------------------------------------------ 初始化
     def _setup(self) -> None:
@@ -291,6 +308,33 @@ class LivePipeline:
                 pass
 
     def _run_loop(self) -> None:
+        """ASR 主循环入口：任何未预期的异常都要让整条流水线停下。
+
+        否则识别线程静默退出后，采集/翻译/直译线程还在空转，``running`` 永远是
+        True，界面停在"同传中"却没有字幕。
+        """
+        try:
+            self._run_loop_body()
+        except Exception as exc:  # noqa: BLE001 - 线程内异常不能静默吞掉
+            if not self._stop.is_set():
+                self.events.error(f"识别失败：{exc}")
+                self._stop.set()
+        finally:
+            # 收尾（音频自然结束、采集失败、显式停止、识别异常都走这里）
+            if not self._stop.is_set():
+                self.events.status("音频已结束")
+                self._stop.set()
+            # 直译线程也要收尾：采集失败 / 识别异常时没人放哨兵，线程会一直空转
+            try:
+                self._echo_q.put_nowait(("-1", 0, [], None, ""))
+            except queue.Full:
+                pass
+            try:
+                self._mt_q.put((-1, "", 0.0, None))
+            except queue.Full:
+                pass
+
+    def _run_loop_body(self) -> None:
         stream = self._asr.new_stream()
         seg_id = 1
         last_text = ""
@@ -314,14 +358,14 @@ class LivePipeline:
             try:
                 chunk = self._audio_q.get(timeout=0.15)
             except queue.Empty:
+                if self._stop.is_set():
+                    break  # 显式停止：交给下面统一的收尾
                 chunk = False  # 超时：仍推进稳定性切分
             if chunk is None:  # 音频结束
                 rest = seg.flush(time.monotonic())
                 if rest:
                     self._submit(seg_id, rest)
                 self._finish_utterance()
-                self.events.status("音频已结束")
-                self._stop.set()
                 break
             if isinstance(chunk, np.ndarray) and chunk.size:
                 t0 = time.perf_counter()
@@ -357,11 +401,6 @@ class LivePipeline:
             if now - last_stats >= 1.0:
                 last_stats = now
                 self.events.stats(self.stats())
-        # 收尾
-        try:
-            self._mt_q.put((-1, "", 0.0))
-        except queue.Full:
-            pass
 
     def _submit(self, seg_id: int, text: str) -> None:
         text = text.strip()
@@ -438,10 +477,13 @@ class LivePipeline:
         return sep.join(texts)
 
     def _echo_loop(self) -> None:
-        while not self._stop.is_set() or not self._echo_q.empty():
+        # 处理到 "-1" 哨兵为止：stop() / 收尾都会放哨兵，队列里已排队的任务先做完
+        while True:
             try:
                 kind, utt_id, ids, audio, full = self._echo_q.get(timeout=0.3)
             except queue.Empty:
+                if self._stop.is_set() and self._echo_q.empty():
+                    break  # 兜底：没有哨兵也退出，避免空转
                 continue
             if kind == "-1":
                 break
@@ -458,15 +500,15 @@ class LivePipeline:
             from app.engine.lang import detect_lang
 
             src_lang = detect_lang(full)
-        # 公开 S2TT 目前只做中文源→其他语言；英文源→中文会原样返回转写，
-        # 直接走本地精修，省掉 5~7 秒的无效等待。
+        # 公开 S2TT 目前只做中文源→其他语言；非中文源（英文原样返回转写，日/韩/俄/泰/阿/印地
+        # 的结果不可靠）直接走本地精修，省掉 5~7 秒的无效等待。
         if src_lang == tgt:
             self._local_refine(utt_id, ids, full, src_lang, t0)
             return
-        if src_lang == "en" and tgt != "en":
+        if src_lang != "zh":
             if not self._s2tt_warned:
                 self._s2tt_warned = True
-                self.events.status("S2TT 暂不支持英文源，已改用本地整句精修")
+                self.events.status("S2TT 暂不支持非中文源，已改用本地整句精修")
             self._local_refine(utt_id, ids, full, src_lang, t0)
             return
         model = "9b" if str(getattr(self.cfg, "speech_engine", "")).endswith("9b") else "2b"
@@ -520,10 +562,10 @@ class LivePipeline:
             from app.engine.lang import detect_lang
 
             src = detect_lang(full)
-        if src == "en":
+        if src != "zh":
             if not self._s2st_warned:
                 self._s2st_warned = True
-                self.events.status("S2ST 公开接口目前仅支持中文语音源，英文源已跳过")
+                self.events.status("S2ST 公开接口目前仅支持中文语音源，非中文源已跳过")
             return
         if src == tgt:
             return
@@ -545,10 +587,20 @@ class LivePipeline:
         _ = full
 
     def _mt_loop(self) -> None:
-        while not self._stop.is_set():
+        # 处理到 -1 哨兵为止：音频自然结束时 _run_loop 会先把剩余片段 flush 进队列
+        # 再放哨兵，这样最后几句不会丢。兜底：_stop 已置位、队列取空且 _run_loop
+        # 已经退出（不会再有新的提交/哨兵）时退出，避免空转。
+        run = self._run_thread
+        while True:
             try:
                 seg_id, text, t_commit, meta = self._mt_q.get(timeout=0.3)
             except queue.Empty:
+                if (
+                    self._stop.is_set()
+                    and (run is None or not run.is_alive())
+                    and self._mt_q.empty()
+                ):
+                    break
                 continue
             if seg_id == -1:
                 break

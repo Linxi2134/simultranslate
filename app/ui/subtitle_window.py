@@ -20,13 +20,23 @@ from dataclasses import dataclass
 from PySide6.QtCore import (
     QEasingCurve,
     QPoint,
+    QPointF,
     QPropertyAnimation,
     QSize,
     Qt,
     QTimer,
     Signal,
 )
-from PySide6.QtGui import QColor, QCursor, QFont, QGuiApplication, QPainter
+from PySide6.QtGui import (
+    QColor,
+    QCursor,
+    QFont,
+    QFontMetricsF,
+    QGuiApplication,
+    QPainter,
+    QPalette,
+    QTextLayout,
+)
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -40,6 +50,66 @@ from app.ui import theme
 
 # 译文 / 原文像素字号比例：font_size=32 → 原文 18px（契约要求原文 16-20px）
 _SRC_RATIO = 0.56
+
+
+class _CenterLabel(QLabel):
+    """水平居中的换行标签：每一行按“墨迹”居中，而不是按字宽（advance）居中。
+
+    中文行尾常有全角句号/逗号，墨迹只占左半格；QLabel 按 advance 居中时整行墨迹
+    会偏左约半个字，和同一窗口里的英文行对不齐（中英行中心差 10px 左右）。
+    """
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        text = self.text()
+        if (
+            not text
+            or not self.wordWrap()
+            or not (self.alignment() & Qt.AlignmentFlag.AlignHCenter)
+        ):
+            super().paintEvent(event)
+            return
+        cr = self.contentsRect()
+        layout = QTextLayout(text, self.font())
+        layout.beginLayout()
+        lines = []
+        while True:
+            line = layout.createLine()
+            if not line.isValid():
+                break
+            line.setLineWidth(cr.width())
+            lines.append(line)
+        layout.endLayout()
+        if not lines:
+            super().paintEvent(event)
+            return
+
+        total_h = sum(line.height() for line in lines)
+        if total_h > cr.height() + 0.5:
+            # 折行结果和 QLabel 自己的排版对不上（理论上不会发生）：退回默认绘制
+            super().paintEvent(event)
+            return
+        v = self.alignment() & Qt.AlignmentFlag.AlignVertical_Mask
+        if v == Qt.AlignmentFlag.AlignTop:
+            y = float(cr.top())
+        elif v == Qt.AlignmentFlag.AlignBottom:
+            y = cr.bottom() - total_h
+        else:
+            y = cr.top() + (cr.height() - total_h) / 2
+
+        painter = QPainter(self)
+        painter.setPen(self.palette().color(QPalette.ColorRole.WindowText))
+        fm = QFontMetricsF(self.font())
+        for line in lines:
+            seg = text[line.textStart() : line.textStart() + line.textLength()].rstrip()
+            # 本行墨迹的左右缘（相对行首原点）：tightBoundingRect 内部走 QTextLayout，
+            # 行内所有字形都算在内，行尾全角标点只占左半格的空白自然被排除
+            ink = fm.tightBoundingRect(seg)
+            left, right = float(ink.left()), float(ink.right())
+            x = cr.left() + (cr.width() - (right - left)) / 2 - left
+            line.setPosition(QPointF(x, y))
+            y += line.height()
+        layout.draw(painter, QPointF(0, 0))
+        painter.end()
 
 
 @dataclass
@@ -67,16 +137,18 @@ class _LineItem(QWidget):
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(4)
+        lay.setSpacing(3)
 
-        self.src_label = QLabel(self)
+        self.src_label = _CenterLabel(self)
         self.src_label.setTextFormat(Qt.TextFormat.PlainText)
         self.src_label.setWordWrap(True)
+        self.src_label.setAlignment(Qt.AlignmentFlag.AlignHCenter)
         self.src_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
 
-        self.dst_label = QLabel(self)
+        self.dst_label = _CenterLabel(self)
         self.dst_label.setTextFormat(Qt.TextFormat.PlainText)
         self.dst_label.setWordWrap(True)
+        self.dst_label.setAlignment(Qt.AlignmentFlag.AlignHCenter)
         self.dst_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
 
         lay.addWidget(self.src_label)
@@ -112,17 +184,34 @@ class _LineItem(QWidget):
             label.setFont(f)
         self.src_label.setVisible(self._show_original and bool(self.src_label.text().strip()))
 
-    def content_height(self, inner_width: int) -> int:
-        """按给定文本区宽度返回本条字幕高度（换行已计入）。"""
-        dst = self.dst_label.heightForWidth(inner_width)
-        if dst <= 0:
-            dst = self.dst_label.fontMetrics().height()
-        h = int(dst)
-        if not self.src_label.isHidden() and self.src_label.text().strip():
-            src = self.src_label.heightForWidth(inner_width)
-            if src <= 0:
-                src = self.src_label.fontMetrics().height()
-            h += 4 + int(src)
+    def _has_src(self) -> bool:
+        return not self.src_label.isHidden() and bool(self.src_label.text().strip())
+
+    @staticmethod
+    def _label_height(label: QLabel, width: int) -> int:
+        """按给定宽度返回换行标签需要的高度，并记下这个宽度（供裁切自检用）。"""
+        label.setProperty("fitWidth", int(width))
+        h = int(label.heightForWidth(width))
+        if h <= 0:
+            h = label.fontMetrics().height()
+        return h
+
+    def fit(self, inner_width: int) -> int:
+        """按给定文本区宽度把两个标签的高度定死（换行已计入），返回本条字幕高度。
+
+        高度必须显式定死：换行标签的 sizeHint 不可靠，窗口高度估算偏小时布局会把
+        标签压到单行高度，下半截文字直接被裁掉。
+        """
+        h = 0
+        if self._has_src():
+            self.src_label.setFixedHeight(
+                self._label_height(self.src_label, inner_width)
+            )
+            h += 3 + self.src_label.height()
+        self.dst_label.setFixedHeight(
+            self._label_height(self.dst_label, inner_width)
+        )
+        h += self.dst_label.height()
         return h
 
 
@@ -151,6 +240,8 @@ class SubtitleWindow(QWidget):
         self._resize_start = QPoint()
         self._resize_start_width = 0
         self._relayout_pending = False
+        #: 空闲淡出动画是否正在播放（用于区分“淡出结束”与“被新内容打断”）
+        self._fading = False
 
         self.setWindowTitle("同传小译 · 字幕")
         self.setWindowFlags(
@@ -197,31 +288,51 @@ class SubtitleWindow(QWidget):
         card_lay.setSpacing(0)
 
         self._accent = QFrame(self._card)
-        self._accent.setFixedWidth(3)
+        # 贴边竖条已去掉：字幕居中显示后，左侧色条会和文字抢对齐参照
+        self._accent.setFixedWidth(0)
+        self._accent.setVisible(False)
         card_lay.addWidget(self._accent)
 
         inner = QWidget(self._card)
         card_lay.addWidget(inner, 1)
         self._inner_lay = QVBoxLayout(inner)
-        self._inner_lay.setContentsMargins(22, 14, 24, 16)
+        self._inner_lay.setContentsMargins(24, 14, 24, 16)
         self._inner_lay.setSpacing(6)
 
         self._lines_box = QVBoxLayout()
         self._lines_box.setContentsMargins(0, 0, 0, 0)
-        self._lines_box.setSpacing(10)
+        #: 条与条之间留足间距，和“原文/译文”配对内的 3px 拉开层次
+        self._lines_box.setSpacing(18)
         self._inner_lay.addLayout(self._lines_box)
+        #: 状态行（正在识别 / 等待语音）与上一条字幕之间的间距
+        self._status_gap = 12
 
-        self._partial_label = QLabel(self)
+        self._partial_label = _CenterLabel(self)
         self._partial_label.setTextFormat(Qt.TextFormat.PlainText)
         self._partial_label.setWordWrap(True)
+        self._partial_label.setAlignment(Qt.AlignmentFlag.AlignHCenter)
         pfont = QFont(theme.font_family())
         pfont.setPixelSize(16)
-        pfont.setItalic(True)
         self._partial_label.setFont(pfont)
         self._partial_label.setVisible(False)
-        self._inner_lay.addWidget(self._partial_label)
+
+        # “正在识别”前的小圆点：让进行中的状态一眼可辨
+        self._partial_dot = QLabel("●", self)
+        self._partial_dot.setFixedWidth(14)
+        self._partial_dot.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._partial_dot.setVisible(False)
+        partial_row = QHBoxLayout()
+        # 状态行与上一条字幕之间留出和“条与条”同级的间距
+        partial_row.setContentsMargins(0, self._status_gap, 0, 0)
+        partial_row.setSpacing(6)
+        partial_row.addStretch(1)
+        partial_row.addWidget(self._partial_dot, 0, Qt.AlignmentFlag.AlignVCenter)
+        partial_row.addWidget(self._partial_label, 0)
+        partial_row.addStretch(1)
+        self._inner_lay.addLayout(partial_row)
 
         self._hint_label = QLabel("等待语音…", self)
+        self._hint_label.setAlignment(Qt.AlignmentFlag.AlignHCenter)
         hfont = QFont(theme.font_family())
         hfont.setPixelSize(16)
         self._hint_label.setFont(hfont)
@@ -250,12 +361,20 @@ class SubtitleWindow(QWidget):
         self._partial_label.setStyleSheet(
             f"color: {theme.MUTED}; background: transparent;"
         )
+        self._apply_partial_dot_style()
         self._hint_label.setStyleSheet(
             f"color: {theme.MUTED}; background: transparent;"
         )
         for item in self._lines:
             item.apply_theme()
         self.update()
+
+    def _apply_partial_dot_style(self) -> None:
+        """圆点字号跟随“正在识别”的字号（“●”字形实际直径约为字号的 0.45 倍）。"""
+        px = max(12, self._partial_label.font().pixelSize())
+        self._partial_dot.setStyleSheet(
+            f"color: {theme.SUCCESS}; background: transparent; font-size: {px}px;"
+        )
 
     def _make_theme_callback(self):
         """构造 theme.on_changed 回调：弱引用自身，窗口销毁后自动摘除监听。"""
@@ -309,7 +428,10 @@ class SubtitleWindow(QWidget):
             item.set_style(s.font_size, s.show_original)
         pfont = self._partial_label.font()
         pfont.setPixelSize(max(15, min(22, int(round(s.font_size * _SRC_RATIO)))))
+        pfont.setItalic(False)
         self._partial_label.setFont(pfont)
+        self._apply_partial_dot_style()
+        self._partial_dot.setFixedHeight(self._partial_label.fontMetrics().height())
 
         if not self._idle_hidden:
             self.setWindowOpacity(s.opacity)
@@ -348,10 +470,12 @@ class SubtitleWindow(QWidget):
         if text:
             self._partial_label.setText(f"正在识别  {text}")
             self._partial_label.setVisible(True)
+            self._partial_dot.setVisible(True)
             self._hint_label.setVisible(False)
         else:
             self._partial_label.clear()
             self._partial_label.setVisible(False)
+            self._partial_dot.setVisible(False)
             self._hint_label.setVisible(not self._lines)
         self._wake()
 
@@ -378,6 +502,7 @@ class SubtitleWindow(QWidget):
         self._trim_lines()
         self._hint_label.setVisible(False)
         self._partial_label.setVisible(False)
+        self._partial_dot.setVisible(False)
         self._wake()
 
     def lines(self) -> list[tuple[str, str]]:
@@ -391,6 +516,7 @@ class SubtitleWindow(QWidget):
         self._lines.clear()
         self._partial_label.clear()
         self._partial_label.setVisible(False)
+        self._partial_dot.setVisible(False)
         self._hint_label.setVisible(True)
         self._relayout()
         self._schedule_relayout()
@@ -409,6 +535,7 @@ class SubtitleWindow(QWidget):
     def hide_(self) -> None:
         self._idle_timer.stop()
         self._anim.stop()
+        self._fading = False
         self._idle_hidden = False
         self.setWindowOpacity(self._style.opacity)
         self.hide()
@@ -449,18 +576,69 @@ class SubtitleWindow(QWidget):
         width = min(self._style.width, max(420, int(avail.width() * 0.92)))
         self.setFixedWidth(width)
         # 显式计算内容高度：QLabel 换行时 sizeHint / layout.heightForWidth 都不可靠
-        inner_w = max(64, width - 3 - 22 - 24 - 2)
-        h = 14 + 16 + 2  # 内边距 + 卡片描边
+        inner_w = max(64, width - 24 - 24 - 2)
+        gap = self._inner_lay.spacing()
+        h = 14 + 16  # 内边距
         if self._lines:
-            h += sum(item.content_height(inner_w) for item in self._lines)
-            h += 10 * (len(self._lines) - 1)
+            # 先把每条字幕的标签高度定死，再累加：布局拿到固定高度后不会再压缩
+            h += sum(item.fit(inner_w) for item in self._lines)
+            h += self._lines_box.spacing() * (len(self._lines) - 1)
         partial = self._partial_label
+        if self._lines:
+            h += self._status_gap  # partial_row 的上边距
         if not partial.isHidden() and partial.text().strip():
-            h += 6 + max(16, int(partial.heightForWidth(inner_w)))
+            h += gap + self._fit_partial(inner_w)
         hint = self._hint_label
         if not hint.isHidden() and hint.text().strip():
-            h += 6 + max(16, int(hint.heightForWidth(inner_w)))
-        h = max(h + 10, 64)  # 安全余量，避免粗体 CJK 行高估算偏小导致裁切
+            hint.setFixedHeight(_LineItem._label_height(hint, inner_w))
+            h += gap + hint.height()
+        h = max(h + 2 + 6, 64)  # 卡片描边 + 安全余量
+        h = min(h, avail.height())  # 极端配置（字号 72 × 8 行）下不超出屏幕
+        self._place(h, avail, width)
+
+    def _fit_partial(self, inner_w: int) -> int:
+        """给“正在识别”标签定宽度并返回该行需要的高度。
+
+        标签宽度必须显式定死：换行标签的 sizeHint 会按一个偏窄的启发式宽度折行，
+        放进水平布局后只拿到这个窄宽度，于是明明放得下却被折成三四行。
+        """
+        lb = self._partial_label
+        avail = max(64, inner_w - self._partial_dot.width() - 6)
+        need = lb.fontMetrics().horizontalAdvance(lb.text())
+        if need <= avail:
+            lb.setWordWrap(False)
+            lb.setFixedWidth(need + 2)
+            lb.setProperty("fitWidth", 0)
+            lb.setFixedHeight(lb.fontMetrics().height())
+        else:
+            lb.setWordWrap(True)
+            lb.setFixedWidth(avail)
+            lb.setFixedHeight(_LineItem._label_height(lb, avail))
+        h = lb.height()
+        return max(h, self._partial_dot.sizeHint().height())
+
+    def _clipped_height(self) -> int:
+        """实际几何里被压矮的标签一共缺多少高度（换行高度估算偏小时的兜底）。
+
+        只统计已经按目标宽度排好版的标签：布局还没结算时标签宽度是旧的，
+        拿旧宽度去算“缺多少”会把窗口撑到几倍高。
+        """
+        total = 0
+        labels = [self._partial_label, self._hint_label]
+        for item in self._lines:
+            labels += [item.src_label, item.dst_label]
+        for lb in labels:
+            if lb.isHidden() or not lb.text().strip() or not lb.wordWrap():
+                continue
+            if lb.width() != lb.property("fitWidth"):
+                continue
+            need = int(lb.heightForWidth(lb.width()))
+            if need > 0:
+                total += max(0, need - lb.height())
+        return total
+
+    def _place(self, h: int, avail, width: int) -> None:
+        """把窗口放到目标高度并按 position 定位。"""
         self.setFixedHeight(h)
         y_off = int(avail.height() * 0.06)
         pos = self._style.position
@@ -490,6 +668,15 @@ class SubtitleWindow(QWidget):
     def _deferred_relayout(self) -> None:
         self._relayout_pending = False
         self._relayout()
+        if not self.isVisible():
+            return
+        # 估算可能偏小：强制结算一次布局，量真实几何，缺多少补多少（只补一次）
+        self.layout().activate()
+        deficit = self._clipped_height()
+        scr = self._screen()
+        if deficit > 0 and scr is not None:
+            avail = scr.availableGeometry()
+            self._place(min(self.height() + deficit + 2, avail.height()), avail, self.width())
 
     def showEvent(self, event) -> None:  # noqa: N802 - Qt 命名
         super().showEvent(event)
@@ -507,12 +694,13 @@ class SubtitleWindow(QWidget):
         """有新内容：停止淡出、必要时重新显示、重置空闲计时。"""
         if self._style.idle_hide_s <= 0:
             self._idle_timer.stop()
-        if self._idle_hidden or (force and not self.isVisible()):
-            self._anim.stop()
-            self._idle_hidden = False
-            self.setWindowOpacity(self._style.opacity)
-            self.show()
-        elif not self.isVisible():
+        # 淡出动画可能正跑到一半：必须立刻停掉并恢复不透明度，否则旧动画会把
+        # 刚到的新内容一起淡成 0（表现为“有字但整窗透明”）。
+        self._anim.stop()
+        self._fading = False
+        self._idle_hidden = False
+        self.setWindowOpacity(self._style.opacity)
+        if not self.isVisible():
             self.show()
         self._relayout()
         self._schedule_relayout()
@@ -525,10 +713,12 @@ class SubtitleWindow(QWidget):
         self._anim.stop()
         self._anim.setStartValue(float(self.windowOpacity()))
         self._anim.setEndValue(0.0)
+        self._fading = True
         self._anim.start()
 
     def _on_fade_finished(self) -> None:
-        if self._anim.endValue() == 0.0 and not self._idle_timer.isActive():
+        if self._fading and self._anim.endValue() == 0.0:
+            self._fading = False
             self._idle_hidden = True
             self.hide()
             self.setWindowOpacity(self._style.opacity)

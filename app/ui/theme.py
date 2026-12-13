@@ -102,7 +102,7 @@ THEMES: dict[str, Theme] = {
         sub_bg="#F3F3F3",
         sub_border="#B6B6B6",
         panel_bg="#FFFFFF",
-        faint="#8A8A8A",
+        faint="#666666",
         card="#FFFFFF",
     ),
     "dark": Theme(
@@ -381,6 +381,12 @@ def build_qss(t: Theme, mica: bool = False) -> str:
     pressed_layer = rgba("#FFFFFF", 0.030) if t.dark else rgba("#000000", 0.020)
     check = check_icon("#FFFFFF" if not t.dark else "#101010")
     check_css = f"image: url({check});" if check else "image: none;"
+    # 数字框箭头由 _SpinMixin 在 paintEvent 里画：QSS 的 ::up-arrow 图片在 Windows
+    # 原生样式下不渲染，只会在框角留下半截默认三角
+    arrow_css = (
+        "QSpinBox::up-arrow, QDoubleSpinBox::up-arrow,\n"
+        "QSpinBox::down-arrow, QDoubleSpinBox::down-arrow { image: none; }\n"
+    )
     accent_border = rgba(t.primary, 0.55)
 
     return f"""
@@ -489,6 +495,12 @@ QToolTip {{
     font-weight: 600;
 }}
 #Divider {{ background: {rgba(t.text, 0.08)}; max-height: 1px; min-height: 1px; border: none; }}
+/* 设置页底栏：保存按钮不再悬在最后一张卡片下面 */
+#SettingsFoot {{
+    background: {rgba(t.text, 0.025)};
+    border: none;
+    border-top: 1px solid {rgba(t.text, 0.08)};
+}}
 
 /* ---------------- 卡片 / 指标 ---------------- */
 #Card {{
@@ -560,7 +572,7 @@ QPushButton:hover {{ background: {t.panel_hover}; }}
 QPushButton:pressed {{ background: {pressed_layer}; color: {t.muted}; }}
 QPushButton:disabled {{
     background: {rgba(t.text, 0.03)};
-    border-color: {rgba(t.text, 0.06)};
+    border-color: {rgba(t.text, 0.10)};
     color: {t.faint};
 }}
 #PrimaryBtn {{
@@ -569,35 +581,40 @@ QPushButton:disabled {{
     border-bottom-color: rgba(0, 0, 0, 0.20);
     color: {t.on_primary};
     font-weight: 600;
-    padding: 7px 18px;
+    padding: 5px 18px;
+    min-height: 20px;
     border-radius: 4px;
 }}
 #PrimaryBtn:hover {{ background: {t.primary_hover}; }}
 #PrimaryBtn:pressed {{ background: {t.primary_pressed}; }}
 #PrimaryBtn:disabled {{
     background: {rgba(t.text, 0.05)};
-    border-color: transparent;
+    border-color: {rgba(t.text, 0.10)};
     color: {t.faint};
 }}
 #DangerBtn {{
-    background: {input_bg};
-    border: 1px solid {rgba(t.text, 0.10)};
-    border-bottom-color: {rgba(t.text, 0.18)};
-    color: {t.text};
-    padding: 7px 18px;
+    background: {rgba(t.error, 0.10)};
+    border: 1px solid {rgba(t.error, 0.45)};
+    color: {t.error};
+    padding: 5px 18px;
+    min-height: 20px;
     border-radius: 4px;
+    font-weight: 600;
 }}
-#DangerBtn:hover {{ background: {t.panel_hover}; }}
+#DangerBtn:hover {{ background: {rgba(t.error, 0.16)}; }}
+#DangerBtn:pressed {{ background: {rgba(t.error, 0.22)}; }}
 #DangerBtn:disabled {{
     background: {rgba(t.text, 0.03)};
-    border-color: {rgba(t.text, 0.06)};
+    border-color: {rgba(t.text, 0.10)};
     color: {t.faint};
+    font-weight: 400;
 }}
 #GhostBtn {{
     background: transparent;
     border: 1px solid {rgba(t.text, 0.10)};
     color: {t.muted};
-    padding: 4px 12px;
+    padding: 5px 12px;
+    min-height: 20px;
     border-radius: 4px;
 }}
 #GhostBtn:hover {{ background: {hover_layer}; color: {t.text}; }}
@@ -639,8 +656,9 @@ QComboBox, QLineEdit, QSpinBox, QDoubleSpinBox {{
     border-bottom-color: {rgba(t.text, 0.22)};
     border-radius: 4px;
     color: {t.text};
-    padding: 3px 9px;
+    padding: 5px 9px;
     min-height: 20px;
+    max-height: 20px;
     selection-background-color: {t.primary};
     selection-color: {t.on_primary};
 }}
@@ -657,6 +675,15 @@ QComboBox:disabled, QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabl
     border-color: {rgba(t.text, 0.06)};
 }}
 QComboBox::drop-down {{ border: none; width: 26px; background: transparent; }}
+/* 数字框内部的 QLineEdit 不再套一层输入框样式（否则出现双层边框） */
+QAbstractSpinBox > QLineEdit {{
+    background: transparent;
+    border: none;
+    border-radius: 0;
+    padding: 0px 4px 0px 0px;
+    min-height: 0px;
+    max-height: 20px;
+}}
 QComboBox QAbstractItemView {{
     background: {t.panel};
     border: 1px solid {rgba(t.text, 0.12)};
@@ -668,13 +695,27 @@ QComboBox QAbstractItemView {{
     outline: 0;
     font-size: 13px;
 }}
-QSpinBox::up-button, QDoubleSpinBox::up-button,
-QSpinBox::down-button, QDoubleSpinBox::down-button {{
-    width: 0px;
-    height: 0px;
+QSpinBox::up-button, QDoubleSpinBox::up-button {{
+    subcontrol-origin: border;
+    subcontrol-position: top right;
+    width: 20px;
+    height: 12px;
     border: none;
     background: transparent;
 }}
+QSpinBox::down-button, QDoubleSpinBox::down-button {{
+    subcontrol-origin: border;
+    subcontrol-position: bottom right;
+    width: 20px;
+    height: 12px;
+    border: none;
+    background: transparent;
+}}
+QSpinBox::up-button:hover, QDoubleSpinBox::up-button:hover,
+QSpinBox::down-button:hover, QDoubleSpinBox::down-button:hover {{
+    background: {hover_layer};
+}}
+{arrow_css}
 QCheckBox {{ spacing: 8px; color: {t.text}; font-size: 13px; }}
 QCheckBox::indicator {{
     width: 18px;
@@ -750,14 +791,14 @@ QProgressBar#ModelBar {{ min-height: 8px; max-height: 8px; }}
 /* ---------------- 滚动条 ---------------- */
 QScrollBar:vertical {{ background: transparent; width: 10px; margin: 2px; }}
 QScrollBar::handle:vertical {{
-    background: {rgba(t.text, 0.26)};
+    background: {rgba(t.text, 0.36)};
     border-radius: 3px;
     min-height: 28px;
 }}
-QScrollBar::handle:vertical:hover {{ background: {rgba(t.text, 0.42)}; }}
+QScrollBar::handle:vertical:hover {{ background: {rgba(t.text, 0.52)}; }}
 QScrollBar:horizontal {{ background: transparent; height: 10px; margin: 2px; }}
 QScrollBar::handle:horizontal {{
-    background: {rgba(t.text, 0.26)};
+    background: {rgba(t.text, 0.36)};
     border-radius: 3px;
     min-width: 28px;
 }}
@@ -824,6 +865,8 @@ QTextEdit {{
     border-bottom: 1px solid {rgba(t.primary, 0.28)};
 }}
 #UpdateBannerText {{ color: {t.text}; font-size: 12px; }}
+/* 横幅底色带主色，描边太浅会看不见 */
+#UpdateBanner #GhostBtn {{ border-color: {rgba(t.text, 0.30)}; color: {t.text}; }}
 
 /* ---------------- 菜单 ---------------- */
 QMenu {{

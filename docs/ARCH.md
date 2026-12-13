@@ -81,7 +81,7 @@ class Translator:
     def translate_many(self, texts: list[str], src_lang: str, tgt_lang: str) -> list[str]
     def close(self) -> None
 ```
-- 短码 `zh/en/ja/ko…`；`auto` 源语言用 `detect_lang()`（zh|en，内部 `detect_lang_ext` 还会判 ja/ko）。
+- 短码 `zh/en/ja/ko/ru/th/ar/hi…`；`auto` 源语言用 `detect_lang()`，它直接返回 `detect_lang_ext()` 的判定结果（`zh/en/ja/ko/ru/th/ar/hi`，均在 `NLLB_CODES` 内）。过去 `detect_lang()` 只返回 `zh|en`，日语/韩语/俄语等会被当作中文或英文送进翻译器。
 - NLLB 语言码映射在 `app/engine/lang.py`：`SUPPORTED`, `nllb_code(code)`, `display_name(code)`。
 - 用 `tokenizers.Tokenizer.from_file(model_dir/"tokenizer.json")`，源端前置源语言 token 并补 `</s>`，`target_prefix=[[tgt_token]]`；`ctranslate2.Translator(..., compute_type="int8")`。
 
@@ -107,7 +107,7 @@ class AsrStream:
 def list_devices(include_loopback=True) -> list[AudioDeviceInfo]
 def default_loopback() -> AudioDeviceInfo | None
 def find_device(device_id) -> AudioDeviceInfo | None
-class AudioSource:  start()/stop()/read(timeout=0.2) -> np.ndarray|None
+class AudioSource:  start()/stop()/read(timeout=0.2) -> np.ndarray|None   # 采集线程异常退出后 read() 抛 RuntimeError
 class LoopbackSource(device=None, block_ms=100)
 class MicSource(device=None, block_ms=100)
 class WavFileSource(path, realtime=True, block_ms=100)   # .finished 属性表示结束
@@ -164,6 +164,7 @@ class LiveController(QObject):
     status = Signal(str); error = Signal(str)
     runningChanged = Signal(bool); statsUpdated = Signal(dict)
     def start(self, cfg: LiveConfig); def stop(self); is_running; stats()
+    def update_config(self, cfg: LiveConfig)   # 运行中原地换 cfg：src/tgt 语言与 refine 下一段生效；mt_mode/tts/speech_engine/s2st_model 下次 start() 才生效
 ```
 ### app/controllers/screen_controller.py
 ```python
@@ -173,7 +174,10 @@ class ScreenController(QObject):
     def start(self, cfg: ScreenConfig); def stop()
     def translate_once(self, region: ScreenRegion | None = None)
     def update_region(self, region); def set_interval(self, s)
+    def update_config(self, cfg: ScreenConfig)  # 运行中原地换 cfg：region/interval_s/src/tgt 下一轮生效；mt_mode 下次 start() 才生效
 ```
+- 两个控制器都保证「同一时刻只有一个管线在跑」：`start()` 用代次 + 锁识别被取代的启动线程并补停孤儿管线；`stop()` 之后 watcher 线程把 UI 归位（音频播完 / 采集失败 / 区域失效时也会自动回到「已停止」）。
+- 屏幕控制器：周期循环在跑时 `translate_once()` 只调用 `ScreenPipeline.request_refresh()`（不并发再跑一遍）；单次翻译之后管线保留（复用已加载模型），下次 `start()` 重启循环。
 ### app/ui/*
 - `MainWindow(live_controller, screen_controller, settings)`：主控制面板（四套主题）；内部创建字幕窗/悬浮面板并 `bind_controllers()`；信号 `start_live/stop_live/select_region/start_screen/stop_screen`；`bind_hotkeys(hotkeys)`；`set_model_status()`、`log()`、`set_region()`（默认自动开始屏幕翻译）。
 - `SubtitleWindow`：`set_partial/add_line/clear/apply_style/toggle/show_/hide_/set_click_through`；无边框、置顶、点击穿透、双语、空闲淡出。
@@ -221,7 +225,7 @@ class ScreenController(QObject):
 25. **主题系统（v1.7.2 已重做，见第 36 条）**：app/ui/theme.py 定义 light/dark 两套 `Theme` 调色板，`build_qss(theme)` 生成全局 QSS；`theme.apply(app, key)` 同步模块级大写常量、刷新 QPalette/QSS，并通知 `on_changed` 回调；标题栏 4 个圆点与设置页 `cb_theme` 双向同步，主题存 `AppSettings.theme`。字幕窗/屏幕面板/框选遮罩在回调里重套内联样式。
 26. **B站 Index-Translate 在线引擎**：app/engine/mt_bili.py 封装官方 OpenAI 兼容接口；`HybridTranslator` 支持 `bili-2b / bili-9b / bili-35b` 三档（`BILI_MODELS` 映射），失败自动回退本地 NLLB，连续失败冷却 20s；UI 引擎项与底部「MT 在线」胶囊联动。
 27. **主窗口视觉重构**：标题栏 Logo/主题点、左侧图标导航、页头 Eyebrow、卡片化分区、2×2 指标格、胶囊模型状态；`_set_theme()` 统一切换并刷新导航图标、表格行前景色与日志。
-28. **自动更新**：app/update.py 检查 GitHub Releases（6h 缓存、只认 `-win64.zip`、zip slip 校验、HTTPS 下载）；app/ui/update_manager.py 用后台线程发信号；下载完成后生成 `%TEMP%\SimulTranslate-update-*.bat`，等待 EXE 退出→robocopy 覆盖→自动重启。源码模式只提示不替换。
+28. **自动更新**：app/update.py 检查 GitHub Releases（6h 缓存、只认 `-win64.zip`、zip slip 校验、只放行 GitHub 官方域名的 HTTPS 下载）；app/ui/update_manager.py 用后台线程发信号（`_busy` 加锁）；下载完成后生成 `%TEMP%\SimulTranslate-update-*.bat`，等待 EXE 退出→robocopy 覆盖→自动重启。脚本本身是纯 ASCII，五个路径/开关经环境变量 `SIMUL_UPD_*` 传入（命令行里只有脚本名，工作目录为脚本所在目录），中文路径、空格与 `&` 都不会被 cmd 拆开；robocopy 失败（退出码 ≥ 8）时保留临时目录供手动重试。源码模式只提示不替换。
 29. **更新配置**：`AppSettings.auto_update` 控制启动检查；`auto_install_update` 控制是否无人值守安装；`MT_MODES` 统一同传/屏幕/命令行/配置校验的引擎取值。
 30. **Index-Echo 语音直译**：app/engine/echo.py 走异步任务（POST 上传→GET `/api/echo/result` 轮询）。LivePipeline 在采集线程缓存整句音频，句末交给 S2TT 替换最终字幕；S2ST 在独立线程请求并播放，播放期间暂停采集防回环。英文源/不支持方向自动回退本地精修或跳过。
 31. **在线语音配置**：`LiveSettings.speech_engine`（local/s2tt-2b/s2tt-9b）与 `s2st_model`（""/2b/9b）持久化；UI 选择 S2ST 时自动停用本地 TTS。
@@ -236,3 +240,12 @@ class ScreenController(QObject):
 40. **应用图标**：`assets/app.ico`（多尺寸 16~256，蓝底白「译」），PyInstaller `EXE(icon=...)` 写入 exe 资源，运行时 `qapp.setWindowIcon()` 从 `_MEIPASS/assets` 读取。
 41. **模型目录可切换**：`AppSettings.models_dir` 持久化；`app.config.set_models_dir()` 更新 `MODELS_DIR/ASR_DIR/MT_DIR/TTS_DIR/FAST_MT_DIRS` 并写回 `SIMULTRANS_MODELS`，启动时在加载任何引擎前调用。模型页「更改目录…」校验纯 ASCII 与可写性，可选把现有模型 `shutil.move` 过去（QProgressDialog 逐项进度），切换后 `model_cache.refresh_states()` 并提示重启生效。`mt_fast` 改为运行时读 `config.MODELS_DIR`。
 42. **多线下载**：`model_download._download_multipart()` 先用 `Range: bytes=0-0` 探测总大小与 206 支持，再按 4MB/块切成 N 段（最多线程数），每段独立写 `partNN` 文件、各自断点续传，全部完成后顺序合并为最终文件；进度按聚合字节回调。服务器不支持 Range、文件 < 4MB 或已有单线 `.part` 时自动退回单线程。线程数在模型页可选（1~12，默认 6），存 `AppSettings.download_threads`。
+
+43. **无边框窗口缩放**：`MainWindow` 给原生 HWND 挂 `WNDPROC`（`SetWindowLongPtrW`），在 `WM_NCHITTEST` 里对四边/四角 6px 范围返回 `HTLEFT`…`HTBOTTOMRIGHT`，之前只有状态栏的 `QSizeGrip` 能拖。退出时在 `closeEvent` 里换回原窗口过程；非 Windows 或挂钩失败时静默退回 `QSizeGrip`。
+44. **运行中改配置**：同传页的源/目标语言、「句末整句精修」和屏幕页的间隔、目标语言在运行中可改，改完通过 `update_config()` 原地替换管线 cfg（下一段/下一轮生效），不必停止再开始；音源、设备、引擎等需要重建管线/翻译器的选项仍然只在启动前可改。
+45. **表格与日志**：结果表行高用 `ResizeToContents`（固定 32px 会把换行后的长句裁掉下半截），表头与单元格统一左对齐，空表占位提示铺满 viewport；日志面板改为卡片（标题 + 关闭按钮），左右与当前页卡片对齐，出现纵向滚动条时同步让出右边距。
+46. **字幕窗高度**：每条字幕的标签高度按实际文本区宽度显式定死（`heightForWidth`），窗口高度由这些高度累加得到，再在布局结算后自检一次是否仍有标签被压矮（只量已经按目标宽度排好版的标签，布局未结算时不会把窗口撑到几倍高）；空闲淡出动画被新内容打断时立即停止并恢复不透明度，不会出现「有字但整窗透明」。
+47. **字幕按墨迹居中**：字幕行用 `_CenterLabel`，逐行按墨迹的左右缘居中，而不是按字宽（advance）居中——行尾的全角句号/逗号只占左半格，按 advance 居中时中文行会比同一窗口里的英文行偏左约半个字。
+48. **控件自绘**：下拉箭头、数字框上下箭头、标题栏的最小化/最大化/还原/关闭/主题图标都在 `paintEvent` 里用 `QPainter` 画。QSS 的 `::up-arrow` 图片在 Windows 原生样式下不渲染（框角只剩半截默认三角），用字体字形的标题栏按钮笔画粗细也不一致。
+49. **悬浮面板高度**：`_natural_height()` 的表头高度取整行的 `sizeHint`（关闭按钮在 QSS 里固定 30px），不是标题文字的高度；少算的这 8px 会让滚动区比内容矮一截，最后一行被面板下边缘切掉。
+50. **状态行**：圆点 + `_StatusLabel`（单行，放不下右侧省略，完整内容进 tooltip）放进同一个内层布局整体垂直居中；同一行的「显示悬浮面板」按钮比文字高也不会把圆点和文字上下拉开。

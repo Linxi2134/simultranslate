@@ -5,8 +5,9 @@
 - NLLB-200 使用 ``xxx_Yyyy`` 形式（lang_script），见 :data:`NLLB_CODES`。
 - 本模块不依赖 ctranslate2 / tokenizers，可被 UI、控制器安全导入。
 
-``detect_lang`` 是 ARCH.md 约定的接口（只返回 ``zh``/``en``）；需要更细的
-判定（日语、韩语）时用 :func:`detect_lang_ext`，翻译引擎内部即走该路径。
+``detect_lang`` 是 ARCH.md 约定的接口：返回 :func:`detect_lang_ext` 判定出的
+受支持短码（``zh``/``en``/``ja``/``ko``/``ru``/``th``/``ar``/``hi``），翻译引擎
+内部走的是 :func:`detect_lang_ext`。
 """
 from __future__ import annotations
 
@@ -309,7 +310,8 @@ def has_cjk(text: str) -> bool:
 
 
 def _script_of(ch: str) -> str | None:
-    """返回字符所属脚本: cjk / kana / hangul / latin / None。"""
+    """返回字符所属脚本: cjk / kana / hangul / latin / cyrillic / thai / arabic /
+    devanagari / None。"""
     if "\u3040" <= ch <= "\u30ff" or "\u31f0" <= ch <= "\u31ff":
         return "kana"
     if "\u1100" <= ch <= "\u11ff" or "\u3130" <= ch <= "\u318f" or "\uac00" <= ch <= "\ud7af":
@@ -318,30 +320,54 @@ def _script_of(ch: str) -> str | None:
         return "cjk"
     if ("a" <= ch <= "z") or ("A" <= ch <= "Z") or "\u00c0" <= ch <= "\u024f":
         return "latin"
+    if "\u0400" <= ch <= "\u052f" or "\u2de0" <= ch <= "\u2dff" or "\ua640" <= ch <= "\ua69f":
+        return "cyrillic"
+    if "\u0e00" <= ch <= "\u0e7f":
+        return "thai"
+    if "\u0600" <= ch <= "\u06ff" or "\u0750" <= ch <= "\u077f" or "\ufb50" <= ch <= "\ufdff" or "\ufe70" <= ch <= "\ufeff":
+        return "arabic"
+    if "\u0900" <= ch <= "\u097f" or "\ua8e0" <= ch <= "\ua8ff":
+        return "devanagari"
     return None
 
 
-def _count_scripts(text: str) -> tuple[int, int, int, int]:
-    """返回 (汉字数, 假名数, 谚文数, 拉丁字母数)。"""
-    counts = {"cjk": 0, "kana": 0, "hangul": 0, "latin": 0}
+def _count_scripts(text: str) -> dict[str, int]:
+    """各脚本的字符数：``{"cjk", "kana", "hangul", "latin", "cyrillic", "thai",
+    "arabic", "devanagari"}``。"""
+    counts = {
+        "cjk": 0, "kana": 0, "hangul": 0, "latin": 0,
+        "cyrillic": 0, "thai": 0, "arabic": 0, "devanagari": 0,
+    }
     for ch in text or "":
         s = _script_of(ch)
         if s is not None:
             counts[s] += 1
-    return counts["cjk"], counts["kana"], counts["hangul"], counts["latin"]
+    return counts
+
+
+#: 脚本 -> 短码（必须在 NLLB_CODES 里；未知脚本不映射，落到 "en"）
+_SCRIPT_LANGS: dict[str, str] = {
+    "cyrillic": "ru",
+    "thai": "th",
+    "arabic": "ar",
+    "devanagari": "hi",
+}
 
 
 def detect_lang_ext(text: str) -> str:
-    """更细的语言检测：返回 ``zh``/``ja``/``ko``/``en``。
+    """更细的语言检测：返回受支持的短码（均在 :data:`NLLB_CODES` 内）。
 
     规则（从强到弱）：
     1. 含假名 -> ``ja``；含谚文 -> ``ko``（日韩文本常带汉字，必须先判假名/谚文）。
-    2. 汉字数 >= 拉丁字母数 -> ``zh``，否则 ``en``。
+    2. 西里尔 -> ``ru``、泰文 -> ``th``、阿拉伯文 -> ``ar``、天城文 -> ``hi``
+       （对应脚本的字母数不少于汉字数时；其余未知脚本仍落到 ``en``）。
+    3. 汉字数 >= 拉丁字母数 -> ``zh``，否则 ``en``；纯数字/符号 -> ``en``。
     """
     t = (text or "").strip()
     if not t:
         return "en"
-    cjk, kana, hangul, latin = _count_scripts(t)
+    c = _count_scripts(t)
+    cjk, kana, hangul, latin = c["cjk"], c["kana"], c["hangul"], c["latin"]
     if kana and kana * 4 >= max(cjk, 1):
         return "ja"
     if hangul and hangul * 4 >= max(cjk + kana, 1):
@@ -350,6 +376,11 @@ def detect_lang_ext(text: str) -> str:
         return "ja"
     if hangul >= 2 and cjk == 0:
         return "ko"
+    for script, code in _SCRIPT_LANGS.items():
+        n = c[script]
+        # 该脚本的字母数不少于汉字/拉丁字母时才认定（中文或英文里夹一两个外文词不算）
+        if n and n >= cjk and n >= latin:
+            return code if code in NLLB_CODES else "en"
     if cjk == 0 and latin == 0:
         # 纯符号/数字：按 CJK 占比无法判断，默认英文（NLLB 对纯数字最稳）
         return "en"
@@ -357,12 +388,12 @@ def detect_lang_ext(text: str) -> str:
 
 
 def detect_lang(text: str) -> str:
-    """ARCH 约定接口：返回 ``zh`` 或 ``en``（按 CJK 字符占比判断）。
+    """ARCH 约定接口：返回 :func:`detect_lang_ext` 的判定结果。
 
-    需要区分日语/韩语时用 :func:`detect_lang_ext`。
+    与过去"只返回 ``zh``/``en``"的区别：日语、韩语、俄语等不再被当作中文/英文
+    送进翻译器（否则译文是错的），返回的都是 :data:`NLLB_CODES` 里的短码。
     """
-    code = detect_lang_ext(text)
-    return "zh" if code in ("zh", "ja") else ("en" if code == "en" else "zh")
+    return detect_lang_ext(text)
 
 
 def lang_ratio(text: str) -> tuple[float, float]:

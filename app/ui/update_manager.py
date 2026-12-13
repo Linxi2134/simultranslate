@@ -21,41 +21,49 @@ class UpdateManager(QObject):
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._busy = False
+        self._lock = threading.Lock()  # _busy 由工作线程写、主线程读，必须加锁
         self.manual = False
 
     @property
     def busy(self) -> bool:
-        return self._busy
+        with self._lock:
+            return self._busy
 
     def check(self, manual: bool = False) -> bool:
         """开始检查；已有任务在跑时返回 False。"""
-        if self._busy:
-            return False
-        self._busy = True
-        self.manual = manual
+        with self._lock:
+            if self._busy:
+                return False
+            self._busy = True
+            self.manual = manual
         self.status.emit("正在检查更新…")
         threading.Thread(target=self._check_worker, name="update-check", daemon=True).start()
         return True
 
     def install(self, info: ReleaseInfo) -> bool:
-        if self._busy:
-            return False
-        self._busy = True
+        with self._lock:
+            if self._busy:
+                return False
+            self._busy = True
         self.status.emit("正在下载更新…")
         threading.Thread(
             target=self._install_worker, args=(info,), name="update-install", daemon=True
         ).start()
         return True
 
+    def _reset(self) -> None:
+        with self._lock:
+            self._busy = False
+
     # ------------------------------------------------------------------
     def _check_worker(self) -> None:
         try:
             info = check_for_update(use_cache=not self.manual)
         except Exception as exc:  # noqa: BLE001 - 网络错误统一报给 UI
-            self._busy = False
+            self._reset()
             self.failed.emit(f"检查更新失败：{exc}")
             return
-        self._busy = False
+        self._reset()
         if info is None:
             self.status.emit("已是最新版本")
             self.upToDate.emit()
@@ -71,8 +79,8 @@ class UpdateManager(QObject):
                 relaunch=True,
             )
         except Exception as exc:  # noqa: BLE001
-            self._busy = False
+            self._reset()
             self.failed.emit(f"更新失败：{exc}")
             return
-        self._busy = False
+        self._reset()
         self.installing.emit(str(batch))

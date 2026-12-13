@@ -80,7 +80,7 @@ ACTION_LABELS = {
     "select_region": "框选屏幕区域",
     "screen_once": "屏幕翻译一次",
     "toggle_subtitle": "显示/隐藏字幕",
-    "toggle_panel": "显示/隐藏屏幕面板",
+    "toggle_panel": "显示/隐藏面板",
     "quit": "退出程序",
 }
 

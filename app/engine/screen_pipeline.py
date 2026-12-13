@@ -95,8 +95,11 @@ class ScreenPipeline:
         self._ocr = ocr
         self._grabber = grabber
         self._stop = threading.Event()
+        self._wake = threading.Event()   # 唤醒周期循环立即刷新（request_refresh）
+        self._force_next = False         # 下一次 _pass 忽略"画面未变化"缓存
         self._thread: threading.Thread | None = None
-        self._lock = threading.Lock()
+        self._lock = threading.Lock()          # 保护翻译缓存
+        self._pass_lock = threading.Lock()     # 串行化 _pass：周期循环与单次翻译互不穿插
         self._cache: dict[tuple[str, str, str], str] = {}
         self._last_hash = ""
         self._last_lines: list[TranslatedLine] = []
@@ -108,22 +111,44 @@ class ScreenPipeline:
 
     # ------------------------------------------------------------------ 生命周期
     def start(self) -> None:
-        if self._thread is not None:
+        if self._thread is not None and self._thread.is_alive():
             return
         self._setup()
         self._stop.clear()
+        self._wake.clear()
         self._thread = threading.Thread(target=self._run, name="screen-pipe", daemon=True)
         self._thread.start()
 
     def stop(self) -> None:
         self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=3.0)
-            self._thread = None
+        self._wake.set()  # 立刻从等待中醒来
+        t = self._thread
+        if t is not None:
+            t.join(timeout=3.0)
+            # 还没退干净（单轮识别/翻译超时）就保留引用：start() 看到它还活着
+            # 就不会另起一个循环线程，避免出现两个循环
+            if not t.is_alive():
+                self._thread = None
 
     @property
     def running(self) -> bool:
-        return self._thread is not None and not self._stop.is_set()
+        """周期循环在跑且未被要求停止（循环线程自行退出后为 False）。"""
+        return self.loop_alive and not self._stop.is_set()
+
+    @property
+    def loop_alive(self) -> bool:
+        """周期循环线程是否还在跑（``stop()`` 之后线程收尾期间为 False）。"""
+        t = self._thread
+        return t is not None and t.is_alive()
+
+    def request_refresh(self) -> None:
+        """请求周期循环立即重新截图识别（忽略"画面未变化"缓存）。
+
+        循环正在运行时由控制器调用，替代"再开一个线程跑一次"的并发做法。
+        请求在下一轮 ``_pass`` 生效，即使它到达时上一轮还没跑完也不会丢。
+        """
+        self._force_next = True
+        self._wake.set()
 
     def _setup(self) -> None:
         from app.engine import model_cache
@@ -147,18 +172,25 @@ class ScreenPipeline:
 
     # ------------------------------------------------------------------ 主循环
     def _run(self) -> None:
-        region = self.cfg.region
-        if region is None or not region.is_valid:
-            self.events.error("未选择屏幕区域")
-            return
-        while not self._stop.is_set():
-            t0 = time.perf_counter()
-            try:
-                self._pass(region)
-            except Exception as exc:  # noqa: BLE001
-                self.events.error(f"屏幕翻译失败：{exc}")
-            elapsed = time.perf_counter() - t0
-            self._stop.wait(max(0.05, self.cfg.interval_s - elapsed))
+        from app.engine.screen import close_thread_grabber
+
+        try:
+            while not self._stop.is_set():
+                region = self.cfg.region  # 每轮重读：update_region / update_config 下一轮生效
+                if region is None or not region.is_valid:
+                    self.events.error("未选择屏幕区域")
+                    return
+                t0 = time.perf_counter()
+                try:
+                    self._pass(region)
+                except Exception as exc:  # noqa: BLE001
+                    self.events.error(f"屏幕翻译失败：{exc}")
+                elapsed = time.perf_counter() - t0
+                self._wake.wait(max(0.05, self.cfg.interval_s - elapsed))
+                self._wake.clear()  # 清掉本次唤醒；紧接的 _stop 检查保证 stop() 不会被漏掉
+        finally:
+            # mss 实例是线程私有的，线程结束时必须释放，否则 GDI 句柄泄漏
+            close_thread_grabber()
 
     def translate_once(self, region: ScreenRegion | None = None) -> list[TranslatedLine]:
         """同步执行一次截图+识别+翻译（供热键"立即翻译"使用）。"""
@@ -168,21 +200,28 @@ class ScreenPipeline:
         if region is None or not region.is_valid:
             self.events.error("未选择屏幕区域")
             return []
-        self._last_hash = ""  # 强制重新识别
-        out = self._pass(region)
+        out = self._pass(region, force=True)  # 强制重新识别
         if not out:
             # 单次翻译必须给 UI 一个空结果（周期模式会保留上一帧，避免闪烁）
             self.events.lines([])
         return out
 
-    def _pass(self, region: ScreenRegion) -> list[TranslatedLine]:
+    def _pass(self, region: ScreenRegion, force: bool = False) -> list[TranslatedLine]:
+        """截图+识别+翻译一遍；``force`` 忽略"画面未变化"缓存。周期循环与单次翻译共用。"""
+        with self._pass_lock:
+            if self._force_next:  # request_refresh() 的请求
+                force = True
+                self._force_next = False
+            return self._pass_locked(region, force)
+
+    def _pass_locked(self, region: ScreenRegion, force: bool) -> list[TranslatedLine]:
         from app.engine.screen import grab
 
         img = self._grabber(region) if self._grabber is not None else grab(region)
         self.last_image = img.copy()
         self._mask_exclusions(img, region)
         dig = hashlib.blake2b(img.tobytes(), digest_size=8).digest()
-        if dig == self._last_hash and self._last_lines:
+        if not force and dig == self._last_hash and self._last_lines:
             return self._last_lines
         self._last_hash = dig
 

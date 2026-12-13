@@ -9,7 +9,9 @@
         def stop(self) -> None
 
 - 模型缺失 → ``is_ready=False``，``say()`` 直接返回（调用方跳过即可）。
-- ``say()`` 只入队；后台线程合成并通过 soundcard 播放到默认扬声器。
+- ``say()`` 只入队；后台线程合成并通过 soundcard 播放到默认扬声器。每个工作线程
+  有自己的停止事件：``stop()`` 之后旧线程即使还在合成里，也会带着"已停止"标记
+  退出，不会和新线程抢着播放。
 - 播放分段（默认 50ms/块），``stop()`` 能在毫秒级中断。
 
 附加接口（测试/控制器可用）：``synthesize()``、``wait()``、``playing``、``error``。
@@ -91,8 +93,9 @@ class Speaker:
         self._tts = None
         self._failed = False
         self._lock = threading.RLock()
+        self._state_lock = threading.RLock()  # worker / 停止事件 / _playing（不与模型加载共用锁）
         self._queue: queue.Queue[str | None] = queue.Queue(maxsize=32)
-        self._stop = threading.Event()
+        self._stop = threading.Event()  # 当前工作线程的停止事件（随线程创建/替换）
         self._worker: threading.Thread | None = None
         self._say_count = 0
         self._speak_time = 0.0   # 累计合成耗时
@@ -241,71 +244,90 @@ class Speaker:
             return False
         if not self.is_ready:
             return False
-        self._ensure_worker()
-        try:
-            self._queue.put_nowait(text)
+        with self._state_lock:
+            self._ensure_worker()
+            try:
+                self._queue.put_nowait(text)
+            except queue.Full:
+                return False
             self._say_count += 1
             return True
-        except queue.Full:
-            return False
 
     def _ensure_worker(self) -> None:
-        with self._lock:
+        with self._state_lock:
             if self._worker is not None and self._worker.is_alive():
                 return
-            self._stop.clear()
-            self._worker = threading.Thread(target=self._run, name="Speaker-worker", daemon=True)
+            # 每个 worker 一个全新的 Event：stop() 置位的是旧 worker 的事件，
+            # 旧 worker（即使 join 超时、还卡在合成里）带着"已停止"标记退出，
+            # 不会再播放过期的音频
+            self._stop = threading.Event()
+            self._worker = threading.Thread(
+                target=self._run, args=(self._stop,), name="Speaker-worker", daemon=True
+            )
             self._worker.start()
 
-    def _run(self) -> None:
-        while not self._stop.is_set():
+    def _run(self, stop: threading.Event) -> None:
+        while not stop.is_set():
             try:
                 text = self._queue.get(timeout=0.2)
             except queue.Empty:
                 continue
             if text is None:
                 break
-            if self._stop.is_set():
+            if stop.is_set():
                 break
             try:
                 samples, sr = self.synthesize(text)
             except Exception as exc:  # noqa: BLE001
                 self.last_error = f"TTS 合成失败: {exc}"
                 continue
-            if self._stop.is_set():
+            if stop.is_set():
                 break
             try:
-                self._play(samples, sr)
+                self._play(samples, sr, stop)
             except Exception as exc:  # noqa: BLE001
                 self.last_error = f"TTS 播放失败: {exc}"
 
-    def _play(self, samples: np.ndarray, sample_rate: int) -> None:
+    def _play(self, samples: np.ndarray, sample_rate: int, stop: threading.Event) -> None:
+        # 与 stop() 在同一把锁下判定：已被停止/已被新 worker 取代的线程绝不置 _playing，
+        # 也就不会播放过期的音频
+        with self._state_lock:
+            if stop.is_set() or self._worker is not threading.current_thread():
+                return
+            self._playing = True
+        try:
+            self._play_open(samples, sample_rate, stop)
+        finally:
+            # 只清自己的标志：stop() 之后可能已有新 worker 在播放，旧 worker 不能盖掉它
+            with self._state_lock:
+                if self._worker is threading.current_thread():
+                    self._playing = False
+
+    def _play_open(self, samples: np.ndarray, sample_rate: int, stop: threading.Event) -> None:
         sc = _sc()
         spk = sc.default_speaker() if not self.speaker_name else sc.get_speaker(self.speaker_name)
         block = max(1, int(sample_rate * _PLAY_BLOCK_S))
-        self._playing = True
-        try:
-            with spk.player(samplerate=sample_rate) as player:
-                for i in range(0, samples.size, block):
-                    if self._stop.is_set():
-                        break
-                    player.play(samples[i : i + block])
-        finally:
-            self._playing = False
+        with spk.player(samplerate=sample_rate) as player:
+            for i in range(0, samples.size, block):
+                if stop.is_set():
+                    break
+                player.play(samples[i : i + block])
 
     def stop(self) -> None:
         """停止朗读并清空队列（立即返回）。"""
-        self._stop.set()
-        while True:
-            try:
-                self._queue.get_nowait()
-            except queue.Empty:
-                break
-        w = self._worker
-        if w is not None and w.is_alive() and w is not threading.current_thread():
-            w.join(timeout=1.5)
-        self._worker = None
-        self._playing = False
+        with self._state_lock:
+            stop = self._stop
+            worker = self._worker
+            self._worker = None
+            self._playing = False
+            stop.set()  # 只置位旧 worker 的事件，且永不清除
+            while True:  # 在同一把锁里清队列：say() 不会往已停止的 worker 队列里补文本
+                try:
+                    self._queue.get_nowait()
+                except queue.Empty:
+                    break
+        if worker is not None and worker.is_alive() and worker is not threading.current_thread():
+            worker.join(timeout=1.5)
 
     def wait(self, timeout: float = 5.0) -> bool:
         """等待队列清空且播放结束（测试用）；返回是否在超时前完成。"""

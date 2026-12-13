@@ -12,7 +12,8 @@
     class WavFileSource(AudioSource):  __init__(path: str, realtime: bool = True, block_ms: int = 100)
 
 实现要点：
-- 后台采集线程 + ``queue.Queue`` 缓冲，``read()`` 非阻塞（超时返回 None），
+- 后台采集线程 + ``queue.Queue`` 缓冲，``read()`` 非阻塞（超时返回 None；
+  采集线程因异常退出后抛 ``RuntimeError``，不会静默空转），
   一次取走队列里所有已到达的块并拼接，避免落后累积。
 - soundcard 的 WASAPI 客户端带 AUTOCONVERTPCM | SRC_DEFAULT_QUALITY 标志，
   所以 ``recorder(samplerate=16000)`` 由系统重采样到 16k；万一设备拒绝 16k，
@@ -282,10 +283,18 @@ class AudioSource:
 
     # -- 取数据 --------------------------------------------------------
     def read(self, timeout: float = 0.2) -> np.ndarray | None:
-        """取一块（以及队列里已到达的后续块）；超时且无数据返回 None。"""
+        """取一块（以及队列里已到达的后续块）；超时且无数据返回 None。
+
+        采集线程因异常退出（设备拔出 / WASAPI 报错）后，队列已空、源不再运行且
+        留有错误信息时抛 ``RuntimeError``，避免调用方在"永远没有数据"的状态下
+        空转。从未 ``start()``、正常播完（WavFileSource）或 ``stop()`` 之后仍返回
+        None。
+        """
         try:
             first = self._queue.get(timeout=max(0.0, float(timeout)))
         except queue.Empty:
+            if self._error is not None and not self._running and self._thread is not None:
+                raise RuntimeError(self._error) from None
             return None
         chunks = [first]
         for _ in range(31):

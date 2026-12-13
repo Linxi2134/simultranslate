@@ -369,7 +369,10 @@ def _qt_screens():
 def _match_monitor(qscreen, monitors: list[dict[str, Any]]) -> dict[str, Any] | None:
     """把 QScreen 和 Win32 显示器配对。
 
-    Qt 逻辑尺寸 × 该屏 dpr 应该等于物理尺寸，用这个预测误差 + 中心距离打分。
+    两块尺寸相同的显示器时只按尺寸打分会把副屏的 QScreen 配到主屏（区域就会
+    从错误的屏幕截图），所以先按**布局顺序**配对：Qt 屏按 ``geometry().x()/y()``
+    排序、Win32 显示器按 ``(left, top)`` 排序，数量相等且该候选的尺寸误差在
+    容忍度内就直接采用；否则退回按尺寸误差最小的候选。
     """
     if not monitors:
         return None
@@ -378,21 +381,37 @@ def _match_monitor(qscreen, monitors: list[dict[str, Any]]) -> dict[str, Any] | 
         qt_dpr = float(qscreen.devicePixelRatio() or 1.0)
     except Exception:
         return None
+
+    def _size_err(m: dict[str, Any]) -> float:
+        return abs(geo.width() * m["dpr"] - m["width"]) + abs(geo.height() * m["dpr"] - m["height"])
+
+    def _tolerance() -> float:
+        # 尺寸误差容忍：±8px 以内认为是同一块屏
+        return 8 + 2 * max(1.0, qt_dpr)
+
+    # 1) 布局顺序配对（能区分尺寸相同的多个屏）
+    qt_screens = _qt_screens()
+    try:
+        qt_sorted = sorted(qt_screens, key=lambda s: (s.geometry().x(), s.geometry().y()))
+        idx = qt_sorted.index(qscreen)
+    except Exception:
+        qt_sorted, idx = [], -1
+    if idx >= 0 and len(qt_sorted) == len(monitors):
+        mon = sorted(monitors, key=lambda m: (m["left"], m["top"]))[idx]
+        if _size_err(mon) <= _tolerance():
+            return mon
+
+    # 2) 退路：按尺寸误差打分
     best: tuple[float, dict[str, Any]] | None = None
     for m in monitors:
-        pred_w = geo.width() * m["dpr"]
-        pred_h = geo.height() * m["dpr"]
-        size_err = abs(pred_w - m["width"]) + abs(pred_h - m["height"])
-        score = size_err
+        score = _size_err(m)
         if best is None or score < best[0]:
             best = (score, m)
     if best is None:
         return None
-    # 尺寸误差容忍：±8px 以内认为是同一块屏
-    if best[0] <= 8 + 2 * max(1.0, qt_dpr):
+    if best[0] <= _tolerance():
         return best[1]
     # 退路：按数量一致时用顺序配对（Qt 与 mss/Win32 的顺序通常一致）
-    qt_screens = _qt_screens()
     if len(qt_screens) == len(monitors):
         try:
             return monitors[qt_screens.index(qscreen)]

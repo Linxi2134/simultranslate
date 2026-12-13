@@ -37,7 +37,12 @@ docs/           架构、性能、翻译踩坑
 .venv\Scripts\python.exe -X utf8 tests\test_e2e.py
 ```
 
-涉及界面改动时再跑 `tests\smoke_ui.py` 并更新 `docs/img` 截图（截图里不要出现个人桌面内容）。
+涉及界面改动时再跑 `tests\smoke_ui.py` 并更新 `docs/img` 截图。README 截图用下面的命令生成（不要手工截图）：设备名、显卡型号和带用户名的路径会被换成通用文案，也不抓真实桌面。
+
+```bat
+.venv\Scripts\python.exe -X utf8 tests\smoke_ui.py --no-hotkeys --docs --theme light --shots docs\shots\light
+.venv\Scripts\python.exe -X utf8 tests\smoke_ui.py --no-hotkeys --docs --theme dark  --shots docs\shots\dark
+```
 
 ## 约定
 
@@ -46,3 +51,4 @@ docs/           架构、性能、翻译踩坑
 - 模型路径保持 ASCII；不要提交模型、`.venv`、日志、截图临时文件。
 - 新增第三方模型/库时，同步更新 `THIRD_PARTY_NOTICES.md`（尤其是许可证）。
 - 不要提交任何密钥、Token、个人路径或真实会议录音。
+- 每次推送都要递增版本号：`app/config.py` 的 `VERSION` 补丁位加一（1.7.4 → 1.7.5；确需升次版本或主版本时再单独决定），README 里的 `SimulTranslate-vX.Y.Z-win64.zip` 同步改掉，提交信息带版本号，并打同名的 `vX.Y.Z` 附注标签一起推送。

@@ -331,6 +331,42 @@ class SegmenterTest(unittest.TestCase):
             self.assertNotIn(p, committed_before, f"改写后重复提交了旧内容: {p!r}")
         self.assertIn("再看延迟表现", "".join(tail), "改写后的新增内容丢失了")
 
+    def test_14_force_cut_ignores_short_punctuation(self) -> None:
+        """超长兜底：min_commit_chars 之前的标点不算切点，待提交文本不能无限增长。
+
+        回归：旧实现里 _force_cut 返回"最后一个标点"（可能只有 1~2 字），_choose_cut
+        以 cut < min_commit_chars 拒收，于是没有其它切点时永远不提交。
+        """
+        from app.engine.segmenter import _force_cut
+
+        # "好，" 的标点在 min_chars=4 之前 → 不能切在这里，改在上限处硬切
+        text = "好，" + "一二三四五六七八九十"
+        self.assertEqual(_force_cut(text, 8, 4), 8)
+        # 标点够长时仍然优先切标点
+        self.assertEqual(_force_cut("一二三四，五六七八九十", 8, 4), 5)
+        # 标点太短时退到 >= min_chars 的空格
+        self.assertEqual(_force_cut("好，ab cd ef gh", 10, 4), 7)
+        # 硬切会切碎单词且前面只有 < min_chars 的空格：宁短勿切碎单词
+        self.assertEqual(_force_cut("ab cdefghijklmnop", 10, 4), 2)
+
+        seg = LiveSegmenter(min_commit_chars=4, max_chars=8, stability_ms=10_000)
+        pieces: list[str] = []
+        t = 0.0
+        for i in range(1, len(text) + 1):
+            t += 0.05
+            pieces += seg.update(text[:i], t, False)
+            self.assertLessEqual(len(seg.pending), seg.max_chars, "待提交文本超过了 max_chars")
+        t += 0.05
+        pieces += seg.update(text, t, True)
+        print(f"\n  短标点超长兜底: {pieces}")
+        self.assertGreaterEqual(len(pieces), 2, "超长文本应被强制切开")
+        self.assertNotIn("好，", pieces, "min_commit_chars 之前的标点不应成为切点")
+        for p in pieces:
+            self.assertGreaterEqual(len(p), seg.min_commit_chars)
+            self.assertLessEqual(len(p), seg.max_chars)
+        self.assertEqual(squash("".join(pieces)), squash(text))
+        assert_no_duplicate(self, pieces)
+
 
 def main() -> int:
     result = unittest.TextTestRunner(verbosity=2).run(

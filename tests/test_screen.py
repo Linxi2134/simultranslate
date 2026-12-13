@@ -137,6 +137,104 @@ class TestScreensAndGrab(unittest.TestCase):
         self.assertIsNone(scr.region_from_logical_rect(10, 10, 0, 10))
 
 
+class _FakeGeo:
+    """QRect 的最小替身（不依赖 Qt 实例）。"""
+
+    def __init__(self, x: int, y: int, w: int, h: int) -> None:
+        self._x, self._y, self._w, self._h = x, y, w, h
+
+    def x(self) -> int:
+        return self._x
+
+    def y(self) -> int:
+        return self._y
+
+    def width(self) -> int:
+        return self._w
+
+    def height(self) -> int:
+        return self._h
+
+
+class _FakeScreen:
+    """QScreen 的最小替身：只有 _match_monitor / region_from_logical_rect 用到的接口。"""
+
+    def __init__(self, x: int, y: int, w: int, h: int, dpr: float = 1.0, name: str = "") -> None:
+        self._geo = _FakeGeo(x, y, w, h)
+        self._dpr = dpr
+        self._name = name
+
+    def geometry(self) -> _FakeGeo:
+        return self._geo
+
+    def devicePixelRatio(self) -> float:
+        return self._dpr
+
+    def name(self) -> str:
+        return self._name
+
+
+def _monitor(left: int, top: int, w: int, h: int, dpr: float = 1.0, name: str = "") -> dict:
+    return {
+        "left": left, "top": top, "width": w, "height": h,
+        "dpr": dpr, "name": name, "is_primary": left == 0 and top == 0,
+    }
+
+
+class TestMatchMonitor(unittest.TestCase):
+    """_match_monitor 的多屏配对（纯逻辑，monkeypatch 掉真实枚举，不需要显示器）。"""
+
+    def _patch(self, qt_screens: list, monitors: list):
+        import unittest.mock as mock
+
+        return (
+            mock.patch.object(scr, "_qt_screens", lambda: list(qt_screens)),
+            mock.patch.object(scr, "_win_monitors", lambda: list(monitors)),
+        )
+
+    def test_identical_monitors_pair_by_layout_order(self) -> None:
+        """两块同尺寸的屏：副屏的 QScreen 必须配到副屏（按布局顺序，而不是按尺寸）。"""
+        primary = _FakeScreen(0, 0, 1920, 1080, name="primary")
+        secondary = _FakeScreen(1920, 0, 1920, 1080, name="secondary")
+        mons = [_monitor(0, 0, 1920, 1080, name="MON1"), _monitor(1920, 0, 1920, 1080, name="MON2")]
+        p1, p2 = self._patch([primary, secondary], mons)
+        with p1, p2:
+            self.assertIs(scr._match_monitor(secondary, mons), mons[1])
+            self.assertIs(scr._match_monitor(primary, mons), mons[0])
+            region = scr.region_from_logical_rect(2200, 100, 400, 300, qscreen=secondary)
+        print(f"\n[match] 副屏 logical(2200,100,400,300) → {region}")
+        self.assertIsNotNone(region)
+        self.assertEqual(region.as_tuple(), (2200, 100, 400, 300))
+        self.assertEqual(region.screen_name, "MON2")
+
+    def test_layout_order_survives_unsorted_enumeration(self) -> None:
+        """Qt / Win32 的枚举顺序与布局顺序不同也要配对正确。"""
+        qt = [_FakeScreen(0, 0, 1920, 1080), _FakeScreen(-1920, 0, 1920, 1080)]
+        mons = [_monitor(0, 0, 1920, 1080, name="right"), _monitor(-1920, 0, 1920, 1080, name="left")]
+        p1, p2 = self._patch(qt, mons)
+        with p1, p2:
+            self.assertEqual(scr._match_monitor(qt[0], mons)["name"], "right")
+            self.assertEqual(scr._match_monitor(qt[1], mons)["name"], "left")
+
+    def test_size_mismatch_falls_back_to_size_match(self) -> None:
+        """按顺序配对的候选尺寸对不上时，退回原来的"只看尺寸"匹配。"""
+        qt = [_FakeScreen(0, 0, 1920, 1080), _FakeScreen(1920, 0, 1920, 1080)]
+        mons = [_monitor(0, 0, 1920, 1080, name="small"), _monitor(1920, 0, 2560, 1440, name="big")]
+        p1, p2 = self._patch(qt, mons)
+        with p1, p2:
+            self.assertEqual(scr._match_monitor(qt[0], mons)["name"], "small")
+            # 第二块 QScreen 与按顺序配到的 2560x1440 尺寸对不上 → 退回按尺寸匹配
+            self.assertEqual(scr._match_monitor(qt[1], mons)["name"], "small")
+
+    def test_single_monitor_unchanged(self) -> None:
+        qt = [_FakeScreen(0, 0, 1536, 864, dpr=1.25)]
+        mons = [_monitor(0, 0, 1920, 1080, dpr=1.25, name="only")]
+        p1, p2 = self._patch(qt, mons)
+        with p1, p2:
+            self.assertEqual(scr._match_monitor(qt[0], mons)["name"], "only")
+            self.assertIsNone(scr._match_monitor(qt[0], []))
+
+
 class TestRealWindowOcrChain(unittest.TestCase):
     """真实窗口 → mss 截图 → OCR：验证整条视觉链路。"""
 
@@ -377,6 +475,7 @@ def main() -> int:
     suite = unittest.TestSuite(
         [
             loader.loadTestsFromTestCase(TestScreensAndGrab),
+            loader.loadTestsFromTestCase(TestMatchMonitor),
             loader.loadTestsFromTestCase(TestRealWindowOcrChain),
             loader.loadTestsFromTestCase(TestRegionPicker),
         ]

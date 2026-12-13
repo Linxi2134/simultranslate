@@ -231,10 +231,30 @@ class TestLangTables(unittest.TestCase):
         # 混合文本按占比
         self.assertEqual(lang.detect_lang("今天我们用 PyTorch 训练模型"), "zh")
         self.assertEqual(lang.detect_lang("we use 中文 sometimes"), "en")
-        # 细粒度：日/韩不会被当成中文
+        # 细粒度：日/韩不会被当成中文；detect_lang 现在直接返回细粒度短码
         self.assertEqual(lang.detect_lang_ext("会議は午後3時から始まります。"), "ja")
         self.assertEqual(lang.detect_lang_ext("회의는 3시에 시작합니다."), "ko")
         self.assertEqual(lang.detect_lang_ext("今天下午三点开会。"), "zh")
+        self.assertEqual(lang.detect_lang("会議は午後3時から始まります。"), "ja")
+        self.assertEqual(lang.detect_lang("회의는 3시에 시작합니다."), "ko")
+
+    def test_detect_lang_scripts(self) -> None:
+        """西里尔/泰/阿拉伯/天城文按脚本识别，不再一律当成英文。"""
+        cases = [
+            ("Привет, как дела?", "ru"),
+            ("สวัสดีครับ สบายดีไหม", "th"),
+            ("مرحبا كيف حالك", "ar"),
+            ("नमस्ते कैसे हो", "hi"),
+        ]
+        for text, expect in cases:
+            self.assertEqual(lang.detect_lang_ext(text), expect, text)
+            self.assertEqual(lang.detect_lang(text), expect, text)
+            self.assertIn(lang.detect_lang_ext(text), lang.NLLB_CODES)
+        # 纯数字/符号仍是 en；未知脚本（希腊字母）没有短码，仍落到 en
+        self.assertEqual(lang.detect_lang_ext("12345 !!!"), "en")
+        self.assertEqual(lang.detect_lang_ext("Γειά σου"), "en")
+        # 中文里夹少量西里尔字母仍是中文
+        self.assertEqual(lang.detect_lang_ext("今天我们讨论 Привет 这个词"), "zh")
 
 
 # ------------------------------------------------------------------ 翻译（需要模型）

@@ -5,9 +5,11 @@
 - **只更新打包后的 EXE**（PyInstaller onedir）。源码运行时只提示新版本，不尝试
   替换文件，避免破坏开发环境。
 - 检查走 GitHub Releases 的 ``latest`` 接口，只认资产名以 ``-win64.zip`` 结尾的
-  发布包；下载走 HTTPS，解压时拒绝 ``..`` / 绝对路径，防止 zip slip。
+  发布包；下载只接受 GitHub 官方域名的 HTTPS 地址，解压时拒绝 ``..`` / 绝对路径，
+  防止 zip slip。
 - 替换由临时 ``.bat`` 完成：它等待 ``SimulTranslate.exe`` 退出后 robocopy 覆盖，
-  再重新启动程序；模型目录（%LOCALAPPDATA%）不受影响。
+  再重新启动程序；路径经环境变量传入（脚本本身保持纯 ASCII），模型目录
+  （%LOCALAPPDATA%）不受影响。
 - 检查结果缓存 6 小时（可在界面手动强制刷新），避免触发 GitHub 未认证 API 限流。
 
 对外接口::
@@ -21,10 +23,12 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import urllib.request
 import zipfile
 from dataclasses import asdict, dataclass
@@ -204,13 +208,42 @@ def check_for_update(
 # --------------------------------------------------------------------------
 # 下载 / 解压
 # --------------------------------------------------------------------------
+#: 允许下载更新包的 HTTPS 主机（GitHub 官方域名）
+_TRUSTED_ASSET_HOSTS = frozenset(
+    {
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "codeload.github.com",
+    }
+)
+#: 允许明文 HTTP 的回环地址（仅供本地自测服务使用）
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _check_asset_url(url: str) -> None:
+    """校验更新包地址：只放行 GitHub 官方 HTTPS 主机与回环地址的明文 HTTP。"""
+    parts = urllib.parse.urlsplit(url or "")
+    host = (parts.hostname or "").lower()
+    if parts.scheme == "https" and host in _TRUSTED_ASSET_HOSTS:
+        return
+    if parts.scheme == "http" and host in _LOOPBACK_HOSTS:
+        return
+    raise RuntimeError(f"更新包地址不受信任：{url}")
+
+
 def download_asset(
     info: ReleaseInfo,
     dest: Path,
     progress: Callable[[int], None] | None = None,
     timeout: float = 120.0,
 ) -> Path:
-    """下载发布包到 ``dest``，``progress`` 收到 0~100 的整数百分比。"""
+    """下载发布包到 ``dest``，``progress`` 收到 0~100 的整数百分比。
+
+    地址必须是 GitHub 官方域名的 HTTPS（回环地址的明文 HTTP 仅供本地自测），
+    否则直接抛 ``RuntimeError``，不会发起请求。
+    """
+    _check_asset_url(info.asset_url)
     dest.parent.mkdir(parents=True, exist_ok=True)
     req = urllib.request.Request(info.asset_url, headers={"User-Agent": USER_AGENT})
     total = int(info.asset_size or 0)
@@ -263,33 +296,40 @@ def extract_zip(zip_path: Path, dest_dir: Path) -> Path:
 # --------------------------------------------------------------------------
 _UPDATER_BAT = r"""@echo off
 setlocal
-set "SRC=%~1"
-set "DST=%~2"
-set "EXE=%~3"
-set "RELAUNCH=%~4"
-set "CLEAN=%~5"
 set "LOG=%TEMP%\SimulTranslate-update.log"
 echo [%date% %time%] updater start >>"%LOG%" 2>&1
 :wait
-tasklist /FI "IMAGENAME eq %~nx3" 2>nul | find /I "%~nx3" >nul
+tasklist /FI "IMAGENAME eq %SIMUL_UPD_EXENAME%" 2>nul | find /I "%SIMUL_UPD_EXENAME%" >nul
 if not errorlevel 1 (
-  timeout /t 1 /nobreak >nul
+  ping 127.0.0.1 -n 2 >nul
   goto wait
 )
-echo [%date% %time%] copying %SRC% -^> %DST% >>"%LOG%" 2>&1
-robocopy "%SRC%" "%DST%" /E /NFL /NDL /NJH /NJS /R:2 /W:2 >>"%LOG%" 2>&1
-echo [%date% %time%] robocopy exit=%errorlevel% >>"%LOG%" 2>&1
-if "%RELAUNCH%"=="1" (
-  cd /d "%DST%"
-  start "" "%EXE%"
+echo [%date% %time%] copying "%SIMUL_UPD_SRC%" -^> "%SIMUL_UPD_DST%" >>"%LOG%" 2>&1
+robocopy "%SIMUL_UPD_SRC%" "%SIMUL_UPD_DST%" /E /NFL /NDL /NJH /NJS /R:2 /W:2 >>"%LOG%" 2>&1
+set "RC=%errorlevel%"
+echo [%date% %time%] robocopy exit=%RC% >>"%LOG%" 2>&1
+if "%SIMUL_UPD_RELAUNCH%"=="1" (
+  cd /d "%SIMUL_UPD_DST%"
+  start "" "%SIMUL_UPD_EXE%"
 )
-if not "%CLEAN%"=="" rmdir /s /q "%CLEAN%" 2>nul
+rem robocopy exit code 8 or higher means the copy failed: keep the temp dir for a manual retry
+rem (RC must stay unquoted here: quoted, cmd compares "16" with 8 as strings and never matches)
+if %RC% GEQ 8 goto keep
+if not "%SIMUL_UPD_CLEAN%"=="" rmdir /s /q "%SIMUL_UPD_CLEAN%" 2>nul
+goto end
+:keep
+echo [%date% %time%] copy failed, keep "%SIMUL_UPD_CLEAN%" for manual retry >>"%LOG%" 2>&1
+:end
 del "%~f0"
 """
 
 
 def write_updater_batch() -> Path:
-    """把替换脚本写到临时目录（纯 ASCII，避免中文路径编码问题）。"""
+    """把替换脚本写到临时目录。
+
+    脚本本身是纯 ASCII；五个路径/开关由 :func:`_launch_batch` 通过环境变量
+    ``SIMUL_UPD_*`` 传入，脚本里一律放在双引号内使用。
+    """
     fd, name = tempfile.mkstemp(prefix="SimulTranslate-update-", suffix=".bat")
     os.close(fd)
     path = Path(name)
@@ -297,7 +337,32 @@ def write_updater_batch() -> Path:
     return path
 
 
-def _launch_batch(batch: Path, args: list[str]) -> None:
+def _launch_batch(
+    batch: Path,
+    *,
+    src: Path,
+    app_dir: Path,
+    exe: Path,
+    relaunch: bool,
+    temp_root: Path,
+) -> None:
+    """启动替换脚本。
+
+    命令行里只有脚本文件名（工作目录设为脚本所在目录），路径全部走子进程环境
+    变量：Windows 环境块是 Unicode，中文路径无需转码，空格 / ``&`` 也不会被
+    cmd 拆开。
+    """
+    env = os.environ.copy()
+    env.update(
+        {
+            "SIMUL_UPD_SRC": str(src),
+            "SIMUL_UPD_DST": str(app_dir),
+            "SIMUL_UPD_EXE": str(exe),
+            "SIMUL_UPD_RELAUNCH": "1" if relaunch else "0",
+            "SIMUL_UPD_CLEAN": str(temp_root),
+            "SIMUL_UPD_EXENAME": exe.name,
+        }
+    )
     flags = 0
     if os.name == "nt":
         # 只隐藏窗口，不用 DETACHED_PROCESS：后者在无控制台的父进程里可能让
@@ -306,7 +371,9 @@ def _launch_batch(batch: Path, args: list[str]) -> None:
             subprocess, "CREATE_NEW_PROCESS_GROUP", 0
         )
     subprocess.Popen(
-        ["cmd.exe", "/c", str(batch), *args],
+        ["cmd.exe", "/d", "/c", batch.name],
+        cwd=str(batch.parent),
+        env=env,
         close_fds=True,
         creationflags=flags,
     )
@@ -343,18 +410,21 @@ def install_update(
     _ensure_writable(app_dir)
 
     temp_root = Path(tempfile.mkdtemp(prefix="SimulTranslate-update-"))
-    zip_path = temp_root / info.asset_name
-    download_asset(info, zip_path, progress=progress)
-    src = extract_zip(zip_path, temp_root / "extracted")
-    batch = write_updater_batch()
-    _launch_batch(
-        batch,
-        [
-            str(src),
-            str(app_dir),
-            str(exe),
-            "1" if relaunch else "0",
-            str(temp_root),
-        ],
-    )
+    try:
+        zip_path = temp_root / info.asset_name
+        download_asset(info, zip_path, progress=progress)
+        src = extract_zip(zip_path, temp_root / "extracted")
+        batch = write_updater_batch()
+        _launch_batch(
+            batch,
+            src=src,
+            app_dir=app_dir,
+            exe=exe,
+            relaunch=relaunch,
+            temp_root=temp_root,
+        )
+    except BaseException:
+        # 替换脚本没启动起来，临时目录不会由它清理，自己收掉
+        shutil.rmtree(temp_root, ignore_errors=True)
+        raise
     return batch

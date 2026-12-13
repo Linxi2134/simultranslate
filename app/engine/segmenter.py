@@ -19,7 +19,9 @@
    ``min_chunk_chars``（纯英文还要求 ≥ ``min_chunk_words`` 个词）时提交。
    这样连续讲话时每 1~2 秒就能出一次字幕，不必等静音端点。
 4. partial 稳定 ≥ ``stability_ms``（ASR 停更/停顿）→ 提交稳定前缀，英文不切碎单词。
-5. 超过 ``max_chars`` → 强制切（标点 > 空格 > 硬切），保证单片不超长。
+5. 超过 ``max_chars`` → 强制切（标点 > 空格 > 硬切），保证单片不超长；
+   落在 ``min_commit_chars`` 之前的标点/空格不算切点（太短的片段没有翻译价值），
+   否则待提交文本会一直增长。
 
 去重：内部维护"已提交前缀"（原串的精确前缀 + 长度），已提交内容绝不重复提交。
 若 ASR 改写导致 partial 不再是已提交前缀的延伸，则只处理新增尾部
@@ -100,22 +102,30 @@ def _trim_partial_word(text: str) -> str:
     return text[:j]
 
 
-def _force_cut(text: str, max_chars: int) -> int:
-    """超过上限时的切点：优先标点，其次空格，最后硬切（不切碎英文单词）。"""
+def _force_cut(text: str, max_chars: int, min_chars: int = 1) -> int:
+    """超过上限时的切点：优先标点，其次空格，最后硬切（不切碎英文单词）。
+
+    ``min_chars`` 之前的标点不算切点（太短的片段没有翻译价值）：此时改找
+    ``>= min_chars`` 的空格，找不到就在上限处硬切。只有"硬切会切碎英文单词、
+    且前面没有任何空格"时才会退到更早的空格（此时返回的切点会小于 ``min_chars``，
+    因为不切碎单词优先）。
+    """
     limit = min(len(text), max_chars)
     if limit <= 0:
         return 0
+    minc = max(1, int(min_chars))
     seg = text[:limit]
     pi = _last_punct_end(seg)
-    if pi > 0:
+    if pi >= minc:
         return pi
     j = seg.rfind(" ")
-    if j > 0:
+    if j >= minc:
         return j
     cut = limit
     if cut < len(text) and cut >= 1:
         a, b = text[cut - 1], text[cut]
         if _is_word_char(a) and _is_word_char(b):
+            # 前面没有 >= min_chars 的空格才回退到这个更早的空格（宁短勿切碎单词）
             k = text.rfind(" ", 0, cut)
             if k > 0:
                 cut = k
@@ -248,6 +258,7 @@ class LiveSegmenter:
         minc = self.min_commit_chars
         cut = 0
         by_agreement = False
+        forced = False
 
         # 2) 标点优先
         pe = _last_punct_end(rest)
@@ -274,14 +285,18 @@ class LiveSegmenter:
                     cut = len(trimmed)
                     by_agreement = False
 
-        # 5) 超长兜底：任何切点都不许超过 max_chars
-        if n > self.max_chars and (cut <= 0 or cut > self.max_chars):
-            fc = _force_cut(rest, self.max_chars)
+        # 5) 超长兜底：切点太短（< min_commit_chars）或超过 max_chars 时强制切，
+        #    否则待提交文本会一直增长（标点落在 min_commit_chars 之前就是这种情况）
+        if n > self.max_chars and (cut < minc or cut > self.max_chars):
+            fc = _force_cut(rest, self.max_chars, minc)
             if fc > 0:
                 cut = fc
                 by_agreement = False
+                forced = True
 
-        if cut < minc or cut <= 0:
+        # 强制切的结果即使短于 min_commit_chars 也照收（只有"不切碎英文单词"
+        # 且前面没有 >= min_commit_chars 的空格"时才会这样），否则会卡住不再提交
+        if cut <= 0 or (cut < minc and not forced):
             return 0, False
         return min(cut, n), by_agreement
 

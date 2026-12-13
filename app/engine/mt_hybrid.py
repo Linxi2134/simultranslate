@@ -179,11 +179,16 @@ class HybridTranslator:
                 if not _degenerate(dst):
                     return _fix_terms(dst, text, tgt)
                 # 重复退化：用 NLLB 重译这一小段（仅偶发时付出额外延迟）
+                if not self.nllb.models_present:
+                    # fast 模式只装了 Opus-MT：没有 NLLB 可回退，退化输出也照常返回
+                    return _fix_terms(dst, text, tgt)
                 self.fallback_reason = "Opus-MT 输出退化，已用 NLLB 重译"
                 return _fix_terms(self._ensure_nllb().translate(text, src, tgt), text, tgt)
             except Exception as exc:  # noqa: BLE001
                 self.fallback_reason = f"Opus-MT 翻译失败，回退 NLLB：{exc}"
                 log.warning(self.fallback_reason)
+                if not self.nllb.models_present:
+                    raise
         return _fix_terms(self._ensure_nllb().translate(text, src, tgt), text, tgt)
 
     def translate_many(self, texts: list[str], src_lang: str, tgt_lang: str) -> list[str]:
@@ -191,18 +196,35 @@ class HybridTranslator:
         if not texts:
             return []
         if self._bili_loaded and self.bili is not None:
+            tgt = normalize(tgt_lang)
             try:
-                out = self.bili.translate_many(texts, src_lang, tgt_lang)
-                return [_fix_terms(dst, src, normalize(tgt_lang)) for dst, src in zip(out, texts)]
+                out = list(self.bili.translate_many(texts, src_lang, tgt_lang))
             except Exception as exc:  # noqa: BLE001
                 self.fallback_reason = f"在线翻译失败，回退 NLLB：{exc}"
                 log.warning(self.fallback_reason)
                 if not self.nllb.models_present:
                     raise
-                return [
-                    _fix_terms(self._ensure_nllb().translate(t, src_lang, tgt_lang), t, normalize(tgt_lang))
-                    for t in texts
-                ]
+                out = []
+            out += [""] * (len(texts) - len(out))
+            fixed = [_fix_terms(dst, src, tgt) for dst, src in zip(out, texts)]
+            # 在线结果为空的条目（请求失败）才用本地引擎补译，其余保留在线译文
+            todo = [
+                i for i, (dst, src) in enumerate(zip(fixed, texts)) if not dst and (src or "").strip()
+            ]
+            if not todo:
+                return fixed
+            if not self.nllb.models_present:
+                if not any(fixed):
+                    raise RuntimeError(self.bili.last_error or "在线翻译失败")
+                self.fallback_reason = f"在线翻译 {len(todo)} 条失败且未安装 NLLB：{self.bili.last_error}"
+                log.warning(self.fallback_reason)
+                return fixed
+            nllb = self._ensure_nllb()
+            for i in todo:
+                fixed[i] = _fix_terms(nllb.translate(texts[i], src_lang, tgt_lang), texts[i], tgt)
+            self.fallback_reason = f"在线翻译 {len(todo)} 条失败，已回退 NLLB：{self.bili.last_error}"
+            log.warning(self.fallback_reason)
+            return fixed
         if self._fast_loaded and self.fast is not None:
             tgt = normalize(tgt_lang)
             srcs = [self._resolve_src(t, src_lang) for t in texts]
@@ -219,6 +241,8 @@ class HybridTranslator:
                 except Exception as exc:  # noqa: BLE001
                     self.fallback_reason = f"Opus-MT 批量翻译失败，回退 NLLB：{exc}"
                     log.warning(self.fallback_reason)
+                    if not self.nllb.models_present:
+                        raise
         return [self.translate(t, src_lang, tgt_lang) for t in texts]
 
     # ------------------------------------------------------------------ 内部

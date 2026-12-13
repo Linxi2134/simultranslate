@@ -97,9 +97,19 @@ class BiliTranslator:
 
     # ------------------------------------------------------------------ 翻译
     def translate(self, text: str, src_lang: str, tgt_lang: str) -> str:
-        return self.translate_many([text], src_lang, tgt_lang)[0]
+        """翻译单条；失败时抛 ``RuntimeError``（批量接口则用空串占位）。"""
+        out = self.translate_many([text], src_lang, tgt_lang)[0]
+        if not out and (text or "").strip():
+            raise RuntimeError(self.last_error or "在线翻译返回空内容")
+        return out
 
     def translate_many(self, texts: list[str], src_lang: str, tgt_lang: str) -> list[str]:
+        """批量翻译，返回与输入等长的列表。
+
+        单条请求失败不抛异常：该条返回 ``""``，原因记在 ``last_error``，已完成的
+        结果照常保留，由调用方（如 :class:`~app.engine.mt_hybrid.HybridTranslator`）
+        只对空结果做本地回退。
+        """
         if isinstance(texts, str):
             texts = [texts]
         texts = list(texts or [])
@@ -125,24 +135,39 @@ class BiliTranslator:
         if not jobs:
             return results
 
+        errors: list[str] = []
         if len(jobs) == 1:
             i, text, src = jobs[0]
-            out = self._request(text, src, tgt)
+            out, err = self._try_request(text, src, tgt)
             results[i] = out
+            if err:
+                errors.append(err)
             self._cache_put((text, src, tgt), out)
-            return results
-
-        # 屏幕翻译一次多行：并发请求，保持输入顺序
-        workers = min(self.max_workers, len(jobs))
-        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="bili-mt") as pool:
-            futures = [pool.submit(self._request, text, src, tgt) for _, text, src in jobs]
-            for (i, text, src), fut in zip(jobs, futures):
-                out = fut.result()
-                results[i] = out
-                self._cache_put((text, src, tgt), out)
+        else:
+            # 屏幕翻译一次多行：并发请求，保持输入顺序
+            workers = min(self.max_workers, len(jobs))
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="bili-mt") as pool:
+                futures = [pool.submit(self._try_request, text, src, tgt) for _, text, src in jobs]
+                for (i, text, src), fut in zip(jobs, futures):
+                    out, err = fut.result()
+                    results[i] = out
+                    if err:
+                        errors.append(err)
+                    self._cache_put((text, src, tgt), out)
+        if errors:
+            # 并发请求里成功的条目会清空 last_error，这里按输入顺序补回失败原因
+            with self._lock:
+                self.last_error = errors[-1]
         return results
 
     # ------------------------------------------------------------------ 内部
+    def _try_request(self, text: str, src: str, tgt: str) -> tuple[str, str]:
+        """请求单条，返回 ``(译文, 失败原因)``；失败不抛异常，用空串占位。"""
+        try:
+            return self._request(text, src, tgt), ""
+        except Exception as exc:  # noqa: BLE001 - 单条失败不拖累整批，由调用方回退
+            return "", str(exc)
+
     def _request(self, text: str, src: str, tgt: str) -> str:
         now = time.monotonic()
         if now < self._fail_until:
@@ -221,7 +246,9 @@ class BiliTranslator:
             if text.startswith(prefix):
                 text = text[len(prefix) :].strip()
         if len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'“”":
-            text = text[1:-1].strip()
+            # 只有整段被同一种引号包住才去掉；内部还含这个引号（如 '"Hello" world "'）时原样保留
+            if text[0] not in text[1:-1]:
+                text = text[1:-1].strip()
         return text
 
     def _cache_get(self, key: tuple[str, str, str]) -> str | None:

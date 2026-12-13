@@ -52,7 +52,7 @@ class _LineRow(QFrame):
         self.setObjectName("PanelRow")
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(2)
+        lay.setSpacing(4)
 
         self.dst_label = QLabel(self)
         self.dst_label.setTextFormat(Qt.TextFormat.PlainText)
@@ -101,7 +101,7 @@ class _LineRow(QFrame):
             src = self.src_label.heightForWidth(inner_width)
             if src <= 0:
                 src = self.src_label.fontMetrics().height()
-            h += 2 + int(src)
+            h += 4 + int(src)
         return h
 
 
@@ -163,8 +163,8 @@ class ScreenPanel(QWidget):
         outer.addWidget(self._root)
 
         root_lay = QVBoxLayout(self._root)
-        root_lay.setContentsMargins(12, 8, 12, 10)
-        root_lay.setSpacing(6)
+        root_lay.setContentsMargins(14, 10, 14, 12)
+        root_lay.setSpacing(8)
 
         # 顶部条：标题 + 原文切换 + 关闭
         header = QHBoxLayout()
@@ -192,6 +192,13 @@ class ScreenPanel(QWidget):
         self._btn_close.clicked.connect(self.close_panel)
         header.addWidget(self._btn_close)
         root_lay.addLayout(header)
+        self._header_lay = header
+
+        # 头部与正文之间的细分隔线：让“工具条”和“内容”有明确边界
+        self._header_line = QFrame(self._root)
+        self._header_line.setObjectName("PanelRule")
+        self._header_line.setFixedHeight(1)
+        root_lay.addWidget(self._header_line)
 
         self._scroll = QScrollArea(self._root)
         self._scroll.setWidgetResizable(True)
@@ -203,7 +210,8 @@ class ScreenPanel(QWidget):
         self._content.setStyleSheet("background: transparent;")
         self._content_lay = QVBoxLayout(self._content)
         self._content_lay.setContentsMargins(0, 0, 0, 0)
-        self._content_lay.setSpacing(7)
+        #: 段与段之间的间距，明显大于配对内（译文/原文）的 4px
+        self._content_lay.setSpacing(16)
         self._content_lay.addStretch(1)
         self._scroll.setWidget(self._content)
         root_lay.addWidget(self._scroll, 1)
@@ -235,6 +243,10 @@ class ScreenPanel(QWidget):
                 background: {bg};
                 border: 1px solid {border};
                 border-radius: 12px;
+            }}
+            #PanelRule {{
+                background: {theme.rgba(theme.TEXT, 0.10)};
+                border: none;
             }}
             """
         )
@@ -394,21 +406,43 @@ class ScreenPanel(QWidget):
         self.closed.emit()
 
     # -------------------------------------------------------------- 布局
-    def _natural_height(self, panel_w: int) -> int:
+    def _natural_height(self, panel_w: int, max_h: int | None = None) -> int:
         """按行内容真实高度估算面板高度（QLabel 换行时 sizeHint 不可靠）。"""
-        inner_w = max(80, int(panel_w) - 42)
-        rows_h = 0
-        for row in self._rows:
-            rows_h += row.content_height(inner_w) + 7
-        if self._rows:
-            rows_h = max(0, rows_h - 7)
-        header_h = max(22, self._title.sizeHint().height()) if self._title.isVisible() else 0
-        h = 8 + header_h + 6 + rows_h + 10 + 2 + 12
+        inner_w = max(80, int(panel_w) - 28 - 2)
+        lay = self._content_lay
+        rows_h = self._rows_height(inner_w)
+        # 表头行的高度由关闭按钮（QSS 固定 30px）决定，不是标题文字的高度：
+        # 少算这 8px 会让滚动区比内容矮一截，最后一行被面板下边缘切掉
+        header_h = (
+            max(22, self._header_lay.sizeHint().height())
+            if self._title.isVisible()
+            else 0
+        )
+        h = 10 + header_h + 8 + 1 + 8 + rows_h + 12 + 2
         if not self._rows:
             h += 6 + max(16, self._empty.sizeHint().height())
         if self._status.isVisible():
             h += 6 + max(14, self._status.sizeHint().height())
+        if max_h is not None and h > max_h:
+            # 内容超高会出现纵向滚动条：按变窄后的宽度重算，行数才是真实的
+            h -= rows_h
+            h += self._rows_height(max(80, inner_w - 14))
         return int(h)
+
+    def _rows_height(self, inner_w: int) -> int:
+        """全部行在给定宽度下占的高度（以布局的 heightForWidth 为准）。"""
+        lay = self._content_lay
+        if lay.hasHeightForWidth():
+            h = int(lay.heightForWidth(inner_w))
+            if h > 0:
+                return h
+        gap = lay.spacing()
+        rows_h = 0
+        for row in self._rows:
+            rows_h += row.content_height(inner_w) + gap
+        if self._rows:
+            rows_h = max(0, rows_h - gap)
+        return rows_h
 
     def _schedule_fit(self) -> None:
         """延迟一帧重新贴合（新行创建后布局高度需要先结算）。"""
@@ -470,11 +504,13 @@ class ScreenPanel(QWidget):
             self.move(x, y)
             self._title.setVisible(False)
             self._btn_original.setVisible(False)
+            self._header_line.setVisible(False)
             self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
             return
 
         self._title.setVisible(True)
         self._btn_original.setVisible(True)
+        self._header_line.setVisible(True)
         self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
 
         # 宽度：以选区宽度为基准，太窄则用最小宽度；用户拖过右下角则用其尺寸
@@ -482,8 +518,8 @@ class ScreenPanel(QWidget):
         if self._manual_size is not None:
             content_w = int(_clamp(self._manual_size.width(), _MIN_WIDTH, min(900, avail.width() - 40)))
         self.setFixedWidth(content_w)
-        natural_h = self._natural_height(content_w)
         max_h = int(min(self._max_height, avail.height() * 0.85))
+        natural_h = self._natural_height(content_w, max_h)
         h = int(_clamp(natural_h, 70, max_h))
         if self._manual_size is not None:
             h = int(_clamp(self._manual_size.height(), 70, max_h))

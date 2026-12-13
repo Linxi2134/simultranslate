@@ -37,9 +37,13 @@ lang.display_name("zh")      # '中文（简体）'；未知码原样返回，UI
 lang.display_name_en("zh")   # 'Chinese (Simplified)'
 lang.nllb_code("zh")         # 'zho_Hans'；auto / 未知码抛 ValueError
 lang.normalize("zh-CN")      # 'zh'；支持 zh_hans / chinese / 中文 / eng_Latn 等别名
-lang.detect_lang(text)       # ARCH 约定：只返回 'zh' | 'en'
-lang.detect_lang_ext(text)   # 更细：'zh' | 'en' | 'ja' | 'ko'（引擎内部 auto 用这个）
+lang.detect_lang(text)       # 'zh' | 'en' | 'ja' | 'ko' | 'ru' | 'th' | 'ar' | 'hi'（等价于 detect_lang_ext）
+lang.detect_lang_ext(text)   # 按脚本判定：汉字/假名/谚文/拉丁/西里尔/泰/阿拉伯/天城文 → 同上八个短码
 ```
+
+`auto` 源语言一律走 `detect_lang()`：它按脚本判出受支持的短码（都在 `NLLB_CODES` 里），
+日/韩/俄/泰/阿/印地语不会被再当成中文或英文塞进翻译器。判定不了的（纯数字、标点、
+未知脚本）落到 `en`。
 
 翻译器额外暴露（非 ARCH 契约，方便 UI/测试）：`stats`（调用数/片段数/缓存命中/批次数）、
 `clear_cache()`、`models_present`、可调属性 `max_chunk_tokens`、`max_decoding_length`、

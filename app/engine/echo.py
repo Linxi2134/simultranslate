@@ -56,19 +56,23 @@ def _norm(text: str) -> str:
 
 
 def _looks_translated(text: str, target: str) -> bool:
-    """粗判译文是否真的变成目标语言（防止接口原样返回转写）。"""
+    """粗判译文是否真的变成目标语言（防止接口原样返回转写）。
+
+    比例只在字母之间算（标点、数字不计），且 1 个目标文字就算通过，
+    否则 "好。"、"3月"、"OK" 这类短译文会被误判为未翻译。
+    """
     if not text:
         return False
-    n = len(text)
+    n = max(1, sum(1 for ch in text if ch.isalpha()))
     if target in ("zh", "ja"):
         cjk = sum(1 for ch in text if "\u3400" <= ch <= "\u9fff" or "\u3040" <= ch <= "\u30ff")
-        return cjk >= max(2, int(n * 0.1))
+        return cjk >= max(1, int(n * 0.1))
     if target == "ko":
-        return sum(1 for ch in text if "\uac00" <= ch <= "\ud7af") >= max(2, int(n * 0.1))
+        return sum(1 for ch in text if "\uac00" <= ch <= "\ud7af") >= max(1, int(n * 0.1))
     if target == "ar":
-        return sum(1 for ch in text if "\u0600" <= ch <= "\u06ff") >= max(2, int(n * 0.1))
+        return sum(1 for ch in text if "\u0600" <= ch <= "\u06ff") >= max(1, int(n * 0.1))
     latin = sum(1 for ch in text if "a" <= ch.lower() <= "z")
-    return latin >= max(2, int(n * 0.2))
+    return latin >= max(1, int(n * 0.2))
 
 
 class EchoError(RuntimeError):
@@ -109,7 +113,18 @@ def audio_to_wav(samples: np.ndarray, sample_rate: int = 16000) -> bytes:
 
 
 def decode_wav(data: bytes) -> tuple[np.ndarray, int]:
-    """WAV 字节 -> (float32 单声道, 采样率)。"""
+    """WAV 字节 -> (float32 单声道, 采样率)。
+
+    优先用 soundfile（24/32bit PCM、浮点 WAV 都能读）；导入不了时退回标准库
+    ``wave``（只支持 8/16bit PCM）。
+    """
+    try:
+        import soundfile as sf
+    except Exception:  # noqa: BLE001 - 没装 soundfile / 缺原生库时走 wave
+        sf = None
+    if sf is not None:
+        arr, sr = sf.read(io.BytesIO(data), dtype="float32", always_2d=True)
+        return arr.mean(axis=1), int(sr)
     with wave.open(io.BytesIO(data), "rb") as wf:
         sr = wf.getframerate()
         ch = wf.getnchannels()

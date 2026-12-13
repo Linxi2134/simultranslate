@@ -159,9 +159,12 @@ def _download_multipart(
     on_progress: Callable[[int, int, str], None],
     cancelled: Callable[[], bool],
 ) -> None:
-    """多线分段下载：每个连接写自己的 part 文件，最后按序合并。"""
+    """多线分段下载：每个连接写自己的 part 文件，最后按序合并。
+
+    分块布局（``总大小:线程数``）记在 ``.parts/layout.txt`` 里；续传时线程数或
+    远端大小变了就整目录清掉重下，否则新旧两种布局的分块会混在一起。
+    """
     parts_dir = dst.with_suffix(dst.suffix + ".parts")
-    parts_dir.mkdir(parents=True, exist_ok=True)
     workers = max(1, min(workers, max(1, total // (4 * 1024 * 1024))))
     chunk = (total + workers - 1) // workers
     ranges: list[tuple[int, int, int]] = []
@@ -173,6 +176,18 @@ def _download_multipart(
     if len(ranges) <= 1:
         _download_once(url, dst, total, on_progress, cancelled)
         return
+
+    layout_file = parts_dir / "layout.txt"
+    layout = f"{total}:{workers}"
+    try:
+        stale = layout_file.read_text(encoding="ascii").strip() != layout
+    except (OSError, UnicodeDecodeError):
+        stale = True
+    if stale:
+        # 没有布局记录（旧版本或首次下载）或布局变了：残留分块一律作废
+        shutil.rmtree(parts_dir, ignore_errors=True)
+        parts_dir.mkdir(parents=True, exist_ok=True)
+        layout_file.write_text(layout, encoding="ascii")
 
     lock = threading.Lock()
     abort = threading.Event()
@@ -279,6 +294,10 @@ def _download_once(
 ) -> None:
     part = dst.with_suffix(dst.suffix + ".part")
     have = part.stat().st_size if part.exists() else 0
+    if expect is not None and have > expect:
+        # 残留 .part 比目标文件还大（远端文件变小/换了版本）：续传只会拼出错误内容，
+        # 从头下载（have 归零后按 "wb" 打开会自动截断）
+        have = 0
     if expect is not None and have >= expect:
         part.replace(dst)
         return
@@ -443,14 +462,25 @@ def _dir_size(path: Path) -> int:
 
 
 def clean_partials(models_dir: Path) -> int:
-    """删除残留的 .part 文件，返回释放的字节数。"""
+    """删除未完成的下载残留，返回释放的字节数。
+
+    包括 ``*.part`` 断点文件、``*.parts`` 多线分块目录和 ``*.merging`` 合并临时文件。
+    """
     freed = 0
-    for p in models_dir.rglob("*.part"):
+    for p in list(models_dir.rglob("*.part")) + list(models_dir.rglob("*.merging")):
         try:
             freed += p.stat().st_size
             p.unlink()
         except OSError:
             pass
+    for p in list(models_dir.rglob("*.parts")):
+        if not p.is_dir():
+            continue
+        try:
+            freed += _dir_size(p)
+        except OSError:
+            pass
+        shutil.rmtree(p, ignore_errors=True)
     return freed
 
 

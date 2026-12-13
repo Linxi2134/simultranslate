@@ -9,11 +9,16 @@
 截图保存到 ``docs/shots/``：main.png / subtitle.png / screen_panel.png /
 desktop.png（真实桌面全屏，仅非 offscreen）/ screen_page.png / settings_page.png。
 返回码 0 表示全部 UI 构造与截图成功。
+
+加 ``--docs``（需配合 ``--theme light`` 或 ``--theme dark``）改为生成 README 用的
+``docs/img`` 截图：设备名、显卡型号和带用户名的路径会换成通用写法，不抓真实桌面；
+浅色写全套（含「模型与存储」卡片的 model_status.png 裁图），深色只写 theme_dark.png。
 """
 from __future__ import annotations
 
 import argparse
 import os
+import shutil
 import sys
 import time
 import traceback
@@ -53,19 +58,35 @@ def _parse_args() -> argparse.Namespace:
         choices=["system", "light", "dark"],
         help="截图使用的主题",
     )
-    return ap.parse_args()
+    ap.add_argument(
+        "--docs",
+        action="store_true",
+        help="生成 README 用的 docs/img 截图（必须配合 --theme light|dark）："
+        "隐去设备名、显卡型号和带用户名的路径，不抓真实桌面；"
+        "浅色写全套，深色只写 theme_dark.png",
+    )
+    args = ap.parse_args()
+    if args.docs and args.theme not in ("light", "dark"):
+        ap.error("--docs 必须同时指定 --theme light 或 --theme dark")
+    return args
 
 
 ARGS = _parse_args()
 if ARGS.offscreen:
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
-from PySide6.QtCore import QObject, QTimer, Signal  # noqa: E402
+from PySide6.QtCore import QObject, QRect, QTimer, Signal  # noqa: E402
 from PySide6.QtGui import QGuiApplication  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from app.config import AppSettings, model_status  # noqa: E402
-from app.models import LiveConfig, ScreenConfig, ScreenRegion, TranslatedLine  # noqa: E402
+from app.models import (  # noqa: E402
+    AudioDeviceInfo,
+    LiveConfig,
+    ScreenConfig,
+    ScreenRegion,
+    TranslatedLine,
+)
 from app.ui import theme  # noqa: E402
 from app.ui.hotkeys import DEFAULT_MAPPING, Hotkeys, parse_hotkey  # noqa: E402
 from app.ui.main_window import MainWindow  # noqa: E402
@@ -183,6 +204,99 @@ def capture(widget, path: Path) -> bool:
     return bool(pix.save(str(path)))
 
 
+def capture_crop(
+    window, widget, path: Path, margin: int = 12, within=None
+) -> bool:
+    """截取 ``window`` 里 ``widget`` 的矩形（四周留 ``margin`` 像素），1:1 不缩放。
+
+    ``within`` 给出一个容器（如滚动区的 viewport）：裁剪区域必须完整落在它里面，
+    否则说明控件被滚动区裁掉了一部分，直接报错而不是存一张缺角的图。
+    """
+    window.repaint()
+    app = QApplication.instance()
+    if app is not None:
+        app.processEvents()
+    pix = window.grab()
+    if pix.isNull():
+        raise RuntimeError(f"截图失败（pixmap 为空）：{path.name}")
+    tl = widget.mapTo(window, widget.rect().topLeft())
+    rect = QRect(
+        tl.x() - margin,
+        tl.y() - margin,
+        widget.width() + 2 * margin,
+        widget.height() + 2 * margin,
+    )
+    if not window.rect().contains(rect):
+        raise RuntimeError(f"裁剪区域超出窗口：{path.name}")
+    if within is not None:
+        wt = within.mapTo(window, within.rect().topLeft())
+        if not QRect(wt, within.size()).contains(rect):
+            raise RuntimeError(f"控件没有完整显示在容器里：{path.name}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return bool(pix.copy(rect).save(str(path)))
+
+
+# --docs 用的通用文案：README 截图不能带出截图机器的设备名、显卡型号和用户名
+DEMO_DEVICES = [
+    AudioDeviceInfo(
+        id="demo-loopback", name="扬声器（示例设备）", is_loopback=True, is_default=True
+    ),
+    AudioDeviceInfo(
+        id="demo-mic", name="麦克风（示例设备）", is_loopback=False, is_default=True
+    ),
+]
+DEMO_MODELS_PATH = "%LOCALAPPDATA%\\SimulTranslate\\models"
+DEMO_GPU_TEXT = "GPU：DirectML 可用（OCR 加速）"
+
+#: --docs 浅色：shots 里的文件名 -> docs/img 里要写的文件名（README 多处引用同一张图）
+DOCS_LIGHT = {
+    "main.png": ("main.png", "theme_light.png", "live_speech.png"),
+    "subtitle.png": ("subtitle.png", "live_translate.png"),
+    "screen_page.png": ("screen_page.png", "screen_translate.png"),
+    "models_page.png": ("models_page.png",),
+    "screen_panel.png": ("screen_panel.png",),
+    "update_banner.png": ("update_banner.png",),
+    "settings_bottom.png": ("settings_update.png",),
+    "model_status.png": ("model_status.png",),
+}
+#: --docs 深色：只换主题对比图
+DOCS_DARK = {"main.png": ("theme_dark.png",)}
+
+
+def _sanitize_for_docs(win: MainWindow) -> None:
+    """把界面上的本机信息换成通用文案（只在 --docs 时调用）。"""
+    # 替换实例方法而不是只填一次：之后任何一次重新枚举都只会拿到示例设备
+    win._load_devices = lambda: list(DEMO_DEVICES)  # type: ignore[method-assign]
+    win._fill_devices()
+    win.model_dir_label.setText(DEMO_MODELS_PATH)
+    win.model_path_label.setText(DEMO_MODELS_PATH)
+    win.gpu_label.setText(DEMO_GPU_TEXT)
+
+
+def _check_docs_privacy(win: MainWindow) -> None:
+    """--docs 截图前的最后一道检查：路径、设备名、显卡型号都必须是通用文案。"""
+    home = str(Path.home()).lower()
+    for text in (win.model_dir_label.text(), win.model_path_label.text()):
+        if home in text.lower() or "\\users\\" in text.lower():
+            raise RuntimeError(f"截图里会带出本机路径：{text}")
+    if win.gpu_label.text() != DEMO_GPU_TEXT:
+        raise RuntimeError(f"截图里会带出显卡型号：{win.gpu_label.text()}")
+    allowed = {dev.label() for dev in DEMO_DEVICES}
+    for i in range(win.cb_device.count()):
+        if win.cb_device.itemText(i) not in allowed:
+            raise RuntimeError(f"截图里会带出真实设备名：{win.cb_device.itemText(i)}")
+
+
+def _publish_docs(shots_dir: Path) -> None:
+    """把 --shots 里的截图按 README 的引用关系复制进 docs/img。"""
+    docs_dir = ROOT / "docs" / "img"
+    table = DOCS_LIGHT if ARGS.theme == "light" else DOCS_DARK
+    for src, names in table.items():
+        for name in names:
+            shutil.copyfile(shots_dir / src, docs_dir / name)
+            print(f"[文档] docs/img/{name}  <- {src}")
+
+
 def main() -> int:
     shots_dir = Path(ARGS.shots)
     shots_dir.mkdir(parents=True, exist_ok=True)
@@ -212,6 +326,9 @@ def main() -> int:
 
     win.show()
     app.processEvents()
+
+    if ARGS.docs:
+        _sanitize_for_docs(win)
 
     # ---- 全局热键：注册 + 日志（失败不崩溃；--no-hotkeys 可跳过） ----
     hk = Hotkeys()
@@ -265,6 +382,9 @@ def main() -> int:
     def do_captures() -> None:
         shots: list[tuple[str, Path]] = []
         try:
+            if ARGS.docs:
+                _check_docs_privacy(win)
+
             # 1) 主窗口（同传页）
             win._switch_page(0)
             app.processEvents()
@@ -330,6 +450,15 @@ def main() -> int:
                 app.processEvents()
                 shots.append(("settings_bottom.png", shots_dir / "settings_bottom.png"))
                 capture(win, shots_dir / "settings_bottom.png")
+                if ARGS.docs and ARGS.theme == "light":
+                    # 「模型与存储」整卡：README 的「本地模型准备状态」用
+                    shots.append(("model_status.png", shots_dir / "model_status.png"))
+                    capture_crop(
+                        win,
+                        win._model_labels["asr"].parent(),
+                        shots_dir / "model_status.png",
+                        within=area.viewport(),
+                    )
                 bar.setValue(0)
 
             # 5b2) 更新提示条
@@ -352,8 +481,8 @@ def main() -> int:
             win._btn_log.setChecked(False)
             app.processEvents()
 
-            # 6) 真实桌面全屏（证明置顶覆盖；offscreen 跳过）
-            if not ARGS.offscreen:
+            # 6) 真实桌面全屏（证明置顶覆盖；offscreen / --docs 跳过）
+            if not ARGS.offscreen and not ARGS.docs:
                 win._switch_page(0)
                 win.raise_()
                 win.activateWindow()
@@ -372,6 +501,8 @@ def main() -> int:
                 if size <= 0:
                     raise RuntimeError(f"截图为空：{name}")
                 print(f"[截图] {name:<16} {path}  ({size / 1024:.1f} KB)")
+            if ARGS.docs:
+                _publish_docs(shots_dir)
         except Exception as exc:  # noqa: BLE001
             fail("截图", exc)
 

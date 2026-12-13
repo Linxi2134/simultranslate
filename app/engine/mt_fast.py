@@ -93,7 +93,12 @@ class FastTranslator:
         self.models_dir = root
         self.threads = max(1, int(threads))
         self.beam_size = max(1, int(beam_size))
-        self._dirs: dict[tuple[str, str], _Direction] = {}
+        # 两个方向一次建好：_dirs 之后不再增删，is_ready / models_present 遍历时
+        # 不会被另一个线程的 _get() 改出 "dictionary changed size during iteration"
+        self._dirs: dict[tuple[str, str], _Direction] = {
+            pair: _Direction(root / dirname, self.threads, self.beam_size)
+            for pair, dirname in MODEL_DIRS.items()
+        }
         self._lock = threading.RLock()
         self._cache: OrderedDict[tuple[str, str, str], str] = OrderedDict()
         self._cache_cap = 1024
@@ -218,11 +223,7 @@ class FastTranslator:
 
     # ---------------------------------------------------------------- 内部
     def _get(self, pair: tuple[str, str]) -> _Direction:
-        d = self._dirs.get(pair)
-        if d is None:
-            d = _Direction(self.models_dir / MODEL_DIRS[pair], self.threads, self.beam_size)
-            self._dirs[pair] = d
-        return d
+        return self._dirs[pair]
 
     @staticmethod
     def _postprocess(text: str, tgt_lang: str) -> str:
