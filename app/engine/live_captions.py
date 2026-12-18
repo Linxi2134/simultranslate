@@ -37,7 +37,9 @@ __all__ = [
     "LiveCaptionsReader",
     "LiveCaptionsStream",
     "live_captions_available",
+    "parse_ready_language",
     "split_sentences",
+    "wlc_language_matches",
 ]
 
 _EXE_PATH = r"C:\Windows\System32\LiveCaptions.exe"
@@ -69,6 +71,53 @@ def live_captions_available() -> bool:
         return importlib.util.find_spec("uiautomation") is not None
     except Exception:  # noqa: BLE001 - 探测永远不抛
         return False
+
+
+#: WLC「就绪」提示里解析出的语言名（本地化显示名）→ 是否与应用源语言一致时用的关键字。
+#: Windows 实时字幕界面按 Windows 显示语言本地化，所以中英文 UI 的关键字都要认。
+_WLC_SOURCE_HINTS: dict[str, tuple[str, ...]] = {
+    "en": ("英语", "English"),
+    "zh": ("中文", "Chinese"),
+    "yue": ("中文", "Chinese"),
+    "ja": ("日语", "Japanese", "日本語"),
+    "ko": ("朝鲜语", "韩语", "Korean", "한국어"),
+    "fr": ("法语", "French", "Français"),
+    "de": ("德语", "German", "Deutsch"),
+    "it": ("意大利语", "Italian", "Italiano"),
+}
+
+_READY_LANG_RES = (
+    re.compile(r"在\s*(.+?)\s*中显示实时字幕"),
+    re.compile(r"caption(?:s)?\s+in\s+(.+?)(?:[.。]|$)", re.IGNORECASE),
+)
+
+
+def parse_ready_language(text: str) -> str:
+    """从句末的「ReadyToCaptionTextBlock」文案解析实时字幕当前语言显示名（解析不了返回 ""）。
+
+    中文界面：``已准备好在 英语(美国) 中显示实时字幕`` → ``英语(美国)``；
+    英文界面：``Ready to caption in English (United States)`` → ``English (United States)``。
+    """
+    s = str(text or "").strip()
+    for rx in _READY_LANG_RES:
+        m = rx.search(s)
+        if m:
+            name = m.group(1).strip().strip("：: ")
+            if name:
+                return name
+    return ""
+
+
+def wlc_language_matches(language_name: str, source: str) -> bool:
+    """实时字幕当前语言名与应用的源语言短码是否一致（语言名未知或源为 auto 时不做判断 → True）。"""
+    src = str(source or "").strip().lower()
+    name = str(language_name or "").strip().casefold()
+    if not name or not src or src == "auto":
+        return True
+    hints = _WLC_SOURCE_HINTS.get(src)
+    if not hints:
+        return False
+    return any(h.casefold() in name for h in hints)
 
 
 # ============================================================================
@@ -123,6 +172,8 @@ class LiveCaptionsReader:
         self._was_visible = False
         self._orig_ex = 0
         self._opened_by_us = False
+        #: 启动时从「已准备好…」/「更改语言」里看到的实时字幕当前语言（本地化显示名，可能 ""）
+        self.language_name = ""
 
     @property
     def started(self) -> bool:
@@ -187,6 +238,17 @@ class LiveCaptionsReader:
         except Exception as exc:  # noqa: BLE001
             raise LiveCaptionsError(f"无法获取 Windows 实时字幕窗口：{exc}") from exc
 
+        # 实时字幕首次启动 / 用户点过「更改语言」后会停在语言选择页（ContinueButton），
+        # 不点「继续」它不会开始识别（v1.12.0 的「好像没用」根因）。这里自动处理引导页；
+        # 若停在下语言文件/设置页，不擅自下载，抛可操作的错误由 auto 回退或显式模式报错。
+        self.language_name = ""
+        try:
+            self._ensure_captions_ready()
+        except LiveCaptionsError:
+            raise
+        except Exception:  # noqa: BLE001 - 引导页处理失败不能阻止启动
+            pass
+
         baseline = self._read_no_raise()
         self._hide_window()
         self._started = True
@@ -205,17 +267,17 @@ class LiveCaptionsReader:
         return None
 
     # ---------------------------------------------------------------- 读取
-    def _find_caption(self):
-        """在窗口树里按 AutomationId 找 CaptionsTextBlock（不阻塞等待）。"""
+    def _find_aid(self, aid: str):
+        """在实时字幕窗口树里按 AutomationId 找控件（不阻塞等待）。"""
         win = self._win
         if win is None:
             return None
         try:
             stack: list[tuple[object, int]] = [(win, 0)]
             seen = 0
-            while stack and seen < 120:
+            while stack and seen < 160:
                 node, depth = stack.pop()
-                if depth > 6:
+                if depth > 7:
                     continue
                 try:
                     children = node.GetChildren()
@@ -224,7 +286,7 @@ class LiveCaptionsReader:
                 for child in children:
                     seen += 1
                     try:
-                        if child.AutomationId == _CAPTION_AID:
+                        if child.AutomationId == aid:
                             return child
                     except Exception:  # noqa: BLE001
                         pass
@@ -232,6 +294,76 @@ class LiveCaptionsReader:
         except Exception:  # noqa: BLE001
             return None
         return None
+
+    def _ensure_captions_ready(self) -> None:
+        """处理实时字幕启动时的引导页（语言选择 → 继续；下载语言 → 明确报错）。
+
+        - 语言选择页（``SelectionReadyToCaptionTextBlock`` + ``SpeechModelDropDown`` +
+          ``ContinueButton``）：用实时字幕当前选中的语言点「继续」。
+        - 下载/设置语言页（``DownloadButton``/``CancelInstallButton``/
+          ``SettingUpLiveCaptionsTextBlock``/``DownloadProgressText`` 等）：不擅自下载，
+          抛 :class:`LiveCaptionsError`，提示用户去实时字幕里完成语言设置。
+        - 就绪页（``ReadyToCaptionTextBlock``）：解析并记录当前语言显示名。
+        """
+        prompt_aids = (
+            "DownloadButton",
+            "CancelInstallButton",
+            "SettingUpLiveCaptionsTextBlock",
+            "DownloadProgressText",
+            "DownloadDeferredTextBlock",
+            "ExitDownloadDeferredButton",
+        )
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            for aid in prompt_aids:
+                if self._find_aid(aid) is not None:
+                    raise LiveCaptionsError(
+                        "Windows 实时字幕正在等待下载/设置语言文件：请先按 Win+Ctrl+L 打开实时字幕，"
+                        "在「设置 → 更改语言」里选好语言并等待下载完成，再开始同传；"
+                        "也可以把「语音识别」改选「本地流式 ASR」"
+                    )
+            cont = self._find_aid("ContinueButton")
+            if cont is not None:
+                try:
+                    pattern = cont.GetInvokePattern()
+                    if pattern is not None:
+                        pattern.Invoke()
+                except Exception:  # noqa: BLE001 - 元素正在切页
+                    pass
+                time.sleep(0.45)
+                continue
+            ready = self._find_aid("ReadyToCaptionTextBlock")
+            if ready is not None:
+                # 选了未安装的语言时，点「继续」后会先短暂显示 Ready，再切到下载语言页——
+                # 所以 Ready 必须稳定存在一会儿、且没有下载/继续按钮，才能认为真的就绪。
+                time.sleep(0.75)
+                for aid in prompt_aids:
+                    if self._find_aid(aid) is not None:
+                        raise LiveCaptionsError(
+                            "Windows 实时字幕正在等待下载/设置语言文件：请先按 Win+Ctrl+L 打开实时字幕，"
+                            "在「设置 → 更改语言」里选好语言并等待下载完成，再开始同传；"
+                            "也可以把「语音识别」改选「本地流式 ASR」"
+                        )
+                if self._find_aid("ContinueButton") is not None:
+                    continue
+                ready2 = self._find_aid("ReadyToCaptionTextBlock")
+                if ready2 is not None:
+                    try:
+                        self.language_name = parse_ready_language(ready2.Name)
+                    except Exception:  # noqa: BLE001
+                        self.language_name = ""
+                    return
+                continue
+            cap = self._find_aid(_CAPTION_AID)
+            if cap is not None:
+                # CaptionsTextBlock 已出现（哪怕暂时为空）说明实时字幕已进入聆听状态，
+                # 不在引导页；不要干等 5s 超时。
+                return
+            time.sleep(0.15)
+
+    def _find_caption(self):
+        """在窗口树里按 AutomationId 找 CaptionsTextBlock（不阻塞等待）。"""
+        return self._find_aid(_CAPTION_AID)
 
     def _read_no_raise(self) -> str:
         try:
@@ -306,6 +438,7 @@ class LiveCaptionsReader:
         self._caption = None
         self._hwnd = 0
         self._auto = None
+        self.language_name = ""
 
 
 # ============================================================================

@@ -4,6 +4,40 @@
 每次推送递增版本号（修复 → 修订号，新功能 → 次版本号，不兼容变更 → 主版本号）；
 版本号以 `app/config.py` 中的 `VERSION` 为准，发布时与 Git 标签 `vX.Y.Z` 保持一致。
 
+## [1.12.1] - 2026-12-19
+
+### 修复：Windows 实时字幕停在引导页导致不出字；启动动画完整展示
+
+v1.12.0 实际使用反馈：「开启动画不完整」「实时字幕好像没用」。排查定位并修复：
+
+- **实时字幕「没用」的根因是引导页**：Windows 实时字幕启动后或点过「设置 → 更改语言」后会停在
+  `SelectionReadyToCaptionTextBlock` + `SpeechModelDropDown` + `ContinueButton`（「继续」）的语言选择页，
+  不点「继续」就不会开始识别（v1.12.0 只是把它最小化隐藏并读空的 `CaptionsTextBlock`，所以 8 秒后提示
+  「没有收到 Windows 实时字幕文字」）。`LiveCaptionsReader.start()` 现在会自动处理引导页：
+  - 发现 `ContinueButton`：用实时字幕**当前选中**的语言点「继续」，等它进入 Ready/出字幕状态；
+  - 发现 `DownloadButton` / `DownloadProgressText` / `SettingUpLiveCaptionsTextBlock` /
+    `CancelInstallButton` 等下载/设置语言页：**不擅自下载**，抛可操作的 `LiveCaptionsError`
+    （提示 Win+Ctrl+L → 设置 → 更改语言 → 等待下载；或改选本地流式 ASR）。`auto` 模式下等同启动失败，
+    自动回退本地流式 ASR；显式 `live_captions` 直接报错。
+  - 就绪页 `ReadyToCaptionTextBlock` 解析并记录当前语言显示名（如「英语(美国)」/「English (United States)」）。
+- **语言不一致不再静默**：新增 `wlc_language_matches()` / `parse_ready_language()`。`LivePipeline` 启动后若
+  实时字幕当前语言与源语言不一致，立即发状态
+  `Windows 实时字幕当前语言为「英语(美国)」，请确认它与源语言一致（实时字幕设置 → 更改语言）`；
+  8 秒无文字提示也带上当前语言名（`没有收到 Windows 实时字幕文字（当前实时字幕语言：…）`）。
+  即使引导页已点「继续」，如本机只装了英语识别语言包而源语言是日语，也会明确说明原因。
+- **启动动画完整**：`app/ui/splash.py` 新增 `SPLASH_MIN_SHOW_S = 1.7`；`app/main.py` 在显示主窗口前用
+  `processEvents` 等够一个滑动条往返周期（1.7 s），Splash 至少完整播一轮再淡出；此前主窗口可能提前盖住
+  淡出中的 Splash。用户手动关闭 Splash 则立即结束等待；失败不影响启动。
+- **测试**：`tests.test_live_captions` 新增 7 项（假 UIA 树：Ready 语言解析、Continue 自动点击后读取语言、
+  下载/设置页报错含 Win+Ctrl+L、无提示不抛、`parse_ready_language` 中英文、`wlc_language_matches` 中英日韩/不支持语种/auto）；
+  `tests.test_live_captions_pipeline` 新增 1 项（英语实时字幕 + 日语源语言 → 立刻提示当前语言，无文字提示带语言名）；
+  i18n 510 → 511 条 + 2 条动态模板（当前语言提示、带语言的无文字提示、下载错误）。CI 仍为纯 numpy。
+
+> 本机提示：Windows 语音识别当前只装了英语(美国)与简体中文(中国大陆)（注册表 `Speech_OneCore` 识别引擎），
+> **日语未安装**。要用日语实时字幕：Win+Ctrl+L → 设置 → 更改语言 → 日语(日本) → 「是，继续」下载语言文件，
+> 等下载完成；不想下载/源语言不受实时字幕支持时，把「语音识别」改选「本地流式 ASR」。
+> 设好语言后，启动同传会自动点「继续」进入识别；语言不一致时主窗口状态会直接写出实际语言。
+
 ## [1.12.0] - 2026-12-19
 
 ### 语音识别大改：默认用 Windows 11 实时字幕（参考 LiveCaptions-Translator）

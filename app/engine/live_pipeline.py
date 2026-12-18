@@ -19,6 +19,7 @@ from app.engine.live_captions import (
     LiveCaptionsReader,
     LiveCaptionsStream,
     live_captions_available,
+    wlc_language_matches,
 )
 from app.models import LiveConfig
 
@@ -97,6 +98,14 @@ WLC_FALLBACK_STATUS = "Windows 实时字幕不可用，回退本地流式 ASR：
 WLC_TTS_IGNORED_STATUS = "Windows 实时字幕模式不采集音频，语音朗读不生效"
 WLC_S2TT_IGNORED_STATUS = "Windows 实时字幕模式不采集音频，B站语音直译不生效"
 WLC_S2ST_IGNORED_STATUS = "Windows 实时字幕模式不采集音频，语音译语音不生效"
+WLC_LANGUAGE_MISMATCH_STATUS = (
+    "Windows 实时字幕当前语言为「{language}」，请确认它与源语言一致"
+    "（实时字幕设置 → 更改语言）"
+)
+WLC_NO_TEXT_HINT_LANG_STATUS = (
+    "没有收到 Windows 实时字幕文字（当前实时字幕语言：{language}）："
+    "请确认它与源语言一致（实时字幕设置 → 更改语言）、正在播放音频，且已启用实时字幕"
+)
 
 
 def _rms_amplitude(block) -> float:
@@ -1038,7 +1047,14 @@ class LivePipeline:
                 return
             if self._stop.is_set():
                 return
-            self._read_live_captions_loop(reader, baseline if isinstance(baseline, str) else "")
+            language = str(getattr(reader, "language_name", "") or "")
+            if language and not wlc_language_matches(language, getattr(self.cfg, "src_lang", "auto")):
+                # 实时字幕语言与源语言不一致时不会/很难识别出文字：直接给出当前实际语言，
+                # 别让用户只看到 8s 后的「没有收到文字」。
+                self.events.status(WLC_LANGUAGE_MISMATCH_STATUS.format(language=language))
+            self._read_live_captions_loop(
+                reader, baseline if isinstance(baseline, str) else "", language
+            )
         finally:
             # reader.stop 只用 Win32 ctypes（不访问 UIA），可在识别线程收尾；
             # stop() 里 join 之后也会再调一次（幂等），保证窗口恢复。
@@ -1047,7 +1063,7 @@ class LivePipeline:
             except Exception:  # noqa: BLE001 - 恢复窗口失败不能掩盖识别异常
                 pass
 
-    def _read_live_captions_loop(self, reader, baseline: str) -> None:
+    def _read_live_captions_loop(self, reader, baseline: str, language: str = "") -> None:
         """轮询实时字幕滚动全文 → LiveCaptionsStream 断句 → partial/final → 提交/翻译。"""
         stream = LiveCaptionsStream(
             stable_s=float(getattr(self, "WLC_STABLE_S", WLC_STABLE_S)),
@@ -1090,7 +1106,10 @@ class LivePipeline:
                     saw_text = True
                 if not hint_done and not saw_text and now - started_at >= hint_s:
                     hint_done = True
-                    self.events.status(WLC_NO_TEXT_HINT_STATUS)
+                    if language:
+                        self.events.status(WLC_NO_TEXT_HINT_LANG_STATUS.format(language=language))
+                    else:
+                        self.events.status(WLC_NO_TEXT_HINT_STATUS)
                 last_full = full
                 events = stream.update(full, now)
                 if events:

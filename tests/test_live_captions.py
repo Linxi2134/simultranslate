@@ -25,7 +25,9 @@ from app.engine.live_captions import (  # noqa: E402
     LiveCaptionsReader,
     LiveCaptionsStream,
     live_captions_available,
+    parse_ready_language,
     split_sentences,
+    wlc_language_matches,
 )
 
 FIXTURE = Path(__file__).with_name("data") / "wlc_demo_snapshots.json"
@@ -305,6 +307,104 @@ class TestReaderBasics(unittest.TestCase):
         finally:
             reader.stop(restore=True)
         self.assertFalse(reader.started)
+
+
+class _FakeInvoke:
+    def __init__(self, callback):
+        self.callback = callback
+        self.calls = 0
+
+    def Invoke(self) -> bool:  # noqa: N802 - uiautomation 的 PascalCase 接口
+        self.calls += 1
+        self.callback()
+        return True
+
+
+class _FakeControl:
+    """最小 UIA 控件树节点：只实现 reader 引导页处理用到的 GetChildren/AutomationId/Name。"""
+
+    def __init__(self, aid="", name="", children=None, on_invoke=None):
+        self.AutomationId = aid
+        self.Name = name
+        self._children = list(children or [])
+        self._invoke = _FakeInvoke(on_invoke) if on_invoke is not None else None
+
+    def GetChildren(self):  # noqa: N802
+        return list(self._children)
+
+    def GetInvokePattern(self):  # noqa: N802
+        return self._invoke
+
+
+class TestReaderStartupPrompts(unittest.TestCase):
+    """v1.12.1：实时字幕启动引导页处理（v1.12.0 遇到 ContinueButton 页会一直不出字）。"""
+
+    def _reader_with_tree(self, root) -> LiveCaptionsReader:
+        reader = LiveCaptionsReader()
+        reader._win = root  # noqa: SLF001 - 单元测试注入假 UIA 树
+        return reader
+
+    def test_ready_page_parses_language(self) -> None:
+        root = _FakeControl(
+            children=[_FakeControl("ReadyToCaptionTextBlock", "已准备好在 英语(美国) 中显示实时字幕")]
+        )
+        reader = self._reader_with_tree(root)
+        reader._ensure_captions_ready()  # noqa: SLF001
+        self.assertEqual(reader.language_name, "英语(美国)")
+
+    def test_continue_button_is_clicked_then_ready(self) -> None:
+        root = _FakeControl()
+        ready = _FakeControl("ReadyToCaptionTextBlock", "已准备好在 简体中文(中国大陆) 中显示实时字幕")
+
+        def click() -> None:
+            root._children = [ready]  # noqa: SLF001
+
+        cont = _FakeControl("ContinueButton", "继续", on_invoke=click)
+        root._children = [cont]  # noqa: SLF001
+        reader = self._reader_with_tree(root)
+        reader._ensure_captions_ready()  # noqa: SLF001
+        self.assertEqual(cont._invoke.calls, 1)  # noqa: SLF001
+        self.assertEqual(reader.language_name, "简体中文(中国大陆)")
+
+    def test_download_or_setup_prompt_raises_actionable_error(self) -> None:
+        for aid, name in (
+            ("DownloadButton", "是，继续"),
+            ("CancelInstallButton", "取消"),
+            ("SettingUpLiveCaptionsTextBlock", "设置实时字幕"),
+            ("DownloadProgressText", "正在下载语言文件"),
+        ):
+            root = _FakeControl(children=[_FakeControl(aid, name)])
+            reader = self._reader_with_tree(root)
+            with self.assertRaises(LiveCaptionsError, msg=aid) as ctx:
+                reader._ensure_captions_ready()  # noqa: SLF001
+            self.assertIn("下载", str(ctx.exception))
+            self.assertIn("Win+Ctrl+L", str(ctx.exception))
+
+    def test_no_prompt_and_no_ready_returns_without_raising(self) -> None:
+        # CaptionsTextBlock 已出现（空）表示已在聆听状态：立即返回，不干等超时
+        reader = self._reader_with_tree(_FakeControl(children=[_FakeControl("CaptionsTextBlock", "")]))
+        reader._ensure_captions_ready()  # noqa: SLF001
+        self.assertEqual(reader.language_name, "")
+
+    def test_parse_ready_language_variants(self) -> None:
+        self.assertEqual(parse_ready_language("已准备好在 英语(美国) 中显示实时字幕"), "英语(美国)")
+        self.assertEqual(
+            parse_ready_language("Ready to caption in English (United States)"),
+            "English (United States)",
+        )
+        self.assertEqual(parse_ready_language(""), "")
+        self.assertEqual(parse_ready_language("随便一段文字"), "")
+
+    def test_language_matches(self) -> None:
+        self.assertTrue(wlc_language_matches("英语(美国)", "en"))
+        self.assertTrue(wlc_language_matches("简体中文(中国大陆)", "zh"))
+        self.assertTrue(wlc_language_matches("日语(日本)", "ja"))
+        self.assertTrue(wlc_language_matches("Korean (South Korea)", "ko"))
+        self.assertFalse(wlc_language_matches("英语(美国)", "ja"))
+        self.assertFalse(wlc_language_matches("英语(美国)", "zh"))
+        self.assertFalse(wlc_language_matches("英语(美国)", "es"))  # WLC 没有西语
+        self.assertTrue(wlc_language_matches("", "ja"))  # 语言未知时不误报
+        self.assertTrue(wlc_language_matches("英语(美国)", "auto"))  # 自动检测不做判断
 
 
 if __name__ == "__main__":

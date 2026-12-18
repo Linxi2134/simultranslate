@@ -191,6 +191,11 @@ EN_MESSAGES: dict[str, str] = {
     "Windows 实时字幕模式不采集音频，语音译语音不生效": (
         "Windows Live Captions mode does not capture audio; speech-to-speech is disabled"
     ),
+    "Windows 实时字幕正在等待下载/设置语言文件：请先按 Win+Ctrl+L 打开实时字幕，在「设置 → 更改语言」里选好语言并等待下载完成，再开始同传；也可以把「语音识别」改选「本地流式 ASR」": (
+        "Windows Live Captions is waiting for language files to download/be set up: press Win+Ctrl+L to open Live "
+        "Captions, choose a language in Settings → Change language, wait for the download to finish, then start "
+        "interpreting; or change Speech Recognition to Local streaming ASR"
+    ),
     "语音译文字": "Speech → Text",
     "本地流式：ASR + 本地翻译（默认，全离线）": "Local streaming: ASR + local translation (default, fully offline)",
     "B站 S2TT-2B：语音直译字幕（在线，快）": "Bilibili S2TT-2B: speech-to-text subtitles (online, fast)",
@@ -909,6 +914,27 @@ _DYNAMIC_RULES: list[tuple[re.Pattern[str], Any]] = [
     (
         re.compile(r"^Windows 实时字幕不可用，回退本地流式 ASR：(?P<reason>.+)$", re.S),
         lambda m: f"Windows Live Captions unavailable; falling back to local streaming ASR: {m.group('reason')}",
+    ),
+    (
+        re.compile(
+            r"^Windows 实时字幕当前语言为「(?P<language>.+)」，请确认它与源语言一致"
+            r"（实时字幕设置 → 更改语言）$"
+        ),
+        lambda m: (
+            f"Windows Live Captions is using {m.group('language')}; make sure it matches the Source language "
+            "(Live Captions settings → Change language)"
+        ),
+    ),
+    (
+        re.compile(
+            r"^没有收到 Windows 实时字幕文字（当前实时字幕语言：(?P<language>.+)）："
+            r"请确认它与源语言一致（实时字幕设置 → 更改语言）、正在播放音频，且已启用实时字幕$"
+        ),
+        lambda m: (
+            f"No text received from Windows Live Captions (current Live Captions language: {m.group('language')}): "
+            "make sure it matches the Source language (Live Captions settings → Change language), audio is playing, "
+            "and Live Captions is enabled"
+        ),
     ),
 ]
 

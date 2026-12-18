@@ -15,6 +15,7 @@ import logging
 import logging.handlers
 import os
 import sys
+import time
 import traceback
 
 from app.config import APP_NAME, APP_NAME_CN, LOG_DIR, VERSION, AppSettings, ensure_dirs, model_status
@@ -397,6 +398,7 @@ def main(argv: list[str] | None = None) -> int:
     # 在创建主窗口（读配置/建控件/导入引擎）之前先显示，窗口 shown 后淡出关闭。
     # --offscreen 不显示；任何失败都只记日志，不阻塞启动。
     splash = None
+    splash_shown_at = 0.0
     if not args.offscreen:
         try:
             # 先按用户保存的主题套一次，深色/国风用户第一帧看到的就是正确配色；
@@ -427,6 +429,7 @@ def main(argv: list[str] | None = None) -> int:
             splash.set_progress(None)
             splash.start()
             app.processEvents()
+            splash_shown_at = time.monotonic()
         except Exception:  # noqa: BLE001
             log.exception("启动画面创建失败，继续正常启动")
             splash = None
@@ -454,6 +457,21 @@ def main(argv: list[str] | None = None) -> int:
     if args.offscreen:
         QTimer.singleShot(2500, app.quit)
         return app.exec()
+
+    # 主窗口不要盖住/打断还没播完的启动动画：至少完整展示一个滑动周期再显示主窗口并淡出。
+    # 只在事件循环里等（processEvents + sleep），期间 Splash 的定时重绘继续走；用户手动关掉则直接结束。
+    if splash is not None and splash_shown_at > 0.0:
+        try:
+            from app.ui.splash import SPLASH_MIN_SHOW_S
+
+            while True:
+                remain = float(SPLASH_MIN_SHOW_S) - (time.monotonic() - splash_shown_at)
+                if remain <= 0 or not splash.isVisible():
+                    break
+                app.processEvents()
+                time.sleep(min(0.02, remain))
+        except Exception:  # noqa: BLE001 - 最短展示失败绝不能阻塞启动
+            log.exception("启动画面最短展示等待失败")
 
     obj.win.show()
     if splash is not None:

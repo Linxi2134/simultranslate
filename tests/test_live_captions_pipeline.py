@@ -71,7 +71,7 @@ class Events:
 
     def status(self, message) -> None:
         self.statuses.append(str(message))
-        if str(message) == LP.WLC_NO_TEXT_HINT_STATUS:
+        if "没有收到 Windows 实时字幕文字" in str(message):
             self.hint_evt.set()
 
     def error(self, message) -> None:
@@ -103,6 +103,7 @@ class FakeReader:
         self.baseline = baseline
         self.script = [(str(text), int(count)) for text, count in (script or [])]
         self.start_error = start_error
+        self.language_name = ""
         self.start_calls = 0
         self.read_count = 0
         self.stop_calls: list[bool] = []
@@ -479,6 +480,42 @@ class WlcPipelineTest(unittest.TestCase):
         hint = LP.WLC_NO_TEXT_HINT_STATUS
         for keyword in ("Windows 实时字幕", "源语言", "音频", "实时字幕"):
             self.assertIn(keyword, hint)
+
+    def test_language_mismatch_warns_and_hint_names_current_language(self) -> None:
+        """实时字幕是英语、源语言却是日语：启动后立刻提示实际语言；无文字提示也带语言名。"""
+        events = Events()
+        reader = FakeReader("Old sentence.", [("Old sentence.", 10_000)])
+        reader.language_name = "英语(美国)"
+        pipe = LivePipeline(
+            make_cfg(asr_engine="live_captions", src_lang="ja"),
+            events,
+            translator=FakeTranslator(),
+            captions=reader,
+        )
+        pipe.WLC_POLL_S = 0.01
+        pipe.WLC_NO_TEXT_HINT_S = 0.12
+        with mock.patch.object(LP, "live_captions_available", return_value=True), mock.patch.object(
+            model_cache, "get_asr", side_effect=AssertionError("WLC 不应加载本地 ASR")
+        ):
+            try:
+                pipe.start()
+                self.assertTrue(
+                    events.wait_for(
+                        lambda: any("当前语言为「英语(美国)」" in s for s in events.statuses)
+                    ),
+                    f"应提示实时字幕语言与源语言不一致: {events.statuses}",
+                )
+                self.assertTrue(events.hint_evt.wait(3.0), f"未发出带语言名的提示: {events.statuses}")
+                self.assertTrue(
+                    any(
+                        "当前实时字幕语言：英语(美国)" in s and "没有收到 Windows 实时字幕文字" in s
+                        for s in events.statuses
+                    ),
+                    events.statuses,
+                )
+            finally:
+                pipe.stop(timeout=2.0)
+        self.assertEqual(events.errors, [])
 
 
 # ------------------------------------------------------------------ asr_engine 选择 / 错误 / 回退

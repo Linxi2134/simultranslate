@@ -210,7 +210,7 @@ python -m venv .venv
 
 ### 直接运行 EXE（不需要 Python）
 
-1. 从 [Releases](https://github.com/Linxi2134/simultranslate/releases) 下载 `SimulTranslate-v1.12.0-win64.zip`（发布页附同名 `.sha256`，可自行校验），或下载 `SimulTranslate-v1.12.0-setup.exe` 安装程序
+1. 从 [Releases](https://github.com/Linxi2134/simultranslate/releases) 下载 `SimulTranslate-v1.12.1-win64.zip`（发布页附同名 `.sha256`，可自行校验），或下载 `SimulTranslate-v1.12.1-setup.exe` 安装程序
 2. 绿色包解压到任意目录，双击 `SimulTranslate.exe`；安装程序则按向导完成（默认装到 `%LOCALAPPDATA%\Programs\SimulTranslate`，可创建桌面快捷方式），开始菜单/桌面图标使用新图标
 3. 首次运行若没有模型，会自动提示；打开侧栏「模型」页点「下载全部缺失」即可（也可先运行 `下载模型.bat`，或执行 `tools\fetch_models.py --all`）
 
@@ -300,6 +300,8 @@ EXE 只打包程序与 OCR 模型，不包含 1.1GB 翻译/识别模型（模型
 - **本地流式 ASR**：原来的 sherpa-onnx（需 ASR 模型），按本页音源（系统声音 / 麦克风 / 窗口声音 / 音频文件）与静音暂停等设置工作；适合「只抓某个窗口」、音频文件、Win10 或不想用系统实时字幕的场景。
 
 > 实时字幕读的是滚动字幕全文（约 500~700 字），程序按句末标点切句、等约 1.2 秒确认标点不再被修订后才送去翻译（WLC 会晚到改标点/大小写）；没有标点的长停顿会先翻再只补新增部分。实时字幕不经过本进程的网络，Win11 内置识别在本机完成。
+
+> **首次/换语言**：Windows 实时字幕启动后若停在「选择语言 → 继续」页，程序会自动点「继续」；若停在下载/设置语言页，程序**不会擅自下载**，会报错提示你先按 `Win+Ctrl+L` → 设置 → 更改语言 → 选语言 → 「是，继续」并等下载完成（`自动` 模式此时回退本地 ASR）。实时字幕当前语言与「源语言」不一致时，状态会直接写出实际语言（如「Windows 实时字幕当前语言为『英语(美国)』」），8 秒无文字提示也会带上当前语言。语言包是否可用取决于 Windows 已安装的语音识别语言（本机当前有英语/简体中文，无日语）。
 
 #### 窗口声音（只抓某个软件的声音）
 
@@ -433,7 +435,7 @@ app/
   single_instance.py      单实例（QSharedMemory + QLocalServer）
   diagnostics.py          诊断信息收集与 zip 导出（路径脱敏）
   whats_new.py            「更新后显示更新日志」状态与 CHANGELOG 提取
-  i18n.py                 界面英文翻译（510 条 + 42 动态模板）、控件 walker、系统语言探测
+  i18n.py                 界面英文翻译（511 条 + 42 动态模板）、控件 walker、系统语言探测
   update.py               检查更新 / 下载校验 / 完整包与增量补丁安装
   update_patch.py         增量补丁清单解析校验、解压树校验、删除列表
   engine/

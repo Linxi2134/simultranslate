@@ -110,6 +110,9 @@ FRAME_INTERVAL_MS = 33
 SWEEP_PERIOD_S = 1.7
 #: 淡出时长（毫秒）；OutCubic 缓动，前快后缓
 FADE_DURATION_MS = 180
+#: 启动画面至少完整展示的时长（秒）：滑动条一个往返周期是 1.7s，
+#: 应用启动再快也让动画完整播完一轮再淡出（main.py 在显示主窗口前等够这个时长）。
+SPLASH_MIN_SHOW_S = 1.7
 #: 默认状态文字
 DEFAULT_STATUS = "正在启动…"
 DEFAULT_APP_NAME = "同传小译"
