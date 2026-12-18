@@ -34,6 +34,8 @@ from app.models import AudioDeviceInfo
 
 SAMPLE_RATE = AUDIO_SAMPLE_RATE  # 16000
 _QUEUE_BLOCKS = 64  # 最多缓冲 64 块（100ms/块 → 6.4s）
+_READ_ERROR_RETRIES = 3  # 连续读失败多少次才认定设备真的不可用
+_READ_RETRY_WAIT = 0.05  # 瞬时读错误后的重试间隔（秒）
 
 __all__ = [
     "SAMPLE_RATE",
@@ -414,13 +416,22 @@ class _DeviceSource(AudioSource):
             self.recorder_rate = rate
             need_resample = rate != SAMPLE_RATE
             with rec:
+                read_errors = 0
                 while not self._stop.is_set():
                     try:
                         data = rec.record(numframes=blocksize)
                     except Exception as exc:  # noqa: BLE001
                         if self._stop.is_set():
                             break
+                        read_errors += 1
+                        if read_errors <= _READ_ERROR_RETRIES:
+                            # 驱动抖动/设备切换造成的瞬时读错误：稍等重试，别直接中断整条同传
+                            self._stop.wait(_READ_RETRY_WAIT)
+                            continue
                         raise RuntimeError(f"录音失败({cand.name}): {exc}") from exc
+                    read_errors = 0
+                    if data is None:  # 个别后端异常时会返回 None：跳过，不写入空块
+                        continue
                     mono = to_mono(data)
                     if need_resample:
                         mono = resample_linear(mono, rate, SAMPLE_RATE)
@@ -560,7 +571,8 @@ def create_source(
         if not file_path:
             raise RuntimeError("file 音源需要提供 file_path")
         return WavFileSource(file_path, realtime=True, block_ms=block_ms)
-    device = find_device(device_id) if device_id else None
+    # 只按对应类型找设备；保存的 id 失效时传 None，让构造器回退默认设备
+    device = find_device(device_id, include_loopback=(kind != "mic")) if device_id else None
     if kind == "mic":
         return MicSource(device=device, block_ms=block_ms)
     if kind == "loopback":

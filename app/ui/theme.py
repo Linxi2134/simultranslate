@@ -442,6 +442,10 @@ QToolTip {{
 #WinBtn:hover {{ background: {hover_layer}; }}
 #WinBtn:pressed {{ background: {pressed_layer}; }}
 #WinCloseBtn:hover {{ background: #C42B1C; color: #FFFFFF; }}
+#WinBtn:focus, #WinCloseBtn:focus {{
+    border: 1px solid {t.primary};
+    background: {hover_layer};
+}}
 #TitleState {{
     color: {t.muted};
     font-size: 12px;
@@ -570,6 +574,11 @@ QPushButton {{
 }}
 QPushButton:hover {{ background: {t.panel_hover}; }}
 QPushButton:pressed {{ background: {pressed_layer}; color: {t.muted}; }}
+/* 键盘焦点环：全窗口 outline:0 之后，Tab 走到按钮上必须还能看见焦点 */
+QPushButton:focus {{
+    border: 1px solid {t.primary};
+    border-bottom: 2px solid {t.primary};
+}}
 QPushButton:disabled {{
     background: {rgba(t.text, 0.03)};
     border-color: {rgba(t.text, 0.10)};
@@ -587,6 +596,7 @@ QPushButton:disabled {{
 }}
 #PrimaryBtn:hover {{ background: {t.primary_hover}; }}
 #PrimaryBtn:pressed {{ background: {t.primary_pressed}; }}
+#PrimaryBtn:focus {{ border: 1px solid {rgba(t.text, 0.55)}; }}
 #PrimaryBtn:disabled {{
     background: {rgba(t.text, 0.05)};
     border-color: {rgba(t.text, 0.10)};
@@ -603,6 +613,7 @@ QPushButton:disabled {{
 }}
 #DangerBtn:hover {{ background: {rgba(t.error, 0.16)}; }}
 #DangerBtn:pressed {{ background: {rgba(t.error, 0.22)}; }}
+#DangerBtn:focus {{ border: 1px solid {t.error}; }}
 #DangerBtn:disabled {{
     background: {rgba(t.text, 0.03)};
     border-color: {rgba(t.text, 0.10)};
@@ -619,6 +630,11 @@ QPushButton:disabled {{
 }}
 #GhostBtn:hover {{ background: {hover_layer}; color: {t.text}; }}
 #GhostBtn:checked {{ background: {hover_layer}; color: {t.text}; border-color: {accent_border}; }}
+#GhostBtn:focus, #SmallBtn:focus, #IconBtn:focus {{
+    border: 1px solid {t.primary};
+    color: {t.text};
+}}
+#LinkBtn:focus {{ color: {t.text}; text-decoration: underline; }}
 #LinkBtn {{
     background: transparent;
     border: none;
@@ -669,6 +685,7 @@ QComboBox:focus, QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus {{
     border-bottom: 2px solid {t.primary};
     padding-bottom: 3px;
 }}
+QCheckBox:focus {{ color: {t.primary}; }}
 QComboBox:disabled, QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled {{
     background: {rgba(t.text, 0.03)};
     color: {t.faint};
@@ -867,6 +884,14 @@ QTextEdit {{
 #UpdateBannerText {{ color: {t.text}; font-size: 12px; }}
 /* 横幅底色带主色，描边太浅会看不见 */
 #UpdateBanner #GhostBtn {{ border-color: {rgba(t.text, 0.30)}; color: {t.text}; }}
+/* 启动时热键被占用的提醒条：警示色底，与更新提示条区分开 */
+#WarnBanner {{
+    background: {rgba(t.warning, 0.12)};
+    border: none;
+    border-bottom: 1px solid {rgba(t.warning, 0.40)};
+}}
+#WarnBannerText {{ color: {t.text}; font-size: 12px; }}
+#WarnBanner #GhostBtn {{ border-color: {rgba(t.text, 0.30)}; color: {t.text}; }}
 
 /* ---------------- 菜单 ---------------- */
 QMenu {{

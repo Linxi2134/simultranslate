@@ -1,4 +1,12 @@
-"""屏幕小范围翻译流水线：截图 → OCR → 逐行翻译 → 输出列表。"""
+"""屏幕小范围翻译流水线：截图 → OCR → 逐行翻译 → 输出列表。
+
+两种截图来源（``ScreenConfig.window_hwnd``）：
+
+* ``0``：按 ``ScreenConfig.region`` 用 mss 截屏（原有行为）；
+* 非 ``0``：持续捕捉该顶层窗口（``app.engine.window_capture``，PrintWindow 窗口自渲染），
+  每轮重取窗口客户区，窗口移动/缩放会通过 ``events.region`` 通知 UI，最小化/关闭只发
+  ``status`` 不报错。
+"""
 from __future__ import annotations
 
 import hashlib
@@ -48,6 +56,7 @@ class ScreenEvents(Protocol):
     def lines(self, items: list[TranslatedLine]) -> None: ...
     def status(self, message: str) -> None: ...
     def error(self, message: str) -> None: ...
+    def region(self, region: ScreenRegion) -> None: ...
 
 
 def _has_translatable(text: str) -> bool:
@@ -103,6 +112,9 @@ class ScreenPipeline:
         self._cache: dict[tuple[str, str, str], str] = {}
         self._last_hash = ""
         self._last_lines: list[TranslatedLine] = []
+        # 窗口模式：上一次通知给 UI 的客户区矩形 / 窗口句柄（变化才发 events.region）
+        self._last_window_region: ScreenRegion | None = None
+        self._last_window_hwnd = 0
         # 需要在 OCR 前涂黑的窗口矩形（物理屏幕坐标，含面板/字幕窗），避免翻译自己
         self.exclude_rects: list[tuple[int, int, int, int]] = []
         self.last_ocr_ms = 0.0
@@ -157,9 +169,16 @@ class ScreenPipeline:
             self._translator = model_cache.get_translator(self.cfg.mt_mode)
         if self._ocr is None:
             # ASR+MT+OCR 并发时 onnxruntime 不要吃满全部线程（实测 4 线程更快）
-            self._ocr = model_cache.get_ocr(
-                min_score=self.cfg.min_score, num_threads=4
-            )
+            lang = getattr(self.cfg, "ocr_lang", "auto") or "auto"
+            try:
+                self._ocr = model_cache.get_ocr(
+                    min_score=self.cfg.min_score, num_threads=4, windows_lang=lang
+                )
+            except TypeError:
+                # 旧版 model_cache.get_ocr 没有 windows_lang 参数：退回两参数调用
+                self._ocr = model_cache.get_ocr(
+                    min_score=self.cfg.min_score, num_threads=4
+                )
         self.events.status("正在加载屏幕翻译模型…")
         if not getattr(self._translator, "is_ready", False):
             try:
@@ -177,7 +196,8 @@ class ScreenPipeline:
         try:
             while not self._stop.is_set():
                 region = self.cfg.region  # 每轮重读：update_region / update_config 下一轮生效
-                if region is None or not region.is_valid:
+                # 窗口模式不依赖 region：区域由目标窗口的客户区决定（每轮在 _pass_locked 里取）
+                if not self._window_hwnd() and (region is None or not region.is_valid):
                     self.events.error("未选择屏幕区域")
                     return
                 t0 = time.perf_counter()
@@ -197,7 +217,7 @@ class ScreenPipeline:
         if self._translator is None or self._ocr is None:
             self._setup()
         region = region or self.cfg.region
-        if region is None or not region.is_valid:
+        if not self._window_hwnd() and (region is None or not region.is_valid):
             self.events.error("未选择屏幕区域")
             return []
         out = self._pass(region, force=True)  # 强制重新识别
@@ -206,7 +226,9 @@ class ScreenPipeline:
             self.events.lines([])
         return out
 
-    def _pass(self, region: ScreenRegion, force: bool = False) -> list[TranslatedLine]:
+    def _pass(
+        self, region: ScreenRegion | None, force: bool = False
+    ) -> list[TranslatedLine]:
         """截图+识别+翻译一遍；``force`` 忽略"画面未变化"缓存。周期循环与单次翻译共用。"""
         with self._pass_lock:
             if self._force_next:  # request_refresh() 的请求
@@ -214,12 +236,89 @@ class ScreenPipeline:
                 self._force_next = False
             return self._pass_locked(region, force)
 
-    def _pass_locked(self, region: ScreenRegion, force: bool) -> list[TranslatedLine]:
+    def _window_hwnd(self) -> int:
+        """当前配置的窗口句柄；0 = 按 ``cfg.region`` 框选区域截图。"""
+        try:
+            return int(getattr(self.cfg, "window_hwnd", 0) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def _note_window_region(self, hwnd: int, region: ScreenRegion) -> None:
+        """窗口模式：客户区变化（含首次）时通过 ``events.region`` 通知 UI 跟随。"""
+        last = self._last_window_region
+        key = (
+            region.left,
+            region.top,
+            region.width,
+            region.height,
+            region.dpr,
+            region.screen_name,
+        )
+        if last is not None and self._last_window_hwnd == hwnd and (
+            last.left,
+            last.top,
+            last.width,
+            last.height,
+            last.dpr,
+            last.screen_name,
+        ) == key:
+            return
+        self._last_window_region = region
+        self._last_window_hwnd = hwnd
+        notify = getattr(self.events, "region", None)  # 旧的事件对象可能没有 region
+        if callable(notify):
+            try:
+                notify(region)
+            except Exception:  # noqa: BLE001 - UI 通知失败不应打断识别循环
+                pass
+
+    @staticmethod
+    def _captured_from_screen(window_capture) -> bool:
+        """最近一次 capture_window 是否走了屏幕 BitBlt 回退（这种图会拍到浮窗）。"""
+        getter = getattr(window_capture, "_last_capture_source", None)
+        if not callable(getter):
+            return False
+        try:
+            return str(getter() or "") == "screen"
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _pass_locked(
+        self, region: ScreenRegion | None, force: bool
+    ) -> list[TranslatedLine]:
         from app.engine.screen import grab
 
-        img = self._grabber(region) if self._grabber is not None else grab(region)
+        hwnd = self._window_hwnd()
+        from_screen = False
+        if hwnd:
+            # 窗口模式：每轮重新取客户区（窗口可能移动/缩放），再抓窗口自身。
+            # 不走 UI grabber：PrintWindow 自己渲染窗口，浮窗压在目标窗口上也不会把
+            # 截图拍成空白/拍进浮窗。
+            from app.engine import window_capture
+
+            wregion = window_capture.window_rect(hwnd)
+            if wregion is None or not wregion.is_valid:
+                self.events.status("目标窗口已最小化或已关闭")
+                return []
+            self._note_window_region(hwnd, wregion)
+            img = window_capture.capture_window(hwnd)
+            if img is None or getattr(img, "size", 0) == 0:
+                self.events.status(
+                    "无法捕捉该窗口（可能被最小化或使用了独占渲染），请改用框选区域"
+                )
+                return []
+            region = wregion
+            from_screen = self._captured_from_screen(window_capture)
+        else:
+            img = self._grabber(region) if self._grabber is not None else grab(region)
+            self._last_window_region = None
+            self._last_window_hwnd = 0
         self.last_image = img.copy()
-        self._mask_exclusions(img, region)
+        # 窗口模式下 PrintWindow 的位图不含浮窗（浮窗是另一个顶层窗口），不能按 exclude_rects
+        # 涂黑——否则浮窗压住的那块原文会被涂没。只有屏幕 BitBlt 回退的图才会拍到浮窗，
+        # 这时才需要涂黑，避免 OCR 翻译自己的译文。
+        if not hwnd or from_screen:
+            self._mask_exclusions(img, region)
         dig = hashlib.blake2b(img.tobytes(), digest_size=8).digest()
         if not force and dig == self._last_hash and self._last_lines:
             return self._last_lines

@@ -1,0 +1,33 @@
+# 同传小译 / SimulTranslate —— 工程配置
+#
+# 版本号的唯一来源是 app/config.py 里的 VERSION（发布脚本在运行时读取），
+# 这里不重复声明 version，避免两处漂移。
+[project]
+name = "simultranslate"
+description = "同传小译：Windows 本地实时同传与屏幕翻译（PySide6）"
+readme = "README.md"
+requires-python = ">=3.10"
+
+[tool.ruff]
+line-length = 110
+target-version = "py310"
+# 构建产物、虚拟环境与截图素材不参与检查
+exclude = ["dist", "build", ".venv", "docs/img"]
+
+[tool.ruff.lint]
+# 只保留“会出错”的规则：语法错误（E9）与 pyflakes（F）。
+# 不启用 E501/W 等风格规则——存量代码行长、空白风格不统一，逐一改造没有收益。
+select = ["E9", "F"]
+# F401 未使用的 import、F541 无占位符的 f-string、F841 未使用的局部变量：
+# 存量代码里较多，属于清理项而非缺陷，不阻塞 CI。
+ignore = ["F401", "F541", "F841"]
+
+[tool.ruff.lint.per-file-ignores]
+# 调色板常量由 _sync_globals() 在运行时写入模块 globals，静态分析看不到
+"app/ui/theme.py" = ["F821"]
+# 历史遗留：__all__ 里列了已并入其它模块的名字（不影响运行，留待后续清理）
+"app/engine/mt_fast.py" = ["F822"]
+
+[tool.ruff.lint.isort]
+# 仅在把 "I" 加入 select 后生效；先约定好第一方包名，方便以后启用
+known-first-party = ["app"]

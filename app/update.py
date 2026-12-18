@@ -7,6 +7,8 @@
 - 检查走 GitHub Releases 的 ``latest`` 接口，只认资产名以 ``-win64.zip`` 结尾的
   发布包；下载只接受 GitHub 官方域名的 HTTPS 地址，解压时拒绝 ``..`` / 绝对路径，
   防止 zip slip。
+- 发布方可选地附带 ``<zip 文件名>.sha256`` 校验资产：存在时下载 zip 后自动比对
+  SHA-256，不一致则删除已下载的文件并报错；没有该资产时保持旧行为（不校验）。
 - 替换由临时 ``.bat`` 完成：它等待 ``SimulTranslate.exe`` 退出后 robocopy 覆盖，
   再重新启动程序；路径经环境变量传入（脚本本身保持纯 ASCII），模型目录
   （%LOCALAPPDATA%）不受影响。
@@ -20,6 +22,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -61,14 +64,18 @@ __all__ = [
 
 @dataclass(frozen=True)
 class ReleaseInfo:
-    version: str      # 去掉 v 的版本号，如 1.3.0
-    tag: str          # 原始 tag，如 v1.3.0
+    version: str        # 去掉 v 的版本号，如 1.3.0
+    tag: str            # 原始 tag，如 v1.3.0
     name: str
     notes: str
     asset_name: str
     asset_url: str
     asset_size: int
     published_at: str = ""
+    #: 同一 Release 里 ``<asset_name>.sha256`` 伴随资产的下载地址；没有则为空串
+    sha256_url: str = ""
+    #: 可选的期望 SHA-256（64 位十六进制）；为空表示由 ``sha256_url`` 或旧行为决定
+    sha256: str = ""
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -126,6 +133,21 @@ def _pick_asset(release: dict) -> tuple[str, str, int] | None:
     return None
 
 
+def _find_sha256_asset(release: dict, asset_name: str) -> str:
+    """在同一个 Release 里找 ``<asset_name>.sha256`` 伴随资产，返回其下载地址。
+
+    名称比较不区分大小写；没有、地址不是 http(s) 时返回空串（视为未提供校验）。
+    这里只记录地址，不下载校验文件。
+    """
+    target = f"{asset_name}.sha256".lower()
+    for asset in release.get("assets") or []:
+        name = str(asset.get("name") or "")
+        url = str(asset.get("browser_download_url") or "")
+        if name.lower() == target and url.startswith(("https://", "http://")):
+            return url
+    return ""
+
+
 def _release_from_dict(data: dict) -> ReleaseInfo | None:
     if not data:
         return None
@@ -139,6 +161,8 @@ def _release_from_dict(data: dict) -> ReleaseInfo | None:
             asset_url=str(data["asset_url"]),
             asset_size=int(data.get("asset_size") or 0),
             published_at=str(data.get("published_at") or ""),
+            sha256_url=str(data.get("sha256_url") or ""),
+            sha256=str(data.get("sha256") or ""),
         )
     except (KeyError, TypeError, ValueError):
         return None
@@ -200,6 +224,7 @@ def check_for_update(
         asset_url=asset[1],
         asset_size=asset[2],
         published_at=str(release.get("published_at") or ""),
+        sha256_url=_find_sha256_asset(release, asset[0]),
     )
     _write_cache(cache_path, info)
     return info
@@ -232,16 +257,77 @@ def _check_asset_url(url: str) -> None:
     raise RuntimeError(f"更新包地址不受信任：{url}")
 
 
+#: 64 位十六进制 SHA-256；前后不能紧贴其它十六进制字符（避免从长串里截一段）
+_SHA256_RE = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{64}(?![0-9a-fA-F])")
+#: 校验文件应当只有几十字节，限制读取上限防止被塞入超大文件
+_SHA256_TEXT_LIMIT = 64 * 1024
+
+
+def parse_sha256_text(text: str) -> str:
+    """从校验文件文本里取出第一个 64 位十六进制哈希（返回小写）。
+
+    兼容 ``<hex>  <filename>``（sha256sum）、``<hex> *<filename>``（二进制模式）
+    以及裸哈希，大小写均可；找不到合法哈希时抛 ``RuntimeError``。
+    """
+    m = _SHA256_RE.search(text or "")
+    if not m:
+        raise RuntimeError("更新包校验文件格式无效：找不到 64 位 SHA-256 哈希")
+    return m.group(0).lower()
+
+
+def _fetch_sha256_text(url: str, timeout: float) -> str:
+    """下载校验文件的文本内容；地址校验与大小限制同更新包下载一致。"""
+    _check_asset_url(url)
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read(_SHA256_TEXT_LIMIT + 1)
+    except Exception as exc:  # noqa: BLE001 - 统一转成带中文说明的 RuntimeError
+        raise RuntimeError(f"无法读取更新包校验文件：{exc}") from exc
+    if len(raw) > _SHA256_TEXT_LIMIT:
+        raise RuntimeError("更新包校验文件过大，已拒绝使用")
+    return raw.decode("utf-8", errors="replace")
+
+
+def _file_sha256(path: Path) -> str:
+    """流式计算本地文件的 SHA-256（十六进制小写）。"""
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _expected_sha256(info: ReleaseInfo, timeout: float) -> list[tuple[str, str]]:
+    """收集本次要比对的 (来源, 期望哈希) 列表；为空表示无需校验。"""
+    expected: list[tuple[str, str]] = []
+    if info.sha256:
+        expected.append(("发布信息", info.sha256.strip().lower()))
+    if info.sha256_url:
+        text = _fetch_sha256_text(info.sha256_url, timeout)
+        expected.append(("校验文件", parse_sha256_text(text)))
+    return expected
+
+
 def download_asset(
     info: ReleaseInfo,
     dest: Path,
     progress: Callable[[int], None] | None = None,
     timeout: float = 120.0,
+    verify_sha256: bool = True,
 ) -> Path:
     """下载发布包到 ``dest``，``progress`` 收到 0~100 的整数百分比。
 
     地址必须是 GitHub 官方域名的 HTTPS（回环地址的明文 HTTP 仅供本地自测），
     否则直接抛 ``RuntimeError``，不会发起请求。
+
+    ``verify_sha256=True``（默认）且发布信息带 ``sha256_url`` / 预置 ``sha256`` 时，
+    下载完成后会校验 zip 的 SHA-256：先取 ``info.sha256``（如有），再下载
+    ``info.sha256_url`` 指向的 ``<zip>.sha256`` 小文件并取其中第一个 64 位十六进制
+    哈希。哈希文件不可读、格式无效或哈希不一致都会抛 ``RuntimeError``，并**删除**
+    已下载的 ``dest``，避免损坏的包被后续流程误用（临时目录整体也会被
+    :func:`install_update` 清理）。发布没有 ``.sha256`` 资产时不做任何校验，
+    行为与旧版本完全一致。传 ``verify_sha256=False`` 可显式跳过校验。
     """
     _check_asset_url(info.asset_url)
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -266,6 +352,24 @@ def download_asset(
         raise RuntimeError("更新包下载为空")
     if total and done < total:
         raise RuntimeError(f"更新包下载不完整（{done}/{total} 字节）")
+    if verify_sha256 and (info.sha256 or info.sha256_url):
+        try:
+            actual = _file_sha256(dest)
+            for source, expected in _expected_sha256(info, timeout):
+                if not _SHA256_RE.fullmatch(expected):
+                    raise RuntimeError(f"更新包 SHA-256 格式无效（{source}）：{expected}")
+                if expected != actual:
+                    raise RuntimeError(
+                        f"更新包 SHA-256 校验失败（{source}）：期望 {expected}，实际 {actual}；"
+                        "已删除下载的文件，请重试或重新下载"
+                    )
+        except BaseException:
+            # 校验失败（或校验文件取不到）时不留 zip，防止调用方绕过检查直接解压
+            try:
+                dest.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
     if progress is not None:
         progress(100)
     return dest

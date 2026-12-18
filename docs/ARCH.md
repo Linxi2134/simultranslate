@@ -30,6 +30,14 @@ app/engine/ocr.py       OCR
 app/engine/screen.py    截图/区域
 app/engine/live_pipeline.py    同传流水线
 app/engine/screen_pipeline.py  屏幕翻译流水线
+app/engine/window_capture.py   窗口枚举 / 客户区矩形 / PrintWindow 抓图（纯 ctypes）
+app/engine/glossary.py         术语表解析与最长优先替换
+app/engine/punctuation.py      整句标点恢复（中/英，规则法）
+app/session_store.py           会话历史模型与原子 JSON 存储
+app/exporters.py               SRT / TXT / Markdown / JSON 导出
+app/diagnostics.py             诊断信息收集与 zip 导出（用户名脱敏）
+app/single_instance.py         单实例（QSharedMemory + QLocalServer）
+app/main.py                    入口（日志轮转 / CLI / 单实例 / 首次向导调度）
 app/ui/main_window.py   主窗口
 app/ui/subtitle_window.py 同传字幕悬浮窗
 app/ui/screen_panel.py  屏幕翻译悬浮面板
@@ -40,9 +48,11 @@ app/ui/hotkeys.py       全局热键
 app/ui/theme.py         Fluent 设计令牌 + 全局 QSS
 app/ui/win_effects.py   DWM 原生窗口效果（圆角 / 深色标题栏 / Mica）
 app/ui/drag.py          空白处拖动窗口（QScrollArea 会吞按下事件）
+app/ui/first_run.py     首次使用向导（3 步 QDialog）
 app/ui/model_downloader.py 模型下载的 Qt 线程封装
 app/engine/model_download.py 模型下载/解压/校验（带进度与断点续传）
 tools/fetch_models.py   模型下载
+tools/release.py        构建 → 正斜杠 zip → sha256 → gh release（--skip-build/--no-publish/--dry-run）
 tests/                  各模块自测
 docs/                   架构与性能报告
 ```
@@ -64,7 +74,14 @@ class LiveConfig:  source:str="loopback"; device_id:str=""; file_path:str="";
 @dataclass
 class ScreenConfig: region:ScreenRegion|None=None; interval_s:float=1.2;
                     src_lang:str="auto"; tgt_lang:str="zh"; cover:bool=False
+                    window_hwnd:int=0; window_title:str=""; ocr_lang:str="auto"   # v1.8.0：窗口捕捉 / OCR 语言
 ```
+
+## v1.8.0 新增数据与配置
+- `LiveConfig.pause_on_silence: bool = True`、`LiveConfig.punctuation: bool = True`。
+- `ScreenConfig.window_hwnd: int = 0`、`window_title: str = ""`、`ocr_lang: str = "auto"`（auto / off / 已安装的 Windows OCR 标签）。
+- `AppSettings`：`region_presets: list[dict]`（`{name, region:{...}}`）、`glossary_path`、`glossary_enabled`、`history_enabled`、`history_keep`（0..200，0=不自动清理）、`first_run_done`、`reduce_motion`、`hotkey_banner_dismissed`。
+- 历史目录：`app.config.CONFIG_DIR / "history"`（`%APPDATA%\SimulTranslate\history`），一 session 一个 `<id>.json`（`schema` / `id` / `mode` / `started_at` / `ended_at` / `entries`）。
 
 ## 引擎接口
 
@@ -152,6 +169,50 @@ def ensure_dpi_awareness() -> bool
 ```
 - OCR 用 RapidOCR，输入 BGR；行聚类、置信度过滤。
 - 截图用 mss（每线程实例）；DPI 感知必须在 QApplication 之前声明。
+- `OcrEngine(..., windows_lang="auto")`：`auto` 保持原行为（仅拉丁文本用 Windows OCR）；`off` / `none` / `rapid` 强制 RapidOCR；显式标签（如 `ja`、`zh-Hans-CN`）需已安装，命中后非英文标签可对任意文本走 Windows OCR，未安装标签回退 auto。缓存键包含语言（`model_cache.get_ocr(min_score, num_threads, windows_lang="auto")`），换语言会替换共享 OCR 单例。`installed_windows_ocr_langs(refresh=False)` 返回已安装标签（`en-US` 置顶）。
+
+### 窗口捕捉（app/engine/window_capture.py，v1.8.0，纯 ctypes）
+```python
+@dataclass WindowInfo: hwnd:int; title:str; rect:tuple[int,int,int,int]; pid:int; process:str; minimized:bool
+def list_windows(include_minimized=False, exclude_pids=None) -> list[WindowInfo]
+def window_rect(hwnd:int, include_frame:bool=False) -> ScreenRegion | None   # 默认客户区，物理像素
+def window_title(hwnd:int) -> str | None
+def is_window(hwnd:int) -> bool
+def capture_window(hwnd:int, include_frame:bool=False) -> np.ndarray | None  # RGB；PrintWindow → 屏幕 BitBlt 回退；失败返回 None
+def installed_ocr_languages() -> list[str]
+```
+- PrintWindow(PW_RENDERFULLCONTENT) 抓客户区 → 黑图检测 → `GetWindowDC/BitBlt(CAPTUREBLT)` 屏幕回退；线程局部 `_last_capture_source()` 区分，只有屏幕回退才按 `exclude_rects` 涂黑（PrintWindow 图不会被浮窗遮挡影响）。
+- `ScreenPipeline` 在 `cfg.window_hwnd != 0` 时每轮 `window_rect` + `capture_window`，不调用 UI grabber；窗口最小化/关闭/抓图失败 → 发中文 `status` 并返回 `[]`（不报 error、循环继续）；客户区变化时通过可选事件 `events.region(region)` 通知。
+
+### 术语表（app/engine/glossary.py）
+```python
+def load_glossary(path) -> list[tuple]            # TSV/CSV/JSON；条目可为 (src,tgt) 或 (src,tgt,"zh,en")
+class Glossary(entries=(), *, case_sensitive=True): .apply(text, lang="") -> str
+def set_glossary(entries); def reset_glossary(); def get_glossary() -> Glossary
+def apply_glossary(text:str, lang:str="") -> str  # 永不抛出；空/非字符串原样返回
+def configure(enabled:bool, path=None) -> tuple[bool,str]   # UI 调用；错误时清空旧词表并返回原因
+```
+- 语义：对**译文**替换；最长源词优先、单遍扫描不连锁；第 3 列是目标语言过滤（逗号分隔，`*` 通配，`zh-CN`→`zh`）；线程安全快照。`HybridTranslator.translate/translate_many` 在最终出口只应用一次（同语言直通也适用），模型缓存共享的翻译器一处接入即覆盖同传与屏幕翻译。
+
+### 标点恢复（app/engine/punctuation.py）
+```python
+def restore_punctuation(text:str, lang:str="auto") -> str   # 幂等，不抛异常
+```
+- 中文：保守地在 19 个常见连接词前补「，」（句首/已有标点/过短分句/防误拆词不处理），句末按疑问语气词与疑问词补「？」否则「。」；上限约束防重复累积。
+- 英文：首字母大写 + 句末 `.` / `？`（已有标点保持）；其他语言（ja/ko/fr 等）原样返回。只应用于最终整句（committed / refined / MT 输入），partial 不改。
+
+### 会话历史与导出（app/session_store.py、app/exporters.py）
+```python
+@dataclass TranscriptEntry: ts:float; src:str; dst:str; latency:float=0.0; kind:str="live"
+@dataclass Session: id:str; mode:str; started_at:float; ended_at:float=0.0; entries:list; summary / duration
+def history_dir() -> Path
+class SessionStore(directory=None):
+    save(session)->Path; list()->list[Session]; load(id)->Session|None; delete(id)->bool; prune(keep=20)->int; new_session(mode="live")
+def to_srt(entries, *, bilingual=True, kind=None); to_txt(...); to_markdown(..., title="同传记录"); to_json(...)
+def export_transcript(path, entries, fmt=None, *, kind=None, bilingual=True) -> Path   # 按后缀 .srt/.txt/.md/.json 路由
+```
+- 原子写（临时文件 + `os.replace`）；坏文件 `list()` 跳过、`load()` 返回 None；`prune` 只删可读会话。SRT 时间轴用本地墙上时钟，末条 +3s，单条 0.5–8s。
+- 主窗口维护 `_live_entries` / `_screen_entries`（`kind="live"|"screen"`）：`translated` 追加、`refined` 移除被替换的片段条目再追加整句；屏幕行仅在内容变化时追加新增行。`runningChanged(True)` 新建 Session，`runningChanged(False)` / 关窗时保存并 `prune(history_keep)`。
 
 ## UI 接口（Qt）
 
@@ -161,6 +222,8 @@ class LiveController(QObject):
     partial = Signal(int, str)
     committed = Signal(int, str)
     translated = Signal(int, str, str, float)   # seg_id, 原文, 译文, 延迟秒
+    refined = Signal(int, list, str, str, float)   # utt_id, 被替换的 seg_id 列表, 原文, 译文, 延迟
+    level = Signal(float)                         # 输入电平 0..1（-60dBFS→0，0dBFS→1，≤约 12Hz）
     status = Signal(str); error = Signal(str)
     runningChanged = Signal(bool); statsUpdated = Signal(dict)
     def start(self, cfg: LiveConfig); def stop(self); is_running; stats()
@@ -171,6 +234,8 @@ class LiveController(QObject):
 class ScreenController(QObject):
     lines = Signal(list); status = Signal(str); error = Signal(str)
     runningChanged = Signal(bool)
+    grabRequested = Signal(object)                 # UI 线程抓图请求（覆盖层/覆盖面板先隐藏）
+    regionChanged = Signal(object)                 # 窗口模式：目标窗口客户区变化（ScreenRegion）
     def start(self, cfg: ScreenConfig); def stop()
     def translate_once(self, region: ScreenRegion | None = None)
     def update_region(self, region); def set_interval(self, s)
@@ -178,12 +243,48 @@ class ScreenController(QObject):
 ```
 - 两个控制器都保证「同一时刻只有一个管线在跑」：`start()` 用代次 + 锁识别被取代的启动线程并补停孤儿管线；`stop()` 之后 watcher 线程把 UI 归位（音频播完 / 采集失败 / 区域失效时也会自动回到「已停止」）。
 - 屏幕控制器：周期循环在跑时 `translate_once()` 只调用 `ScreenPipeline.request_refresh()`（不并发再跑一遍）；单次翻译之后管线保留（复用已加载模型），下次 `start()` 重启循环。
+- `ScreenController.start()`：`window_hwnd != 0` 时允许 `region is None`；`update_config(cfg)` 替换整份 cfg（`window_hwnd` / `ocr_lang` 等随下一轮或下次 `start()` 生效）；`update_region()` 不会清除 `window_hwnd`（切回框选模式需 `update_config(window_hwnd=0)`）。
 ### app/ui/*
-- `MainWindow(live_controller, screen_controller, settings)`：主控制面板（四套主题）；内部创建字幕窗/悬浮面板并 `bind_controllers()`；信号 `start_live/stop_live/select_region/start_screen/stop_screen`；`bind_hotkeys(hotkeys)`；`set_model_status()`、`log()`、`set_region()`（默认自动开始屏幕翻译）。
+- `MainWindow(live_controller, screen_controller, settings)`：主控制面板（四套主题）；内部创建字幕窗/悬浮面板并 `bind_controllers()`；信号 `start_live/stop_live/select_region/start_screen/stop_screen`；`bind_hotkeys(hotkeys)`；`set_model_status()`、`log()`、`set_region(region, auto_start=True, quiet=False)`（默认自动开始屏幕翻译）。
+- v1.8.0 新增主窗口钩子：`on_hotkeys_ready(hotkeys)`（`main.py` 用真实窗口句柄注册完热键后调用，刷新状态文字 + 热键冲突提醒条）、`maybe_show_first_run()`（`first_run_done=False` 时弹向导；`open_models_requested` → 切模型页；`finished_ok` → 标记完成并保存）、`_on_live_level(value)`（电平条）、`_on_screen_region(region)`（跟随窗口）、`_refresh_windows()` / `_on_window_selected()`（捕捉窗口下拉）、`_fill_ocr_languages()`（OCR 语言下拉）、`_refresh_region_presets()` / `_save_region_preset()`、`_export_entries()` / `_copy_entries()` / `_show_history()`、`_apply_glossary_settings()` / `_browse_glossary()`、`_show_licenses()`、`_export_diagnostics()`。所有新控制器信号都经 `getattr(..., None)` 容错，旧 fake/控制器缺信号不影响。
+- 主窗口内部行为：`runningChanged(True/False)` 建立 / 结算会话历史；`translated` / `refined` / `screen.lines` 同步 `_live_entries` / `_screen_entries`；热键冲突时内容区顶部 `#WarnBanner` 列明未注册项（可关闭/去设置改键）；`reduce_motion` 传给 `SubtitleWindow.apply_style`，为真时空闲隐藏直接生效而不播淡出动画。
 - `SubtitleWindow`：`set_partial/add_line/clear/apply_style/toggle/show_/hide_/set_click_through`；无边框、置顶、点击穿透、双语、空闲淡出。
 - `ScreenPanel`：`set_lines/show_at_region/set_cover/set_style/close_panel`。
 - `RegionPicker`：`start()`，信号 `selected(ScreenRegion)` / `cancelled`。
 - `Hotkeys`：`register(hwnd)` / `reload(mapping)`，信号 `toggle_live/select_region/screen_once/toggle_subtitle/toggle_panel/quit`。
+
+## 运行时、诊断与发布（v1.8.0）
+
+### 启动与单实例（app/main.py、app/single_instance.py）
+- 日志：`RotatingFileHandler(LOG_DIR / "app.log", maxBytes=5*1024*1024, backupCount=5, encoding="utf-8")`；控制台存在时另加 StreamHandler。
+- CLI：`--diagnostics [PATH]` 在创建 `QApplication` 之前写出诊断 zip 并退出（默认 `%TEMP%\SimulTranslate-diagnostics-<时间>.zip`，成功打印路径、返回 0）；`--offscreen` 不启用单实例、不弹首次向导，2.5s 后自动退出。
+- 单实例：`SingleInstance(app_name="SimulTranslate", *, shared_key=None, server_name=None)`，`try_acquire()` / `notify_existing(timeout_ms=800)` / `listen(callback)` / `release()`；`QSharedMemory`（`SimulTranslate.Instance.v1`）+ `QLocalServer`（`SimulTranslate.Instance.v1.sock`）。第二个实例 `notify_existing()` 发 `show` 后退出，主实例回调 → `win.on_external_show()`（否则 `_restore_from_tray()`）。`SIMULTRANS_ALLOW_MULTI=1/true/yes` 跳过；Qt 缺失时 `try_acquire()` 返回 True 不阻塞启动。
+- 启动顺序：`QApplication` → `Application`（建窗、bind 控制器/热键）→ `hotkeys.register(hwnd)` → `win.on_hotkeys_ready(hk)` → `win.show()` → `QTimer.singleShot(400, win.maybe_show_first_run)`。
+
+### 诊断（app/diagnostics.py）
+```python
+collect_diagnostics() -> dict      # version/app_name/platform/python/frozen/qt/models/models_dir/config_dir/log_file/gpu/磁盘/最近 ERROR 计数
+format_diagnostics(data=None) -> str
+tail_log(path=None, max_lines=200) -> str
+write_diagnostics_zip(dest=None, *, log_lines=200) -> Path   # zip: diagnostics.txt + diagnostics.json + app.log.tail.txt
+```
+- 路径中的用户名段（`Users\<name>`）遮蔽为 `***`；不收集字幕 / 录音 / 设备 ID / 密钥 / config.json 全文；`app.log.tail.txt` 保留原始日志尾部（分享前请过目）。`MainWindow._export_diagnostics()` 调用无参 `write_diagnostics_zip()` 并提示路径。
+
+### 首次使用向导（app/ui/first_run.py）
+```python
+class FirstRunWizard(QDialog):
+    open_models_requested = Signal(); start_live_requested = Signal(); finished_ok = Signal(bool)
+    def __init__(parent=None, model_status: dict[str,bool] | None = None, hotkey_lines: list[str] | None = None)
+    def current_step(); def go_to(step); def accept(); def skip()
+```
+- 3 步：① 音源说明（系统声音 / 麦克风 / 音频文件 + 本地隐私）② 模型就绪检查（必需 asr/mt/ocr，可选 mt_fast/tts；缺必需模型时可「去下载模型」）③ 热键速览 + 「开始同传」/「完成」/「跳过引导」。Esc 等同跳过；`finished_ok` 只发一次。
+
+### 工程与发布
+- `pyproject.toml`：[tool.ruff] 配置（E9/F 等能在现有代码上通过的规则）；CI `.github/workflows/ci.yml` 三 job：`lint`（ruff）、`test`（只装 numpy 的 unittest 集合）、`ui-smoke`（numpy + PySide6-Essentials，`QT_QPA_PLATFORM=offscreen` 跑 `tests/smoke_ui.py --no-hotkeys --offscreen`）。
+- `tools/release.py`：读 `app/config.py` 的 `VERSION` → PyInstaller（`SimulTranslate.spec`）→ 用 `zipfile` 写正斜杠条目、顶层 `SimulTranslate/` 的 `dist/SimulTranslate-vX.Y.Z-win64.zip` → 写出 `<zip>.sha256` → 可选 `gh release create/upload`（`--skip-build` / `--no-publish` / `--dry-run` / `--notes FILE`）。
+- `app/update.py`：`ReleaseInfo.sha256` / `sha256_url`；Release 存在同名 `<zip>.sha256` 资产时 `download_asset()` 下载后核对（失败抛错并删除坏包，不删除旧版本），缺失则保持旧行为。
+- `SimulTranslate.spec` 的 datas 增加 `LICENSE`、`THIRD_PARTY_NOTICES.md`、`docs/glossary.example.tsv`（供「许可与第三方声明」离线读取）。
+- `CHANGELOG.md`、`SECURITY.md`、`.pre-commit-config.yaml`、`.github/ISSUE_TEMPLATE/*`、`.github/pull_request_template.md`、`requirements.lock`。
 
 ## 性能与验收（实测见 docs/PERF.md）
 - ASR RTF 0.056；MT 单句 p50 405~511 ms；端到端提交→译文平均 338 ms。
@@ -249,3 +350,16 @@ class ScreenController(QObject):
 48. **控件自绘**：下拉箭头、数字框上下箭头、标题栏的最小化/最大化/还原/关闭/主题图标都在 `paintEvent` 里用 `QPainter` 画。QSS 的 `::up-arrow` 图片在 Windows 原生样式下不渲染（框角只剩半截默认三角），用字体字形的标题栏按钮笔画粗细也不一致。
 49. **悬浮面板高度**：`_natural_height()` 的表头高度取整行的 `sizeHint`（关闭按钮在 QSS 里固定 30px），不是标题文字的高度；少算的这 8px 会让滚动区比内容矮一截，最后一行被面板下边缘切掉。
 50. **状态行**：圆点 + `_StatusLabel`（单行，放不下右侧省略，完整内容进 tooltip）放进同一个内层布局整体垂直居中；同一行的「显示悬浮面板」按钮比文字高也不会把圆点和文字上下拉开。
+
+51. **窗口捕捉（v1.8.0）**：屏幕页「捕捉窗口」下拉 + 刷新；选择后写 `ScreenSettings.window_hwnd/window_title` 并以 `update_config` 即时生效（`_push_screen_config`），`regionChanged` 回传客户区并走 `set_region(quiet=True)` 同步面板/覆盖层/`_region`；框选或应用区域预设会调用 `_clear_window_mode()`。`window_rect(include_frame=True)` 与 `capture_window(include_frame=True)` 按 DWM 扩展边框对齐；窗口关闭/最小化只发中文 status，不报 error。
+52. **音频电平 + 静音暂停**：`LivePipeline` 每块算 RMS dBFS（-60..0 → 0..1，平滑后 ≤12Hz 发 `events.level`，停止时补发 0）；`_SilenceGate` 连续 6s 低于 0.003（≈-50.5dBFS）→ flush/提交收尾 + reset 流 + 停喂 ASR + status「静音中，已暂停识别（省 CPU）」；RMS≥0.01 时 reset 并恢复 +「检测到声音，恢复识别」。常量 `SILENCE_RMS_THRESHOLD / SILENCE_RESUME_RMS / SILENCE_PAUSE_S` 可 patch；`LiveConfig.pause_on_silence=False` 完全保持旧行为；运行中关闭立即恢复。同传页新增 `_LevelMeter`（0.88 以上琥珀色）。
+53. **整句补标点**：`LivePipeline._submit` 在 strip 后按 `cfg.punctuation` 调 `restore_punctuation(text, cfg.src_lang)`；committed / MT 输入 / 精修整句 / S2TT 一致，partial 不改；异常或空结果回退原文。`update_config` 替换 cfg 后下一句生效。
+54. **术语表**：`HybridTranslator` 出口统一 `apply_glossary(dst, tgt)`（bili / fast / 退化重译 / NLLB / 逐条回退各路径只在最终列表上应用一次，退化分支改走 `_translate_raw` 防二次替换）；模块缺失时退化为恒等。设置页新卡「识别、术语与记录」：启用、路径、浏览、状态文字（`ChipOk`/`Hint`），`apply_settings` 与 `_save_settings` 都会调用 `glossary.configure`。
+55. **会话历史 / 导出**：`SessionStore` 原子 JSON、损坏容忍；`exporters` 的 SRT/TXT/MD/JSON 统一走 `export_transcript(path, entries, fmt, kind=...)`。主窗口在标题行嵌「导出 ▾ / 复制 / 历史…」（`_make_list_tools` 作为 `_make_card(header_tools=...)`），不额外占表格高度；`_HistoryDialog` 左侧列表右侧预览，支持导出/删除/打开目录。
+56. **快捷键冲突提醒**：`_build_warn_banner()`（`#WarnBanner` 警示色）+ `_failed_hotkey_actions()`（读 `hotkeys.describe()` 中 ok=False 的项）；`on_hotkeys_ready()` / `_update_hotkey_status()` 刷新；`hotkey_banner_dismissed` 持久化，用户改键/重新注册时重置；「去设置改键」跳转并聚焦第一个未注册动作的输入框。
+57. **设置页新增**：外观卡「减少界面动画」；「识别、术语与记录」卡（标点、静音暂停、术语表、历史开关与保留份数）；关于卡「许可与第三方声明」「导出诊断信息」「首次使用向导」。`_show_licenses` 读 `_MEIPASS`（frozen）或仓库根的 `LICENSE` + `THIRD_PARTY_NOTICES.md`。
+58. **托盘菜单**：显示主窗口、开始/停止同传、开始/停止屏幕翻译、显示/隐藏字幕、显示/隐藏悬浮面板、屏幕翻译一次、退出。
+59. **主题无障碍**：QSS 增补 `QPushButton:focus` / `#GhostBtn:focus` 等焦点环、`#WarnBanner`；标题栏 `_WinBtn` 与 `_LevelMeter` 设 `setAccessibleName`。
+60. **区域预设**：屏幕页 combo + 「保存当前」「删除」；预设存 `AppSettings.region_presets`（`{name, region}`），选择即 `set_region(auto_start=True)` 并清窗口模式；保存/删除即写配置。
+61. **OcrEngine 语言**：`windows_lang` 支持 auto/off/已安装标签；`_windows_any_text(lang)` 对非英文标签放开任意文本，[`_windows_covers_rapid`] 保留字母覆盖规则；`model_cache.get_ocr` 按语言换单例（关旧引擎再建）。UI「OCR 语言」下拉由 `installed_ocr_languages()` 动态填充（本机为 en-US / ja / zh-Hans-CN），下次 `start()` 生效。
+62. **单实例/日志/诊断/首次向导/工程**：见上文「运行时、诊断与发布（v1.8.0）」；`--diagnostics`、`--offscreen` 与 `SIMULTRANS_ALLOW_MULTI` 的行为均在其中。

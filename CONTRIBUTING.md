@@ -22,20 +22,27 @@ python -m venv .venv
 app/engine/     ASR、MT、OCR、TTS、音频、流水线
 app/controllers/Qt 控制器（把引擎回调转成信号）
 app/ui/         主窗口、字幕窗、屏幕面板、框选、热键、主题
-tools/          模型下载、演示音频/窗口、性能对比
-tests/          模块自测、端到端、冒烟、性能基准
-docs/           架构、性能、翻译踩坑
+tools/          模型下载、演示音频/窗口、性能对比、release.py 发布脚本
+tests/          模块自测（unittest）、端到端、离屏 UI 冒烟、性能基准
+docs/           架构、性能、翻译踩坑、术语表示例、README 截图
 ```
 
 ## 提交前
 
 ```bat
 .venv\Scripts\python.exe -X utf8 -m compileall app tools tests
-.venv\Scripts\python.exe -X utf8 -m unittest tests.test_segmenter
+.venv\Scripts\ruff.exe check app tools tests
+.venv\Scripts\python.exe -X utf8 -m unittest tests.test_segmenter tests.test_update tests.test_session_store
+.venv\Scripts\python.exe -X utf8 -m unittest tests.test_window_capture tests.test_live_silence
+.venv\Scripts\python.exe -X utf8 -m unittest tests.test_glossary tests.test_punctuation tests.test_ocr_lang
 .venv\Scripts\python.exe -X utf8 tests\test_ocr.py
 .venv\Scripts\python.exe -X utf8 tests\test_mt_fast.py
 .venv\Scripts\python.exe -X utf8 tests\test_e2e.py
 ```
+
+没有 GPU / 模型也能跑的一组（CI 的 `test` job 就是这些，只装 numpy）：`tests.test_segmenter`、`tests.test_mt_bili`（本地假接口）、`tests.test_update`、`tests.test_echo`、`tests.test_model_cache`、`tests.test_model_download`、`tests.test_session_store`、`tests.test_glossary`、`tests.test_punctuation`、`tests.test_window_capture`、`tests.test_live_silence`、`tests.test_audio`、`tests.test_single_instance`、`tests.test_diagnostics`、`tests.test_ocr_lang`。PySide6 相关的用例在缺少 Qt 时自动 skip；`tests.test_first_run` 需要 Qt。
+
+CI（`.github/workflows/ci.yml`）包含三个 job：`lint`（ruff）、`test`（纯 numpy 单测）、`ui-smoke`（离屏 UI 冒烟）。本地预提交可用 `pip install pre-commit && pre-commit install`，配置见 `.pre-commit-config.yaml`。
 
 涉及界面改动时再跑 `tests\smoke_ui.py` 并更新 `docs/img` 截图。README 截图用下面的命令生成（不要手工截图）：设备名、显卡型号和带用户名的路径会被换成通用文案，也不抓真实桌面。
 
@@ -52,3 +59,18 @@ docs/           架构、性能、翻译踩坑
 - 新增第三方模型/库时，同步更新 `THIRD_PARTY_NOTICES.md`（尤其是许可证）。
 - 不要提交任何密钥、Token、个人路径或真实会议录音。
 - 每次推送都要递增版本号：`app/config.py` 的 `VERSION` 补丁位加一（1.7.4 → 1.7.5；确需升次版本或主版本时再单独决定），README 里的 `SimulTranslate-vX.Y.Z-win64.zip` 同步改掉，提交信息带版本号，并打同名的 `vX.Y.Z` 附注标签一起推送。
+- 变更记录写在 `CHANGELOG.md`；发布流程见下节；安全相关问题请走私密渠道（`SECURITY.md`），不要公开 Issue 贴可利用细节。
+
+## 发布流程（v1.8.0 起）
+
+1. 更新 `app/config.py` 的 `VERSION`、`README.md` 的 zip 文件名与 `CHANGELOG.md` 对应小节，提交并推送；打附注标签 `vX.Y.Z` 一起推送。
+2. 在仓库根目录构建并打包：
+
+   ```bat
+   .venv\Scripts\python.exe -X utf8 tools\release.py --skip-build --no-publish   :: 只打包 + 算 sha256
+   .venv\Scripts\python.exe -X utf8 tools\release.py                            :: 构建 → 打包 → 发布
+   ```
+
+   脚本会调用 PyInstaller（`SimulTranslate.spec`），把 `dist\SimulTranslate\` 打成 **正斜杠** 条目、顶层目录为 `SimulTranslate/` 的 `dist\SimulTranslate-vX.Y.Z-win64.zip`，并写出同名 `.sha256`；加 `--no-publish` 只打包不发布，`--dry-run` 只打印计划；不加 `--no-publish` 时用 `gh` 创建 / 更新 GitHub Release 并上传 zip 与 `.sha256`（要求标签已推送、`gh auth login` 已完成）。
+3. `SimulTranslate-vX.Y.Z-win64.zip.sha256` 会作为 Release 资产一起上传；客户端 `app/update.py` 发现同名 `.sha256` 资产时，下载后先核对 SHA256 再解压安装（没有该资产时保持旧行为）。发布说明建议同时写出 SHA256。
+4. 发布后可用 `tests\test_update.py` 或 `app.update.check_for_update(current_version="上一个版本", use_cache=False)` 验证更新通道能拿到新版本与 sha256；CI 的 main 分支与标签都应通过。

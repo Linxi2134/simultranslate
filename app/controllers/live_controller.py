@@ -36,6 +36,9 @@ class _Events:
     def stats(self, data: dict) -> None:
         self.ctrl.statsUpdated.emit(dict(data))
 
+    def level(self, value: float) -> None:
+        self.ctrl.level.emit(float(value))
+
 
 class LiveController(QObject):
     partial = Signal(int, str)
@@ -46,6 +49,7 @@ class LiveController(QObject):
     error = Signal(str)
     runningChanged = Signal(bool)
     statsUpdated = Signal(dict)
+    level = Signal(float)  # 输入电平 0..1（RMS dBFS：-60dB → 0，0dBFS → 1）
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -144,6 +148,8 @@ class LiveController(QObject):
         读取 ``self.cfg``，``_finish_utterance`` 读 ``refine``）。``mt_mode`` /
         ``tts`` / ``speech_engine`` / ``s2st_model`` 对应的翻译器/朗读器/在线客户端
         是 ``_setup`` 里按启动时的 cfg 创建的，本次运行内不生效，下次 ``start()`` 才生效。
+        ``pause_on_silence`` 从下一块音频起生效，``punctuation`` 从下一句提交起生效
+        （流水线在喂音频 / 提交整句时逐次读取 ``self.cfg``）。
         管线还在启动中时同样直接赋值（赋值给当前存在的管线对象）。
         """
         pipe = self._pipeline

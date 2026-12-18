@@ -33,6 +33,10 @@ class _Events:
     def error(self, message: str) -> None:
         self.ctrl.error.emit(str(message))
 
+    def region(self, region: ScreenRegion) -> None:
+        """窗口模式：目标窗口客户区变化（移动/缩放/首次捕捉）→ 转发给 UI。"""
+        self.ctrl.regionChanged.emit(region)
+
 
 class ScreenController(QObject):
     lines = Signal(list)
@@ -40,6 +44,9 @@ class ScreenController(QObject):
     error = Signal(str)
     runningChanged = Signal(bool)
     grabRequested = Signal(object)
+    # 窗口模式（ScreenConfig.window_hwnd != 0）：目标窗口的客户区矩形（ScreenRegion）。
+    # 首次捕捉与窗口移动/缩放时发出；最小化/关闭不发（只发 status）。
+    regionChanged = Signal(object)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -91,7 +98,10 @@ class ScreenController(QObject):
         return boot is not None and boot.is_alive() and self._boot_pipe is pipe
 
     def start(self, cfg: ScreenConfig) -> None:
-        if cfg.region is None or not cfg.region.is_valid:
+        # 窗口模式（window_hwnd != 0）不需要框选区域：区域每轮按窗口客户区取
+        if not getattr(cfg, "window_hwnd", 0) and (
+            cfg.region is None or not cfg.region.is_valid
+        ):
             self.error.emit("请先框选屏幕区域（默认 Ctrl+Alt+S）")
             return
         from app.engine.screen_pipeline import ScreenPipeline
@@ -167,10 +177,11 @@ class ScreenController(QObject):
     def update_config(self, cfg: ScreenConfig) -> None:
         """原地替换管线的 cfg（不重建管线、不换翻译器）；不发信号。
 
-        ``region`` / ``interval_s`` / ``src_lang`` / ``tgt_lang`` 从下一轮识别开始生效
-        （周期循环每轮重读 ``self.cfg``）。``mt_mode`` 对应的翻译器是 ``_setup`` 里按
-        启动时的 cfg 解析的，要到下次 ``start()`` 才生效。管线还在启动中时同样直接
-        赋值（赋值给当前存在的管线对象）；没有管线时只记住 cfg，供下次单次翻译使用。
+        ``region`` / ``window_hwnd`` / ``interval_s`` / ``src_lang`` / ``tgt_lang`` 从下一轮
+        识别开始生效（周期循环每轮重读 ``self.cfg``）。``mt_mode`` 对应的翻译器、
+        ``ocr_lang`` 对应的 OCR 引擎都是 ``_setup`` 里按启动时的 cfg 解析的，要到下次
+        ``start()`` 才生效。管线还在启动中时同样直接赋值（赋值给当前存在的管线对象）；
+        没有管线时只记住 cfg，供下次单次翻译使用。
         """
         pipe = self._pipeline
         if pipe is not None:
@@ -205,7 +216,10 @@ class ScreenController(QObject):
         cfg = self._cfg or ScreenConfig(region=region)
         if region is not None:
             cfg.region = region
-        if cfg.region is None:
+        # 窗口模式不需要 region（每轮按窗口客户区取图）
+        if not getattr(cfg, "window_hwnd", 0) and (
+            cfg.region is None or not cfg.region.is_valid
+        ):
             self.error.emit("请先框选屏幕区域（默认 Ctrl+Alt+S）")
             return
         with self._lock:

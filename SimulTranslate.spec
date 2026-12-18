@@ -1,7 +1,13 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_all
 
-datas = [('assets/app.ico', 'assets'), ('assets/app.png', 'assets')]
+datas = [
+    ('assets/app.ico', 'assets'),
+    ('assets/app.png', 'assets'),
+    ('LICENSE', '.'),
+    ('THIRD_PARTY_NOTICES.md', '.'),
+    ('docs/glossary.example.tsv', 'docs'),
+]
 binaries = []
 hiddenimports = ['winrt.windows.media.ocr', 'winrt.windows.globalization', 'winrt.windows.graphics.imaging', 'winrt.windows.storage.streams', 'winrt.windows.foundation', 'winrt.windows.foundation.collections', 'winrt.system']
 tmp_ret = collect_all('rapidocr_onnxruntime')

@@ -1,0 +1,23 @@
+# 本地提交前检查。首次使用：
+#   .venv\Scripts\python.exe -m pip install pre-commit
+#   .venv\Scripts\pre-commit.exe install
+#   .venv\Scripts\pre-commit.exe run --all-files
+#
+# ruff-pre-commit 的 rev 是固定 tag（已在 GitHub 上确认存在），与 CI/lock 中的
+# ruff 0.17.8 对应；升级 ruff 时请同步修改这里的 rev 与 ci.yml 里的 ruff 版本。
+# 除首次安装 hook 环境外，运行时不访问网络。
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.17.8
+    hooks:
+      - id: ruff
+        name: ruff（语法错误 + pyflakes；规则见 pyproject.toml）
+        args: [--fix]
+  - repo: local
+    hooks:
+      - id: compileall
+        name: compileall（编译检查 app / tools / tests）
+        entry: python -m compileall -q app tools tests
+        language: system
+        pass_filenames: false
+        always_run: true

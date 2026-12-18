@@ -20,6 +20,15 @@ from app.engine.mt import Translator as NllbTranslator
 from app.engine.mt_bili import BiliTranslator
 from app.engine.mt_fast import FastTranslator, MODEL_DIRS
 
+try:  # 术语表是纯 Python 的可选增强；模块缺失时退化为恒等变换
+    from app.engine.glossary import apply_glossary
+except ImportError:  # pragma: no cover - 正常安装始终带 glossary.py
+
+    def apply_glossary(text: str, lang: str = "") -> str:  # type: ignore[no-redef]
+        """术语表模块不可用时的兜底：译文原样返回。"""
+        return text
+
+
 log = logging.getLogger(__name__)
 
 __all__ = ["HybridTranslator", "SUPPORTED_MODES", "BILI_MODELS"]
@@ -162,6 +171,11 @@ class HybridTranslator:
             return ""
         src = self._resolve_src(text, src_lang)
         tgt = normalize(tgt_lang)
+        # 术语表只作用在“引擎输出”上：先拿到译文，再做一次性的用户术语替换。
+        return apply_glossary(self._translate_raw(text, src, tgt), tgt)
+
+    def _translate_raw(self, text: str, src: str, tgt: str) -> str:
+        """按已解析的源/目标语言实际路由到各引擎（不含空文本判断与术语表后处理）。"""
         if src == tgt:
             return text
         if self._bili_loaded and self.bili is not None:
@@ -212,19 +226,19 @@ class HybridTranslator:
                 i for i, (dst, src) in enumerate(zip(fixed, texts)) if not dst and (src or "").strip()
             ]
             if not todo:
-                return fixed
+                return [apply_glossary(dst, tgt) for dst in fixed]
             if not self.nllb.models_present:
                 if not any(fixed):
                     raise RuntimeError(self.bili.last_error or "在线翻译失败")
                 self.fallback_reason = f"在线翻译 {len(todo)} 条失败且未安装 NLLB：{self.bili.last_error}"
                 log.warning(self.fallback_reason)
-                return fixed
+                return [apply_glossary(dst, tgt) for dst in fixed]
             nllb = self._ensure_nllb()
             for i in todo:
                 fixed[i] = _fix_terms(nllb.translate(texts[i], src_lang, tgt_lang), texts[i], tgt)
             self.fallback_reason = f"在线翻译 {len(todo)} 条失败，已回退 NLLB：{self.bili.last_error}"
             log.warning(self.fallback_reason)
-            return fixed
+            return [apply_glossary(dst, tgt) for dst in fixed]
         if self._fast_loaded and self.fast is not None:
             tgt = normalize(tgt_lang)
             srcs = [self._resolve_src(t, src_lang) for t in texts]
@@ -234,15 +248,17 @@ class HybridTranslator:
                     fixed: list[str] = []
                     for dst, t in zip(out, texts):
                         if _degenerate(dst):
-                            fixed.append(self.translate(t, srcs[0], tgt))
+                            # 退化条目单独重译；术语表留到列表末尾统一做一次，避免二次替换
+                            fixed.append(self._translate_raw((t or "").strip(), srcs[0], tgt))
                         else:
                             fixed.append(_fix_terms(dst, t, tgt))
-                    return fixed
+                    return [apply_glossary(dst, tgt) for dst in fixed]
                 except Exception as exc:  # noqa: BLE001
                     self.fallback_reason = f"Opus-MT 批量翻译失败，回退 NLLB：{exc}"
                     log.warning(self.fallback_reason)
                     if not self.nllb.models_present:
                         raise
+        # 逐条走 translate：每条输出都在 translate 里应用一次术语表
         return [self.translate(t, src_lang, tgt_lang) for t in texts]
 
     # ------------------------------------------------------------------ 内部

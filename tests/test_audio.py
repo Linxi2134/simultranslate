@@ -15,6 +15,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -249,14 +250,112 @@ class AudioTest(unittest.TestCase):
             self.skipTest("麦克风没返回数据")
 
 
+class _FakeRecorder:
+    """假 soundcard 录音器：按脚本抛错/返回数据，脚本用完后持续返回静音。"""
+
+    def __init__(self, script) -> None:
+        self.script = list(script)
+        self.calls = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def record(self, numframes):
+        self.calls += 1
+        item = self.script.pop(0) if self.script else np.zeros(numframes, dtype=np.float32)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+
+class _StubDeviceSource(A._DeviceSource):
+    """不打开真实设备：_open 直接返回假录音器，用来验证读错误重试逻辑。"""
+
+    is_loopback_required = False
+
+    def __init__(self, recorder, device) -> None:
+        super().__init__(device=device, block_ms=10, allow_fallback=False)
+        self._fake_recorder = recorder
+
+    def _resolve_device(self):
+        return self.device
+
+    def _open_mic(self, sc, device):
+        return object()
+
+    def _open(self, mic):
+        return self._fake_recorder, A.SAMPLE_RATE, 160
+
+
+class AudioRobustnessTest(unittest.TestCase):
+    """设备采集健壮性（假录音器，无需声卡）：瞬时读错误重试、持续错误抛错。"""
+
+    @staticmethod
+    def _device():
+        return AudioDeviceInfo(id="fake-mic", name="假麦克风", is_loopback=False, is_default=True)
+
+    @staticmethod
+    def _wait(predicate, timeout: float = 3.0) -> bool:
+        deadline = time.perf_counter() + timeout
+        while time.perf_counter() < deadline:
+            if predicate():
+                return True
+            time.sleep(0.01)
+        return bool(predicate())
+
+    def test_transient_read_errors_are_retried(self):
+        rec = _FakeRecorder(
+            [
+                RuntimeError("瞬时抖动"),
+                None,
+                np.zeros(160, np.float32),
+                RuntimeError("又抖一下"),
+                np.ones(160, np.float32),
+            ]
+        )
+        src = _StubDeviceSource(rec, self._device())
+        with mock.patch.object(A, "_sc", lambda: None), mock.patch.object(
+            A, "_READ_RETRY_WAIT", 0.005
+        ):
+            src.start()
+            try:
+                ok = self._wait(lambda: src.frames >= 320)
+            finally:
+                src.stop()
+        self.assertTrue(ok, f"瞬时错误后没有恢复采集（frames={src.frames}, error={src.error}）")
+        self.assertIsNone(src.error)
+        self.assertGreaterEqual(src.blocks, 2)
+        self.assertGreaterEqual(rec.calls, 5)
+
+    def test_persistent_read_errors_eventually_fail(self):
+        rec = _FakeRecorder([RuntimeError("设备挂了")] * 20)
+        src = _StubDeviceSource(rec, self._device())
+        with mock.patch.object(A, "_sc", lambda: None), mock.patch.object(
+            A, "_READ_RETRY_WAIT", 0.005
+        ):
+            src.start()
+            try:
+                ok = self._wait(lambda: src.error is not None)
+            finally:
+                src.stop()
+        self.assertTrue(ok, "持续读失败没有上报错误")
+        self.assertIn("录音失败", src.error or "")
+        self.assertEqual(src.frames, 0)
+
+
 def main() -> int:
     print("=== 音频设备 ===")
     for d in A.list_devices():
         print(f"  {'LOOP' if d.is_loopback else 'MIC '} {d.label()}  id={d.id}")
     print(f"  default_loopback = {A.default_loopback()}")
-    result = unittest.TextTestRunner(verbosity=2).run(
-        unittest.TestLoader().loadTestsFromTestCase(AudioTest)
-    )
+    loader = unittest.TestLoader()
+    suite = unittest.TestSuite()
+    suite.addTests(loader.loadTestsFromTestCase(AudioTest))
+    suite.addTests(loader.loadTestsFromTestCase(AudioRobustnessTest))
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
     return 0 if result.wasSuccessful() else 1
 
 

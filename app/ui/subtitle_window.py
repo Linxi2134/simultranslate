@@ -121,6 +121,7 @@ class SubtitleStyle:
     max_lines: int = 3
     idle_hide_s: float = 12.0
     width: int = 1100
+    reduce_motion: bool = False   # 不做空闲淡出动画：到点直接隐藏
 
 
 def _clamp(v: float, lo: float, hi: float) -> float:
@@ -402,6 +403,7 @@ class SubtitleWindow(QWidget):
         max_lines: int | None = None,
         idle_hide_s: float | None = None,
         width: int | None = None,
+        reduce_motion: bool | None = None,
     ) -> None:
         """应用字幕样式；参数为 None 时保持当前值。"""
         s = self._style
@@ -423,6 +425,8 @@ class SubtitleWindow(QWidget):
             s.idle_hide_s = max(0.0, float(idle_hide_s))
         if width is not None:
             s.width = max(360, int(width))
+        if reduce_motion is not None:
+            s.reduce_motion = bool(reduce_motion)
 
         for item in self._lines:
             item.set_style(s.font_size, s.show_original)
@@ -709,6 +713,15 @@ class SubtitleWindow(QWidget):
 
     def _fade_out(self) -> None:
         if not self.isVisible():
+            return
+        if self._style.reduce_motion:
+            # 减少动效：不做淡出，直接隐藏（不播放动画，也不改变窗口不透明度曲线）
+            self._anim.stop()
+            self._fading = False
+            self._idle_hidden = True
+            self.hide()
+            self.setWindowOpacity(self._style.opacity)
+            self.visibilityChanged.emit(False)
             return
         self._anim.stop()
         self._anim.setStartValue(float(self.windowOpacity()))

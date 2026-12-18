@@ -97,6 +97,8 @@ class LiveConfig:
     mt_mode: str = "quality"  # quality | fast | bili(-2b/-9b/-35b)
     speech_engine: str = "local"  # local | s2tt-2b | s2tt-9b
     s2st_model: str = ""          # "" | 2b | 9b
+    pause_on_silence: bool = True  # 长时间静音时暂停识别（省 CPU），有声音自动恢复
+    punctuation: bool = True       # 为流式识别的整句补标点（流式 ASR 本身不输出标点）
 
 
 @dataclass
@@ -108,6 +110,9 @@ class ScreenConfig:
     cover: bool = False
     min_score: float = 0.5
     mt_mode: str = "quality"  # quality | fast
+    window_hwnd: int = 0        # 0 = 按 region 截图；非 0 = 持续捕捉该窗口（区域由窗口位置决定）
+    window_title: str = ""      # 仅用于界面显示与日志
+    ocr_lang: str = "auto"      # auto | off | Windows OCR 语言标签（如 ja-JP、ko-KR）
 
 
 @dataclass

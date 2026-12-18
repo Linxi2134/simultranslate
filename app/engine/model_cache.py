@@ -1,7 +1,8 @@
 """模型单例缓存：同传与屏幕翻译共享 ASR/MT/OCR/TTS，避免重复加载与内存翻倍。
 
 - ``get_translator(mode)``：按模式返回 HybridTranslator（fast/quality 各一个）。
-- ``get_asr()`` / ``get_ocr()`` / ``get_tts()``：进程内单例。
+- ``get_asr()`` / ``get_ocr()`` / ``get_tts()``：进程内单例；``get_ocr`` 按 Windows OCR
+  语言偏好（``windows_lang``）区分引擎，语言变化时替换旧引擎。
 - ``preload(mode)``：后台线程预热翻译+识别模型，首次点「开始」无需等待。
 """
 from __future__ import annotations
@@ -16,6 +17,7 @@ _state_lock = threading.RLock()
 _translators: dict[str, object] = {}
 _asr = None
 _ocr = None
+_ocr_lang = "auto"  # 当前 _ocr 对应的 windows_lang 偏好（规范化后）
 _tts = None
 _preload_thread: threading.Thread | None = None
 
@@ -105,13 +107,33 @@ def get_asr(num_threads: int = 2):
         return _asr
 
 
-def get_ocr(min_score: float = 0.5, num_threads: int = 4):
-    global _ocr
+def _norm_ocr_lang(windows_lang: str | None) -> str:
+    """规范化 OCR 语言偏好：None / 空白 → ``auto``，其余去首尾空白。"""
+    return (str(windows_lang) if windows_lang is not None else "").strip() or "auto"
+
+
+def get_ocr(min_score: float = 0.5, num_threads: int = 4, windows_lang: str = "auto"):
+    """返回进程内共享的 OCR 引擎；``windows_lang`` 是缓存键的一部分。
+
+    只保留一个 OCR 引擎（onnx 模型常驻内存）：语言偏好不同（大小写不敏感）时关闭旧引擎、
+    按新语言重建；相同语言重复调用返回同一个对象。默认 ``auto`` 与旧行为一致。
+    """
+    global _ocr, _ocr_lang
     from app.engine.ocr import OcrEngine
 
+    lang = _norm_ocr_lang(windows_lang)
     with _lock:
+        if _ocr is not None and _ocr_lang.lower() != lang.lower():
+            old = _ocr
+            _ocr = None
+            _ocr_lang = "auto"
+            try:
+                old.close()
+            except Exception:  # noqa: BLE001 - 旧引擎清理失败不应阻断新建
+                pass
         if _ocr is None:
-            _ocr = OcrEngine(min_score=min_score, num_threads=num_threads)
+            _ocr = OcrEngine(min_score=min_score, num_threads=num_threads, windows_lang=lang)
+            _ocr_lang = lang
         return _ocr
 
 
@@ -169,7 +191,7 @@ def preload(mode: str = "fast") -> threading.Thread:
 
 
 def shutdown() -> None:
-    global _asr, _ocr, _tts
+    global _asr, _ocr, _ocr_lang, _tts
     with _lock:
         for tr in _translators.values():
             try:
@@ -184,6 +206,7 @@ def shutdown() -> None:
             except Exception:  # noqa: BLE001
                 pass
         _asr = _ocr = _tts = None
+        _ocr_lang = "auto"
     with _state_lock:
         _states.clear()
         _online_keys.clear()

@@ -2,11 +2,17 @@
 
 组装：QApplication → 主题 → 控制器 → 主窗口（内含字幕窗/悬浮面板/托盘）
 → 全局热键 → 可选自动启动。
+
+运行时基础设施：
+- 日志轮转（RotatingFileHandler，约 5MB × 5 份历史）；
+- 单实例保护（app.single_instance：已有实例时唤起其窗口后本进程退出）；
+- 诊断导出（--diagnostics [PATH]，在创建 QApplication 之前完成并退出）。
 """
 from __future__ import annotations
 
 import argparse
 import logging
+import logging.handlers
 import os
 import sys
 import traceback
@@ -24,7 +30,13 @@ def _setup_logging() -> None:
     if any(isinstance(h, logging.FileHandler) for h in root.handlers):
         return
     try:
-        fh = logging.FileHandler(LOG_DIR / "app.log", encoding="utf-8")
+        # 日志轮转：单文件约 5MB，最多保留 5 个历史文件（app.log.1 ~ app.log.5）
+        fh = logging.handlers.RotatingFileHandler(
+            LOG_DIR / "app.log",
+            maxBytes=5 * 1024 * 1024,
+            backupCount=5,
+            encoding="utf-8",
+        )
         fh.setFormatter(fmt)
         root.addHandler(fh)
     except Exception:  # noqa: BLE001
@@ -37,7 +49,14 @@ def _setup_logging() -> None:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(prog=APP_NAME, description=f"{APP_NAME_CN} {VERSION}")
+    p = argparse.ArgumentParser(
+        prog=APP_NAME,
+        description=f"{APP_NAME_CN} {VERSION}",
+        epilog=(
+            "环境变量：SIMULTRANS_ALLOW_MULTI=1（或 true/yes）跳过单实例保护，"
+            "允许同时运行多个实例；--offscreen 自检模式同样不启用单实例保护。"
+        ),
+    )
     p.add_argument("--live", action="store_true", help="启动后立即开始实时同传")
     p.add_argument("--file", default="", help="用音频文件模拟系统声音（同传自测/演示）")
     p.add_argument("--screen", action="store_true", help="启动后立即开始屏幕翻译（用上次区域）")
@@ -52,14 +71,119 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="翻译引擎",
     )
     p.add_argument("--hide-main", action="store_true", help="启动后隐藏主窗口（只留字幕/悬浮面板）")
+    p.add_argument(
+        "--diagnostics",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="PATH",
+        help="导出诊断信息 zip 到 PATH（省略 PATH 则写入系统临时目录）后退出，不启动界面",
+    )
     p.add_argument("--offscreen", action="store_true", help="无界面自检模式")
     return p.parse_args(argv)
+
+
+# --------------------------------------------------------------------------
+# 运行时辅助：诊断导出 / 单实例唤起 / 热键通知 / 首次运行向导
+# --------------------------------------------------------------------------
+def _print_stdout(text: str) -> None:
+    """向 stdout 打印一行；窗口化 EXE 中 sys.stdout 可能为 None，任何失败都静默。"""
+    out = sys.stdout
+    if out is None:
+        return
+    try:
+        print(text, file=out, flush=True)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _export_diagnostics(dest: str = "") -> int:
+    """``--diagnostics``：写出诊断 zip 并打印路径；成功返回 0，失败返回 1。
+
+    不创建 QApplication，纯标准库路径即可工作（也适用于无控制台的窗口化 EXE）。
+    """
+    try:
+        from app.diagnostics import write_diagnostics_zip
+
+        text = dest.strip() if isinstance(dest, str) else ""
+        zip_path = write_diagnostics_zip(text or None)
+    except Exception as exc:  # noqa: BLE001
+        log.error("诊断信息导出失败：%s", exc)
+        try:
+            if sys.stderr is not None:
+                print(f"诊断信息导出失败：{exc}", file=sys.stderr, flush=True)
+        except Exception:  # noqa: BLE001
+            pass
+        return 1
+    log.info("诊断信息已导出：%s", zip_path)
+    _print_stdout(str(zip_path))
+    return 0
+
+
+def _notify_hotkeys_ready(win, hotkeys) -> None:
+    """热键注册后通知窗口（新版 UI 提供 on_hotkeys_ready；旧版/测试替身没有则跳过）。"""
+    callback = getattr(win, "on_hotkeys_ready", None)
+    if not callable(callback):
+        return
+    try:
+        callback(hotkeys)
+    except Exception:  # noqa: BLE001 - 热键提示失败不影响主流程
+        log.exception("on_hotkeys_ready 回调失败")
+
+
+def _schedule_first_run(win) -> None:
+    """窗口显示后延迟调度首次运行向导；是否弹出由 UI 依据 settings.first_run_done 决定。"""
+    callback = getattr(win, "maybe_show_first_run", None)
+    if not callable(callback):
+        return
+
+    def _invoke() -> None:
+        try:
+            callback()
+        except Exception:  # noqa: BLE001 - 向导异常不影响主流程
+            log.exception("首次运行向导启动失败")
+
+    try:
+        from PySide6.QtCore import QTimer
+
+        QTimer.singleShot(400, _invoke)
+    except Exception:  # noqa: BLE001
+        log.exception("首次运行向导调度失败")
+
+
+def _show_window_from_other_instance(win) -> None:
+    """另一个实例请求唤起时显示主窗口（优先 on_external_show，其次从托盘恢复）。"""
+    if win is None:
+        return
+    handler = getattr(win, "on_external_show", None)
+    if callable(handler):
+        try:
+            handler()
+            return
+        except Exception:  # noqa: BLE001 - 回退到通用显示逻辑
+            log.exception("on_external_show 回调失败，改用默认唤起方式")
+    try:
+        restore = getattr(win, "_restore_from_tray", None)
+        if callable(restore):
+            restore()
+        else:
+            win.showNormal()
+            win.raise_()
+            win.activateWindow()
+    except Exception:  # noqa: BLE001
+        try:
+            win.showNormal()
+            win.raise_()
+            win.activateWindow()
+        except Exception:  # noqa: BLE001
+            log.exception("唤起已有实例的主窗口失败")
 
 
 class Application:
     def __init__(self, qapp, args: argparse.Namespace) -> None:
         self.qapp = qapp
         self.args = args
+        self._instance = None  # 单实例守卫（由 main() 注入，退出时释放）
         self.settings: AppSettings = AppSettings.load()
 
         from app.controllers.live_controller import LiveController
@@ -95,6 +219,8 @@ class Application:
 
         self.hotkeys = Hotkeys(self.win)
         self.win.bind_hotkeys(self.hotkeys)
+        # bind_hotkeys 已做一次临时注册（hwnd=0）：刷新一次热键状态（此时通常未注册成功）
+        _notify_hotkeys_ready(self.win, self.hotkeys)
         qapp.aboutToQuit.connect(self.on_quit)
 
         self.win.log(f"{APP_NAME_CN} v{VERSION} 已启动")
@@ -170,11 +296,21 @@ class Application:
             self.hotkeys.unregister()
         except Exception:  # noqa: BLE001
             pass
+        try:
+            inst = getattr(self, "_instance", None)
+            if inst is not None:
+                inst.release()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def main(argv: list[str] | None = None) -> int:
     _setup_logging()
     args = parse_args(argv)
+
+    # 诊断导出：必须在创建 QApplication / 任何界面相关工作之前完成并退出
+    if args.diagnostics is not None:
+        return _export_diagnostics(args.diagnostics)
 
     # 必须在创建 QApplication 之前声明 DPI 感知，否则 Win32 坐标会被虚拟化
     try:
@@ -206,7 +342,57 @@ def main(argv: list[str] | None = None) -> int:
 
     sys.excepthook = excepthook
 
+    # ---- 单实例保护 -------------------------------------------------------
+    # --offscreen 自检不启用（测试时正式实例可以同时开着）；环境变量
+    # SIMULTRANS_ALLOW_MULTI=1/true/yes 显式允许多开。拿不到锁时通知已有实例
+    # 显示窗口，本进程直接以 0 退出。
+    allow_multi = os.environ.get("SIMULTRANS_ALLOW_MULTI", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    instance = None
+    if not args.offscreen and not allow_multi:
+        from app.single_instance import SingleInstance
+
+        instance = SingleInstance(APP_NAME)
+        try:
+            acquired = instance.try_acquire()
+        except Exception:  # noqa: BLE001 - 守卫自身异常绝不阻塞启动
+            log.exception("单实例保护异常，跳过")
+            acquired = True
+        if not acquired:
+            try:
+                instance.notify_existing()
+            except Exception:  # noqa: BLE001
+                log.exception("通知已有实例失败")
+            log.info("已有实例在运行，本进程退出")
+            try:
+                instance.release()
+            except Exception:  # noqa: BLE001
+                pass
+            return 0
+
     obj = Application(app, args)
+
+    if instance is not None:
+        obj._instance = instance
+        holder: dict[str, Application] = {"app": obj}
+
+        def _on_show_request() -> None:
+            owner = holder.get("app")
+            _show_window_from_other_instance(getattr(owner, "win", None))
+
+        # 主实例启动唤起监听；第二个实例发来 "show" 时显示/恢复主窗口
+        try:
+            instance.listen(_on_show_request)
+        except Exception:  # noqa: BLE001 - 唤起服务失败不影响启动
+            log.exception("单实例唤起服务启动失败")
+        try:
+            app.aboutToQuit.connect(instance.release)
+        except Exception:  # noqa: BLE001
+            log.exception("注册单实例释放回调失败")
+
     if args.offscreen:
         QTimer.singleShot(2500, app.quit)
         return app.exec()
@@ -217,6 +403,8 @@ def main(argv: list[str] | None = None) -> int:
         obj.hotkeys.register(int(obj.win.winId()))
     except Exception as exc:  # noqa: BLE001
         obj.win.log(f"全局热键注册失败：{exc}")
+    # 真实 HWND 注册成功或失败后都通知窗口刷新热键状态与冲突提醒
+    _notify_hotkeys_ready(obj.win, obj.hotkeys)
     try:
         from app.engine import model_cache
 
@@ -227,6 +415,8 @@ def main(argv: list[str] | None = None) -> int:
     obj.autostart()
     if args.hide_main:
         obj.win.hide()
+    # 首次运行向导：窗口显示后延迟调度（offscreen 已在上方提前返回，不弹任何对话框）
+    _schedule_first_run(obj.win)
     return app.exec()
 
 

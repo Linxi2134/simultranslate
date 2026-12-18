@@ -114,6 +114,7 @@ class FakeLiveController(QObject):
     status = Signal(str)
     error = Signal(str)
     runningChanged = Signal(bool)
+    level = Signal(float)
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -196,6 +197,11 @@ def capture(widget, path: Path) -> bool:
     widget.repaint()
     app = QApplication.instance()
     if app is not None:
+        # 截图（尤其 --docs 的 README 图）不要带键盘焦点环；真实界面里焦点环是刻意保留的
+        if getattr(ARGS, "docs", False):
+            focus = app.focusWidget()
+            if focus is not None:
+                focus.clearFocus()
         app.processEvents()
     pix = widget.grab()
     if pix.isNull():
@@ -358,6 +364,7 @@ def main() -> int:
     def feed_data() -> None:
         try:
             live.runningChanged.emit(True)
+            live.level.emit(0.62)  # 输入电平条要有可见填充（README 截图别只剩空轨道）
             live.partial.emit(7, "今天我们来聊一聊本地实时翻译的实现思路")
             for i, (src, dst, lat) in enumerate(LIVE_SAMPLES[:4]):
                 live.translated.emit(i + 1, src, dst, lat)

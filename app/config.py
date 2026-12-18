@@ -13,7 +13,7 @@ from pathlib import Path
 
 APP_NAME = "SimulTranslate"
 APP_NAME_CN = "同传小译"
-VERSION = "1.7.5"
+VERSION = "1.8.0"
 
 ASR_MODEL_NAME = "sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20"
 MT_MODEL_NAME = "nllb-200-distilled-600M-ct2-int8"
@@ -104,6 +104,8 @@ class LiveSettings:
     refine: bool = True  # 句末整句重译（更准，延迟略增）
     speech_engine: str = "local"  # local | s2tt-2b | s2tt-9b
     s2st_model: str = ""          # "" | 2b | 9b（语音译语音）
+    pause_on_silence: bool = True   # 静音自动暂停识别（省 CPU），有声音自动恢复
+    punctuation: bool = True        # 为整句字幕补标点
 
 
 @dataclass
@@ -130,6 +132,9 @@ class ScreenSettings:
     show_original: bool = False
     panel_pos: list[int] | None = None  # 用户拖动的面板位置 [x, y]（逻辑像素）
     panel_size: list[int] | None = None  # 用户拖动缩放的面板尺寸 [w, h]
+    window_hwnd: int = 0          # 上次捕捉的窗口（0 = 框选区域）
+    window_title: str = ""        # 窗口标题（窗口关闭后用于提示）
+    ocr_lang: str = "auto"        # auto | off（只用 RapidOCR）| Windows OCR 语言标签
 
 
 @dataclass
@@ -158,6 +163,14 @@ class AppSettings:
     skipped_version: str = ""       # 用户选择「忽略此版本」的版本号
     ui_preset: str = "standard"
     last_region: dict | None = None
+    region_presets: list[dict] = field(default_factory=list)  # [{name, region:{...}}]
+    glossary_path: str = ""         # 术语表文件（TSV/CSV/JSON），空 = 未配置
+    glossary_enabled: bool = True
+    history_enabled: bool = True    # 会话结束后保存到历史记录
+    history_keep: int = 20          # 最多保留的历史会话数
+    first_run_done: bool = False    # 首次运行向导是否已完成（或用户选择跳过）
+    reduce_motion: bool = False     # 减少界面动画
+    hotkey_banner_dismissed: bool = False  # 用户已关掉启动时的热键冲突提醒条
 
     def save(self, path: Path | None = None) -> None:
         p = path or CONFIG_PATH
@@ -202,6 +215,25 @@ class AppSettings:
             cfg.download_threads = max(1, min(16, data["download_threads"]))
         if data.get("ui_preset") in UI_PRESETS:
             cfg.ui_preset = data["ui_preset"]
+        if isinstance(data.get("region_presets"), list):
+            cfg.region_presets = [
+                p for p in data["region_presets"]
+                if isinstance(p, dict) and isinstance(p.get("region"), dict)
+            ]
+        if isinstance(data.get("glossary_path"), str):
+            cfg.glossary_path = data["glossary_path"]
+        if isinstance(data.get("glossary_enabled"), bool):
+            cfg.glossary_enabled = data["glossary_enabled"]
+        if isinstance(data.get("history_enabled"), bool):
+            cfg.history_enabled = data["history_enabled"]
+        if isinstance(data.get("history_keep"), int):
+            cfg.history_keep = max(0, min(200, data["history_keep"]))
+        if isinstance(data.get("first_run_done"), bool):
+            cfg.first_run_done = data["first_run_done"]
+        if isinstance(data.get("reduce_motion"), bool):
+            cfg.reduce_motion = data["reduce_motion"]
+        if isinstance(data.get("hotkey_banner_dismissed"), bool):
+            cfg.hotkey_banner_dismissed = data["hotkey_banner_dismissed"]
         for key, attr in (("live_mt_mode", "live_mt_mode"), ("screen_mt_mode", "screen_mt_mode")):
             if data.get(key) in MT_MODES:
                 setattr(cfg, attr, data[key])

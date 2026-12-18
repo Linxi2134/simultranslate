@@ -24,6 +24,7 @@ from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, QSize, Qt, QTimer, Q
 from PySide6.QtGui import (
     QBrush,
     QColor,
+    QCursor,
     QDesktopServices,
     QFont,
     QGuiApplication,
@@ -37,14 +38,18 @@ from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
     QComboBox,
+    QDialog,
     QDoubleSpinBox,
     QFileDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QMenu,
     QMessageBox,
@@ -61,6 +66,7 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QTableWidget,
     QTableWidgetItem,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
@@ -393,10 +399,59 @@ class _StatusLabel(QLabel):
         painter.end()
 
 
+class _LevelMeter(QWidget):
+    """输入电平条：细长圆角轨道，填充长度跟随 0~1 的电平值。
+
+    绿 → 琥珀两段色：到 -6 dB 以下仍是绿，接近满刻度变琥珀提醒可能削波。
+    """
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._value = 0.0
+        self.setFixedHeight(8)
+        self.setMinimumWidth(80)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setAccessibleName("音频输入电平")
+
+    def value(self) -> float:
+        return self._value
+
+    def set_value(self, value: float) -> None:  # noqa: N802
+        try:
+            v = max(0.0, min(1.0, float(value)))
+        except (TypeError, ValueError):
+            v = 0.0
+        if abs(v - self._value) < 0.005:
+            return
+        self._value = v
+        self.setToolTip(f"输入电平 {v * 100:.0f}%")
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+        r = QRectF(0, 0, self.width(), self.height())
+        radius = r.height() / 2
+        track = QColor(theme.TEXT)
+        track.setAlphaF(0.10)
+        painter.setBrush(track)
+        painter.drawRoundedRect(r, radius, radius)
+        w = r.width() * self._value
+        if w >= 1.0:
+            color = QColor(theme.WARNING if self._value >= 0.88 else theme.SUCCESS)
+            painter.setBrush(color)
+            painter.drawRoundedRect(QRectF(0, 0, max(w, r.height()), r.height()), radius, radius)
+        painter.end()
+
+
 def _make_card(
-    title: str, subtitle: str = "", hint: str = ""
+    title: str,
+    subtitle: str = "",
+    hint: str = "",
+    header_tools: QWidget | None = None,
 ) -> tuple[QFrame, QVBoxLayout]:
-    """返回 (卡片, 内容布局)；``hint`` 显示在标题行右侧。"""
+    """返回 (卡片, 内容布局)；``hint`` / ``header_tools`` 显示在标题行右侧。"""
     card = QFrame()
     card.setObjectName("Card")
     lay = QVBoxLayout(card)
@@ -417,6 +472,8 @@ def _make_card(
         s.setWordWrap(True)
         col.addWidget(s)
     head.addLayout(col, 1)
+    if header_tools is not None:
+        head.addWidget(header_tools, 0, Qt.AlignmentFlag.AlignVCenter)
     if hint:
         h = QLabel(hint, card)
         h.setObjectName("CardHint")
@@ -532,6 +589,147 @@ def _make_nav_icon(kind: str, color: str) -> QIcon:
 # --------------------------------------------------------------------------
 # 主窗口
 # --------------------------------------------------------------------------
+class _HistoryDialog(QDialog):
+    """历史记录浏览：左侧会话列表，右侧预览，可导出 / 删除。"""
+
+    def __init__(self, parent: QWidget | None, store) -> None:
+        super().__init__(parent)
+        self._store = store
+        self._sessions: list = []
+        self.setWindowTitle("历史记录")
+        self.resize(900, 580)
+        lay = QVBoxLayout(self)
+        body = QHBoxLayout()
+        body.setSpacing(12)
+        self.list = QListWidget(self)
+        self.list.setFixedWidth(320)
+        self.list.currentRowChanged.connect(self._on_row_changed)
+        body.addWidget(self.list)
+        self.preview = QPlainTextEdit(self)
+        self.preview.setReadOnly(True)
+        self.preview.setPlaceholderText("选择一条历史会话查看内容")
+        body.addWidget(self.preview, 1)
+        lay.addLayout(body, 1)
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self.count_label = QLabel("", self)
+        self.count_label.setObjectName("Hint")
+        row.addWidget(self.count_label, 1)
+        self.btn_export = QPushButton("导出选中…", self)
+        self.btn_export.setObjectName("GhostBtn")
+        self.btn_export.clicked.connect(self._export_selected)
+        row.addWidget(self.btn_export)
+        self.btn_delete = QPushButton("删除选中", self)
+        self.btn_delete.setObjectName("GhostBtn")
+        self.btn_delete.clicked.connect(self._delete_selected)
+        row.addWidget(self.btn_delete)
+        btn_dir = QPushButton("打开历史目录", self)
+        btn_dir.setObjectName("GhostBtn")
+        btn_dir.clicked.connect(self._open_directory)
+        row.addWidget(btn_dir)
+        btn_close = QPushButton("关闭", self)
+        btn_close.setObjectName("PrimaryBtn")
+        btn_close.clicked.connect(self.accept)
+        row.addWidget(btn_close)
+        lay.addLayout(row)
+        self._reload()
+
+    def _reload(self) -> None:
+        try:
+            self._sessions = list(self._store.list())
+        except Exception as exc:  # noqa: BLE001
+            log.debug("读取历史记录失败: %s", exc)
+            self._sessions = []
+        self.list.blockSignals(True)
+        self.list.clear()
+        for s in self._sessions:
+            stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(float(getattr(s, "started_at", 0) or 0)))
+            tag = "同传" if str(getattr(s, "mode", "")) == "live" else "屏幕翻译"
+            item = QListWidgetItem(f"{stamp} · {tag} · {getattr(s, 'summary', '')}")
+            item.setData(Qt.ItemDataRole.UserRole, getattr(s, "id", ""))
+            self.list.addItem(item)
+        self.list.blockSignals(False)
+        if self._sessions:
+            self.count_label.setText(f"共 {len(self._sessions)} 条历史")
+            self.list.setCurrentRow(0)
+        else:
+            self.count_label.setText("还没有历史记录（开始同传或屏幕翻译后自动保存）")
+            self.preview.setPlainText("")
+        enabled = bool(self._sessions)
+        self.btn_export.setEnabled(enabled)
+        self.btn_delete.setEnabled(enabled)
+
+    def _current(self):
+        row = self.list.currentRow()
+        if 0 <= row < len(self._sessions):
+            return self._sessions[row]
+        return None
+
+    def _on_row_changed(self, _row: int) -> None:
+        s = self._current()
+        if s is None:
+            self.preview.setPlainText("")
+            return
+        try:
+            from app.exporters import to_txt
+
+            text = to_txt(getattr(s, "entries", []) or [], bilingual=True)
+        except Exception as exc:  # noqa: BLE001
+            text = f"（无法读取：{exc}）"
+        if not text:
+            text = "（这次会话没有记录）"
+        if len(text) > 120_000:
+            text = text[:120_000] + "\n…（内容较长，已截断预览；导出不截断）"
+        self.preview.setPlainText(text)
+
+    def _export_selected(self) -> None:
+        s = self._current()
+        if s is None:
+            return
+        base = Path.home() / "Documents"
+        if not base.is_dir():
+            base = Path.home()
+        default = str(base / f"{getattr(s, 'id', 'history')}.srt")
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "导出会话",
+            default,
+            "SRT 字幕 (*.srt);;纯文本 (*.txt);;Markdown (*.md);;JSON (*.json)",
+        )
+        if not path:
+            return
+        try:
+            from app.exporters import export_transcript
+
+            out = export_transcript(path, getattr(s, "entries", []) or [])
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "导出失败", str(exc))
+            return
+        QToolTip.showText(QCursor.pos(), f"已导出到 {out}")
+
+    def _delete_selected(self) -> None:
+        s = self._current()
+        if s is None:
+            return
+        answer = QMessageBox.question(
+            self, "删除历史", f"删除这条会话记录？\n{getattr(s, 'id', '')}"
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            self._store.delete(str(getattr(s, "id", "")))
+        except Exception as exc:  # noqa: BLE001
+            log.debug("删除历史失败: %s", exc)
+        self._reload()
+
+    def _open_directory(self) -> None:
+        try:
+            self._store.directory.mkdir(parents=True, exist_ok=True)
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._store.directory)))
+        except Exception as exc:  # noqa: BLE001
+            log.debug("打开历史目录失败: %s", exc)
+
+
 class MainWindow(QMainWindow):
     start_live = Signal()
     stop_live = Signal()
@@ -581,6 +779,12 @@ class MainWindow(QMainWindow):
         self._translated_count = 0
         self._region: ScreenRegion | None = None
         self._last_screen_lines: list[TranslatedLine] = []
+        #: 本次会话的记录（导出 / 历史用）；_sessions[mode] 持有同名的 Session
+        self._live_entries: list = []
+        self._screen_entries: list = []
+        self._sessions: dict[str, object] = {"live": None, "screen": None}
+        self._session_store = None
+        self._screen_sig = None
         self._panel_user_closed = False
         self._audio_file = ""
         self._tray = None
@@ -640,6 +844,9 @@ class MainWindow(QMainWindow):
         for combo in (self.cb_src_lang, self.cb_tgt_lang):
             combo.currentIndexChanged.connect(self._push_live_config)
         self.cb_refine.toggled.connect(self._push_live_config)
+        self.cb_live_punct.toggled.connect(self._push_live_config)
+        self.cb_live_silence.toggled.connect(self._push_live_config)
+        self.cb_reduce_motion.toggled.connect(self._on_reduce_motion_toggled)
         self.sb_interval.valueChanged.connect(self._push_screen_config)
         self.cb_screen_tgt.currentIndexChanged.connect(self._push_screen_config)
         self.cb_sub_click.toggled.connect(self._on_sub_click_toggled)
@@ -809,7 +1016,9 @@ class MainWindow(QMainWindow):
         self.stack.addWidget(self._scroll_page(self._build_models_page()))
         self.stack.addWidget(self._scroll_page(self._build_settings_page()))
         self.update_banner = self._build_update_banner(content)
+        self.warn_banner = self._build_warn_banner(content)
         content_lay.addWidget(self.update_banner)
+        content_lay.addWidget(self.warn_banner)
         content_lay.addWidget(self.stack, 1)
 
         self.log_view = QPlainTextEdit(content)
@@ -910,6 +1119,7 @@ class MainWindow(QMainWindow):
         self._btn_theme = _WinBtn("theme", self.titlebar)
         self._btn_theme.setObjectName("IconBtn")
         self._btn_theme.setToolTip("外观：跟随系统 / 浅色 / 深色")
+        self._btn_theme.setAccessibleName("切换外观主题")
         self._btn_theme.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_theme.clicked.connect(self._show_theme_menu)
         tb.addWidget(self._btn_theme, 0, vcenter)
@@ -918,18 +1128,21 @@ class MainWindow(QMainWindow):
         self._btn_min = _WinBtn("min", self.titlebar)
         self._btn_min.setObjectName("WinBtn")
         self._btn_min.setToolTip("最小化")
+        self._btn_min.setAccessibleName("最小化")
         self._btn_min.clicked.connect(self.showMinimized)
         tb.addWidget(self._btn_min, 0, vcenter)
 
         self._btn_max = _WinBtn("max", self.titlebar)
         self._btn_max.setObjectName("WinBtn")
         self._btn_max.setToolTip("最大化")
+        self._btn_max.setAccessibleName("最大化或还原")
         self._btn_max.clicked.connect(self._toggle_max)
         tb.addWidget(self._btn_max, 0, vcenter)
 
         self._btn_close = _WinBtn("close", self.titlebar)
         self._btn_close.setObjectName("WinCloseBtn")
         self._btn_close.setToolTip("关闭")
+        self._btn_close.setAccessibleName("关闭窗口")
         self._btn_close.clicked.connect(self.close)
         tb.addWidget(self._btn_close, 0, vcenter)
         return self.titlebar
@@ -1199,6 +1412,17 @@ class MainWindow(QMainWindow):
         status_row, self._live_dot, self.live_status = _status_row(ctl_card, "就绪")
         ctl_lay.addLayout(status_row)
 
+        # ---- 输入电平：静音暂停 / 设备没声音时最直观的排查线索 ----
+        lvl_row = QHBoxLayout()
+        lvl_row.setContentsMargins(0, 0, 0, 0)
+        lvl_row.setSpacing(8)
+        lvl_cap = QLabel("输入电平", ctl_card)
+        lvl_cap.setObjectName("Hint")
+        self._level_meter = _LevelMeter(ctl_card)
+        lvl_row.addWidget(lvl_cap)
+        lvl_row.addWidget(self._level_meter, 1)
+        ctl_lay.addLayout(lvl_row)
+
         row = QHBoxLayout()
         row.setSpacing(8)
         self.btn_start_live = QPushButton("开始同传", ctl_card)
@@ -1249,8 +1473,9 @@ class MainWindow(QMainWindow):
         lay.addLayout(top)
 
         # ---- 最近字幕 ----
+        live_tools = self._make_list_tools("live")
         sub_card, sub_lay = _make_card(
-            "最近字幕", "", "原文灰 · 译文亮 · 新内容置顶"
+            "最近字幕", "", "原文灰 · 译文亮 · 新内容置顶", live_tools
         )
         self.live_table = self._make_table(
             ["时间", "原文", "译文", "延迟"], sub_card, "等待字幕：点击“开始同传”后这里实时出现双语字幕"
@@ -1299,6 +1524,53 @@ class MainWindow(QMainWindow):
         self.region_info.setWordWrap(True)
         region_lay.addWidget(self.region_info)
 
+        # ---- 区域预设：常用区域一键切换 ----
+        preset_row = QHBoxLayout()
+        preset_row.setContentsMargins(0, 0, 0, 0)
+        preset_row.setSpacing(8)
+        self.cb_region_preset = _ComboBox(region_card)
+        self.cb_region_preset.setToolTip("选择已保存的区域预设；保存后下次启动也能用")
+        self.cb_region_preset.currentIndexChanged.connect(self._on_region_preset_selected)
+        self.btn_preset_save = QPushButton("保存当前", region_card)
+        self.btn_preset_save.setObjectName("GhostBtn")
+        self.btn_preset_save.setMinimumHeight(BTN_H)
+        self.btn_preset_save.setToolTip("把当前选区存为一个可复用的区域预设")
+        self.btn_preset_save.clicked.connect(self._save_region_preset)
+        self.btn_preset_del = QPushButton("删除", region_card)
+        self.btn_preset_del.setObjectName("GhostBtn")
+        self.btn_preset_del.setMinimumHeight(BTN_H)
+        self.btn_preset_del.setToolTip("删除当前选中的区域预设")
+        self.btn_preset_del.clicked.connect(self._delete_region_preset)
+        preset_row.addWidget(self.cb_region_preset, 1)
+        preset_row.addWidget(self.btn_preset_save)
+        preset_row.addWidget(self.btn_preset_del)
+        region_lay.addLayout(preset_row)
+
+        # ---- 捕捉窗口：跟随指定窗口（PrintWindow 取图，窗口移动也能跟上）----
+        win_row = QHBoxLayout()
+        win_row.setContentsMargins(0, 0, 0, 0)
+        win_row.setSpacing(8)
+        win_row.addWidget(_form_label("捕捉窗口", region_card))
+        self.cb_window = _ComboBox(region_card)
+        self.cb_window.setToolTip(
+            "选择要翻译的窗口：持续捕捉该窗口的客户区并跟随其移动/缩放；"
+            "选第一项则回到框选区域模式"
+        )
+        self.cb_window.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.cb_window.setMinimumContentsLength(10)
+        self.cb_window.currentIndexChanged.connect(self._on_window_selected)
+        self.btn_window_refresh = QPushButton("刷新", region_card)
+        self.btn_window_refresh.setObjectName("GhostBtn")
+        self.btn_window_refresh.setFixedWidth(64)
+        self.btn_window_refresh.setMinimumHeight(BTN_H)
+        self.btn_window_refresh.setToolTip("重新列出当前打开的窗口")
+        self.btn_window_refresh.clicked.connect(lambda: self._refresh_windows())
+        win_row.addWidget(self.cb_window, 1)
+        win_row.addWidget(self.btn_window_refresh, 0)
+        region_lay.addLayout(win_row)
+
         self.btn_reader = QPushButton("整页翻译（阅读模式）", region_card)
         self.btn_reader.setObjectName("GhostBtn")
         self.btn_reader.setMinimumHeight(BTN_H)
@@ -1343,6 +1615,13 @@ class MainWindow(QMainWindow):
         self.sb_interval.setDecimals(1)
         self.sb_interval.setSuffix(" 秒")
         grid.addWidget(self.sb_interval, 2, 1)
+        grid.addWidget(_form_label("OCR 语言", region_card), 3, 0)
+        self.cb_ocr_lang = _ComboBox(region_card)
+        self.cb_ocr_lang.setToolTip(
+            "自动：英文文本优先用 Windows 自带 OCR（保留空格、更快），中文/混排用 RapidOCR。"
+            "仅 RapidOCR：始终用中英混合模型。其余为已安装的 Windows OCR 语言；下次开始生效。"
+        )
+        grid.addWidget(self.cb_ocr_lang, 3, 1)
         region_lay.addLayout(grid)
         region_lay.addStretch(1)
         top.addWidget(region_card, 2)
@@ -1391,12 +1670,15 @@ class MainWindow(QMainWindow):
         actions.addWidget(self.btn_start_screen, 1)
         actions.addWidget(self.btn_stop_screen, 1)
         param_lay.addLayout(actions)
+        # 左卡更高时右卡不能把多余高度摊到状态行与复选框之间（会出现两段大空白）
+        param_lay.addStretch(1)
         top.addWidget(param_card, 3)
         lay.addLayout(top)
 
         # ---- 最近 OCR 结果 ----
+        screen_tools = self._make_list_tools("screen")
         result_card, result_lay = _make_card(
-            "最近 OCR 结果", "", "按行显示识别原文与译文"
+            "最近 OCR 结果", "", "按行显示识别原文与译文", screen_tools
         )
         self.screen_table = self._make_table(
             ["原文", "译文"], result_card, "等待识别：框选区域并开始后这里显示 OCR 原文与译文"
@@ -1408,6 +1690,7 @@ class MainWindow(QMainWindow):
         result_lay.addWidget(self.screen_table, 1)
         lay.addWidget(result_card)
         lay.addStretch(1)
+        self._fill_ocr_languages()
         return page
 
     # ---------------------------------------------------------- 模型页
@@ -1783,6 +2066,9 @@ class MainWindow(QMainWindow):
         for code, label in UI_PRESET_LABELS:
             self.cb_ui_preset.addItem(label, code)
         a_grid.addWidget(self.cb_ui_preset, 0, 3)
+        self.cb_reduce_motion = QCheckBox("减少界面动画（字幕窗直接显隐，不做淡出）", appear_card)
+        self.cb_reduce_motion.setToolTip("对动画敏感或远程桌面场景可开启；不影响功能")
+        a_grid.addWidget(self.cb_reduce_motion, 1, 0, 1, 4)
         appear_lay.addLayout(a_grid)
         lay.addWidget(appear_card)
 
@@ -1844,6 +2130,62 @@ class MainWindow(QMainWindow):
         grid.addWidget(self.cb_sub_click, 4, 1, 1, 3)
         sub_lay.addLayout(grid)
         lay.addWidget(sub_card)
+
+        # ---- 识别、术语与记录 ----
+        misc_card, misc_lay = _make_card(
+            "识别、术语与记录", "静音暂停、整句标点、术语表与历史记录；保存后生效。"
+        )
+        m_grid = QGridLayout()
+        m_grid.setHorizontalSpacing(12)
+        m_grid.setVerticalSpacing(6)
+        m_grid.setColumnStretch(1, 1)
+        self.cb_live_punct = QCheckBox("整句字幕自动补标点（流式识别本身不输出标点）", misc_card)
+        self.cb_live_punct.setToolTip("只对最终整句生效，片段字幕保持原样；已有标点不会重复加")
+        m_grid.addWidget(self.cb_live_punct, 0, 0, 1, 4)
+        self.cb_live_silence = QCheckBox("长时间静音自动暂停识别（有声音时自动恢复）", misc_card)
+        self.cb_live_silence.setToolTip("静音约 6 秒后暂停识别以省 CPU；恢复时重建断句，不会把两句话粘在一起")
+        m_grid.addWidget(self.cb_live_silence, 1, 0, 1, 4)
+
+        m_grid.addWidget(_form_label("术语表文件", misc_card), 2, 0)
+        self.le_glossary_path = QLineEdit(misc_card)
+        self.le_glossary_path.setPlaceholderText("选择 TSV / CSV / JSON 术语表（原文<TAB>译文）…")
+        m_grid.addWidget(self.le_glossary_path, 2, 1, 1, 2)
+        self.btn_glossary_browse = QPushButton("浏览…", misc_card)
+        self.btn_glossary_browse.setObjectName("GhostBtn")
+        self.btn_glossary_browse.clicked.connect(self._browse_glossary)
+        m_grid.addWidget(self.btn_glossary_browse, 2, 3)
+        gl_row = QHBoxLayout()
+        gl_row.setContentsMargins(0, 0, 0, 0)
+        gl_row.setSpacing(10)
+        self.cb_glossary_enabled = QCheckBox("启用术语表（翻译完成后按术语表替换）", misc_card)
+        self.cb_glossary_enabled.setToolTip(
+            "术语表是一列「原文<TAB>译文」或 CSV/JSON；译文输出后按最长优先替换，"
+            "如 AI→人工智能、SimulTranslate→同传小译"
+        )
+        gl_row.addWidget(self.cb_glossary_enabled)
+        gl_row.addStretch(1)
+        self.glossary_status = QLabel("未配置", misc_card)
+        self.glossary_status.setObjectName("Hint")
+        gl_row.addWidget(self.glossary_status)
+        m_grid.addLayout(gl_row, 3, 0, 1, 4)
+        hist_row = QHBoxLayout()
+        hist_row.setContentsMargins(0, 0, 0, 0)
+        hist_row.setSpacing(10)
+        self.cb_history_enabled = QCheckBox("会话结束后自动保存到历史记录", misc_card)
+        hist_row.addWidget(self.cb_history_enabled)
+        hist_row.addSpacing(12)
+        hist_hint = QLabel("最多保留", misc_card)
+        hist_hint.setObjectName("Muted")
+        hist_row.addWidget(hist_hint)
+        self.sb_history_keep = _SpinBox(misc_card)
+        self.sb_history_keep.setRange(0, 200)
+        self.sb_history_keep.setSuffix(" 份")
+        self.sb_history_keep.setToolTip("0 = 不自动清理（历史会一直累积）")
+        hist_row.addWidget(self.sb_history_keep)
+        hist_row.addStretch(1)
+        m_grid.addLayout(hist_row, 4, 0, 1, 4)
+        misc_lay.addLayout(m_grid)
+        lay.addWidget(misc_card)
 
         # ---- 热键 ----
         hk_card, hk_lay = _make_card(
@@ -1984,6 +2326,23 @@ class MainWindow(QMainWindow):
         self.update_status.setWordWrap(True)
         upd_sub.addWidget(self.update_status, 1)
         upd_lay.addLayout(upd_sub)
+        extra_row = QHBoxLayout()
+        self.btn_license = QPushButton("许可与第三方声明", upd_card)
+        self.btn_license.setObjectName("GhostBtn")
+        self.btn_license.clicked.connect(self._show_licenses)
+        extra_row.addWidget(self.btn_license)
+        self.btn_diagnostics = QPushButton("导出诊断信息", upd_card)
+        self.btn_diagnostics.setObjectName("GhostBtn")
+        self.btn_diagnostics.setToolTip("日志尾部、模型状态、显卡与版本信息；不含录音和字幕内容")
+        self.btn_diagnostics.clicked.connect(self._export_diagnostics)
+        extra_row.addWidget(self.btn_diagnostics)
+        self.btn_wizard = QPushButton("首次使用向导", upd_card)
+        self.btn_wizard.setObjectName("GhostBtn")
+        self.btn_wizard.setToolTip("重新查看音源选择、模型检查与热键速览的 3 步引导")
+        self.btn_wizard.clicked.connect(self._reopen_first_run)
+        extra_row.addWidget(self.btn_wizard)
+        extra_row.addStretch(1)
+        upd_lay.addLayout(extra_row)
         lay.addWidget(upd_card)
 
         # 保存行做成整条底栏（顶边线 + 底色、通栏），不再悬在最后一张卡片下面
@@ -2040,6 +2399,152 @@ class MainWindow(QMainWindow):
             )
 
     # ==================================================================
+    # 记录 / 导出 / 历史
+    # ==================================================================
+    def _entries_for(self, mode: str) -> list:
+        return self._live_entries if mode == "live" else self._screen_entries
+
+    def _make_list_tools(self, mode: str) -> QWidget:
+        """字幕表 / OCR 表标题行右侧的小按钮组：导出、复制、历史。"""
+        box = QWidget()
+        lay = QHBoxLayout(box)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(8)
+        tiny = "font-size: 12px; padding: 1px 10px;"
+        btn_export = QPushButton("导出 ▾", box)
+        btn_export.setObjectName("GhostBtn")
+        btn_export.setFixedHeight(26)
+        btn_export.setStyleSheet(tiny)
+        btn_export.setToolTip("把当前记录导出为 SRT / TXT / Markdown / JSON")
+        btn_export.clicked.connect(lambda _=False, b=btn_export, m=mode: self._show_export_menu(b, m))
+        lay.addWidget(btn_export)
+        btn_copy = QPushButton("复制", box)
+        btn_copy.setObjectName("GhostBtn")
+        btn_copy.setFixedHeight(26)
+        btn_copy.setStyleSheet(tiny)
+        btn_copy.setToolTip("复制全部原文+译文到剪贴板")
+        btn_copy.clicked.connect(lambda _=False, m=mode: self._copy_entries(m))
+        lay.addWidget(btn_copy)
+        btn_hist = QPushButton("历史…", box)
+        btn_hist.setObjectName("GhostBtn")
+        btn_hist.setFixedHeight(26)
+        btn_hist.setStyleSheet(tiny)
+        btn_hist.setToolTip("查看以前保存的同传 / 屏幕翻译记录")
+        btn_hist.clicked.connect(self._show_history)
+        lay.addWidget(btn_hist)
+        return box
+
+    def _show_export_menu(self, button: QPushButton, mode: str) -> None:
+        menu = QMenu(self)
+        menu.addAction("导出 SRT 字幕…", lambda: self._export_entries(mode, "srt"))
+        menu.addAction("导出纯文本…", lambda: self._export_entries(mode, "txt"))
+        menu.addAction("导出 Markdown…", lambda: self._export_entries(mode, "md"))
+        menu.addAction("导出 JSON…", lambda: self._export_entries(mode, "json"))
+        menu.addSeparator()
+        menu.addAction("复制全部", lambda: self._copy_entries(mode))
+        menu.exec(button.mapToGlobal(QPoint(0, button.height() + 2)))
+
+    def _export_entries(self, mode: str, fmt: str) -> None:
+        entries = list(self._entries_for(mode))
+        if not entries:
+            QMessageBox.information(self, "导出记录", "还没有可导出的内容。")
+            return
+        stem = "同传记录" if mode == "live" else "屏幕翻译记录"
+        filters = {
+            "srt": "SRT 字幕 (*.srt)",
+            "txt": "纯文本 (*.txt)",
+            "md": "Markdown (*.md)",
+            "json": "JSON (*.json)",
+        }
+        base = Path.home() / "Documents"
+        if not base.is_dir():
+            base = Path.home()
+        default = str(base / f"{stem}_{time.strftime('%Y%m%d-%H%M%S')}.{fmt}")
+        path, _ = QFileDialog.getSaveFileName(self, "导出记录", default, filters.get(fmt, filters["txt"]))
+        if not path:
+            return
+        try:
+            from app.exporters import export_transcript
+
+            out = export_transcript(path, entries, fmt, kind=mode)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "导出失败", str(exc))
+            return
+        self.log(f"已导出 {len(entries)} 条记录：{out}")
+        QToolTip.showText(QCursor.pos(), f"已导出 {len(entries)} 条记录")
+
+    def _copy_entries(self, mode: str) -> None:
+        entries = list(self._entries_for(mode))
+        if not entries:
+            QToolTip.showText(QCursor.pos(), "还没有可复制的记录")
+            return
+        try:
+            from app.exporters import to_txt
+
+            text = to_txt(entries, bilingual=True, kind=mode)
+            QApplication.clipboard().setText(text)
+        except Exception as exc:  # noqa: BLE001
+            QToolTip.showText(QCursor.pos(), f"复制失败：{exc}")
+            return
+        self.log(f"已复制 {len(entries)} 条记录到剪贴板")
+        QToolTip.showText(QCursor.pos(), f"已复制 {len(entries)} 条记录")
+
+    def _session_history_store(self):
+        if self._session_store is None:
+            from app.session_store import SessionStore
+
+            self._session_store = SessionStore()
+        return self._session_store
+
+    def _show_history(self) -> None:
+        try:
+            store = self._session_history_store()
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "历史记录", f"无法读取历史目录：{exc}")
+            return
+        dlg = _HistoryDialog(self, store)
+        dlg.exec()
+
+    def _begin_session(self, mode: str) -> None:
+        """开始一次录制：新的 Session 复用当前的 entries 列表。"""
+        try:
+            store = self._session_history_store()
+            sess = store.new_session(mode)
+        except Exception as exc:  # noqa: BLE001 - 历史不可用不影响正常翻译
+            self.log(f"创建会话记录失败：{exc}")
+            return
+        entries = self._entries_for(mode)
+        entries.clear()
+        sess.entries = entries
+        self._sessions[mode] = sess
+        if mode == "screen":
+            self._screen_sig = None
+        self.log(f"开始记录会话 {sess.id}")
+
+    def _finish_session(self, mode: str) -> None:
+        sess = self._sessions.get(mode)
+        if sess is None:
+            return
+        self._sessions[mode] = None
+        try:
+            sess.ended_at = time.time()
+        except Exception:  # noqa: BLE001
+            pass
+        if not (getattr(sess, "entries", None) or []):
+            return
+        if not bool(getattr(self.settings, "history_enabled", True)):
+            return
+        try:
+            store = self._session_history_store()
+            path = store.save(sess)
+            keep = int(getattr(self.settings, "history_keep", 20) or 0)
+            if keep > 0:
+                store.prune(keep)
+            self.log(f"会话已保存：{path.name}（{getattr(sess, 'summary', '')}）")
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"保存会话记录失败：{exc}")
+
+    # ==================================================================
     # 控制器绑定
     # ==================================================================
     def bind_controllers(self) -> None:
@@ -2054,6 +2559,7 @@ class MainWindow(QMainWindow):
                 ("status", self._on_live_status),
                 ("error", self._on_live_error),
                 ("runningChanged", self._on_live_running),
+                ("level", self._on_live_level),
             ):
                 sig = getattr(live, name, None)
                 if sig is None:
@@ -2073,6 +2579,7 @@ class MainWindow(QMainWindow):
                 ("error", self._on_screen_error),
                 ("runningChanged", self._on_screen_running),
                 ("grabRequested", self._on_grab_requested),
+                ("regionChanged", self._on_screen_region),
             ):
                 sig = getattr(scr, name, None)
                 if sig is None:
@@ -2158,6 +2665,103 @@ class MainWindow(QMainWindow):
 
         bar.setVisible(False)
         return bar
+
+    def _build_warn_banner(self, parent: QWidget) -> QFrame:
+        """内容区顶部的提醒条（目前用于热键冲突）。"""
+        bar = QFrame(parent)
+        bar.setObjectName("WarnBanner")
+        lay = QHBoxLayout(bar)
+        lay.setContentsMargins(28, 8, 20, 8)
+        lay.setSpacing(10)
+        self._warn_banner_text = QLabel("", bar)
+        self._warn_banner_text.setObjectName("WarnBannerText")
+        self._warn_banner_text.setWordWrap(True)
+        lay.addWidget(self._warn_banner_text, 1)
+        btn_set = QPushButton("去设置改键", bar)
+        btn_set.setObjectName("GhostBtn")
+        btn_set.setFixedHeight(BTN_H)
+        btn_set.clicked.connect(self._goto_hotkey_settings)
+        lay.addWidget(btn_set)
+        btn_ok = QPushButton("知道了", bar)
+        btn_ok.setObjectName("LinkBtn")
+        btn_ok.setFixedHeight(BTN_H)
+        btn_ok.setToolTip("本次不再提醒；下次启动若仍有冲突会再次提示")
+        btn_ok.clicked.connect(self._dismiss_hotkey_banner)
+        lay.addWidget(btn_ok)
+        bar.setVisible(False)
+        return bar
+
+    def _failed_hotkey_actions(self) -> list[tuple[str, str]]:
+        """返回 [(action, 中文名)]：当前没注册上的全局热键。"""
+        hk = self.hotkeys
+        if hk is None:
+            return []
+        try:
+            desc = hk.describe()
+        except Exception:  # noqa: BLE001 - 控制器/热键实现不一致时不影响界面
+            return []
+        out: list[tuple[str, str]] = []
+        for item in desc:
+            try:
+                action, label, _spec, ok = item[0], item[1], item[2], item[3]
+            except (TypeError, IndexError):
+                continue
+            if not ok:
+                out.append((str(action), str(label)))
+        return out
+
+    def _update_hotkey_banner(self) -> None:
+        bar = getattr(self, "warn_banner", None)
+        if bar is None:
+            return
+        failed = self._failed_hotkey_actions()
+        dismissed = bool(getattr(self.settings, "hotkey_banner_dismissed", False))
+        if failed and not dismissed:
+            names = "、".join(label for _action, label in failed)
+            self._warn_banner_text.setText(
+                f"有 {len(failed)} 个全局热键没有注册成功（可能被其它程序占用）：{names}。"
+                "可到「设置 → 热键」换一组组合键后重新注册。"
+            )
+            bar.setVisible(True)
+        else:
+            bar.setVisible(False)
+
+    def _dismiss_hotkey_banner(self) -> None:
+        self.settings.hotkey_banner_dismissed = True
+        try:
+            self.settings.save()
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"保存热键提醒设置失败：{exc}")
+        self._update_hotkey_banner()
+
+    def _goto_hotkey_settings(self) -> None:
+        self._switch_page(3)
+        action = ""
+        failed = self._failed_hotkey_actions()
+        if failed:
+            action = failed[0][0]
+        field = getattr(self, "hk_fields", {}).get(action)
+        try:
+            area = self.stack.widget(3)
+            target = field if field is not None else getattr(self, "hk_status", None)
+            if area is not None and target is not None and hasattr(area, "ensureWidgetVisible"):
+                area.ensureWidgetVisible(target, 24, 24)
+            if field is not None:
+                field.setFocus()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def on_hotkeys_ready(self, hotkeys=None) -> None:
+        """主程序用真实窗口句柄注册完全局热键后调用：刷新状态与顶部提醒。"""
+        if hotkeys is not None:
+            self.hotkeys = hotkeys
+            sig_log = getattr(hotkeys, "log", None)
+            if sig_log is not None:
+                try:
+                    sig_log.connect(self.log)
+                except Exception:  # noqa: BLE001
+                    pass
+        self._update_hotkey_status()
 
     def _update_banner_action(self) -> None:
         info = getattr(self, "_pending_update", None)
@@ -2495,6 +3099,9 @@ class MainWindow(QMainWindow):
         self.cb_refine.setChecked(bool(getattr(s.live, "refine", True)))
         self._select_data(self.cb_speech, getattr(s.live, "speech_engine", "local"))
         self._select_data(self.cb_s2st, getattr(s.live, "s2st_model", ""))
+        if hasattr(self, "cb_live_punct"):
+            self.cb_live_punct.setChecked(bool(getattr(s.live, "punctuation", True)))
+            self.cb_live_silence.setChecked(bool(getattr(s.live, "pause_on_silence", True)))
         self._on_s2st_changed()
         self._fill_devices(select_id=s.live.device_id or "")
         if s.live.file_path:
@@ -2508,6 +3115,22 @@ class MainWindow(QMainWindow):
         self._select_data(self.cb_screen_tgt, s.screen.tgt_lang)
         self.cb_screen_cover.setChecked(bool(s.screen.cover))
         self.cb_screen_orig.setChecked(bool(s.screen.show_original))
+        if hasattr(self, "cb_ocr_lang"):
+            self._fill_ocr_languages()
+            self._select_data(self.cb_ocr_lang, getattr(s.screen, "ocr_lang", "auto") or "auto")
+        if hasattr(self, "cb_window"):
+            self._refresh_windows(
+                select_hwnd=int(getattr(s.screen, "window_hwnd", 0) or 0)
+            )
+
+        # 术语表 / 历史记录 / 减少动效
+        if hasattr(self, "le_glossary_path"):
+            self.le_glossary_path.setText(str(getattr(s, "glossary_path", "") or ""))
+            self.cb_glossary_enabled.setChecked(bool(getattr(s, "glossary_enabled", True)))
+            self.cb_history_enabled.setChecked(bool(getattr(s, "history_enabled", True)))
+            self.cb_reduce_motion.setChecked(bool(getattr(s, "reduce_motion", False)))
+            self.sb_history_keep.setValue(int(getattr(s, "history_keep", 20) or 0))
+            self._apply_glossary_settings()
 
         # 翻译引擎（旧配置的 "bili" 迁移到 2B）
         live_mode = {"bili": "bili-2b"}.get(
@@ -2553,6 +3176,7 @@ class MainWindow(QMainWindow):
             max_lines=sub.max_lines,
             idle_hide_s=sub.idle_hide_s,
             width=getattr(sub, "width", 1100),
+            reduce_motion=bool(getattr(s, "reduce_motion", False)),
         )
         pos = getattr(sub, "pos", None)
         if isinstance(pos, (list, tuple)) and len(pos) == 2:
@@ -2594,6 +3218,7 @@ class MainWindow(QMainWindow):
                 self.set_region(ScreenRegion.from_dict(s.last_region), auto_start=False)
             except Exception:  # noqa: BLE001
                 pass
+        self._refresh_region_presets()
 
         self._update_metrics()
         self._update_nav_hint()
@@ -2603,7 +3228,105 @@ class MainWindow(QMainWindow):
     def reload_settings(self) -> None:
         self.apply_settings()
 
-    def set_region(self, region: ScreenRegion | None, auto_start: bool = True) -> None:
+    # ------------------------------------------------------------ 区域预设
+    def _refresh_region_presets(self, select_name: str = "") -> None:
+        combo = getattr(self, "cb_region_preset", None)
+        if combo is None:
+            return
+        try:
+            presets = [
+                p for p in (self.settings.region_presets or [])
+                if isinstance(p, dict) and isinstance(p.get("region"), dict)
+            ]
+        except Exception:  # noqa: BLE001
+            presets = []
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItem("选择区域预设…" if presets else "暂无区域预设", "")
+        for item in presets:
+            name = str(item.get("name") or "未命名")
+            combo.addItem(name, name)
+        if select_name:
+            self._select_data(combo, select_name)
+        combo.blockSignals(False)
+        if hasattr(self, "btn_preset_del"):
+            self.btn_preset_del.setEnabled(bool(combo.currentData()))
+
+    def _on_region_preset_selected(self, _index: int = 0) -> None:
+        combo = getattr(self, "cb_region_preset", None)
+        if combo is None or self._applying_settings:
+            return
+        name = combo.currentData() or ""
+        if hasattr(self, "btn_preset_del"):
+            self.btn_preset_del.setEnabled(bool(name))
+        if not name:
+            return
+        item = next(
+            (
+                p for p in (self.settings.region_presets or [])
+                if isinstance(p, dict) and str(p.get("name") or "") == name
+            ),
+            None,
+        )
+        if item is None:
+            return
+        try:
+            region = ScreenRegion.from_dict(item["region"])
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"区域预设损坏：{exc}")
+            return
+        if not region.is_valid:
+            self.log(f"区域预设 {name} 的尺寸无效")
+            return
+        self._clear_window_mode()
+        self.set_region(region, auto_start=True)
+        self.log(f"已应用区域预设：{name}")
+
+    def _save_region_preset(self) -> None:
+        region = self._region
+        if region is None or not region.is_valid:
+            QMessageBox.information(self, "保存区域预设", "请先框选一块区域，再保存为预设。")
+            return
+        count = len(self.settings.region_presets or []) + 1
+        default_name = f"预设 {count}"
+        name, ok = QInputDialog.getText(
+            self, "保存区域预设", "预设名称：", text=default_name
+        )
+        name = (name or "").strip()
+        if not ok or not name:
+            return
+        presets = [
+            p for p in (self.settings.region_presets or [])
+            if isinstance(p, dict) and str(p.get("name") or "") != name
+        ]
+        presets.append({"name": name, "region": region.to_dict()})
+        self.settings.region_presets = presets
+        self._refresh_region_presets(select_name=name)
+        try:
+            self.settings.save()
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"保存区域预设失败：{exc}")
+        self.log(f"已保存区域预设：{name}")
+
+    def _delete_region_preset(self) -> None:
+        combo = getattr(self, "cb_region_preset", None)
+        name = (combo.currentData() if combo is not None else "") or ""
+        if not name:
+            return
+        self.settings.region_presets = [
+            p for p in (self.settings.region_presets or [])
+            if not (isinstance(p, dict) and str(p.get("name") or "") == name)
+        ]
+        self._refresh_region_presets()
+        try:
+            self.settings.save()
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"删除区域预设失败：{exc}")
+        self.log(f"已删除区域预设：{name}")
+
+    def set_region(
+        self, region: ScreenRegion | None, auto_start: bool = True, quiet: bool = False
+    ) -> None:
         """外部框选完成后调用；默认框选后立即开始屏幕翻译（lead 体验要求）。"""
         self._region = region
         try:
@@ -2614,12 +3337,17 @@ class MainWindow(QMainWindow):
             self.region_info.setText("尚未选择区域")
             return
         x, y, w, h = region.logical_rect()
+        hwnd = self._capture_window_hwnd()
+        title = str(getattr(self.settings.screen, "window_title", "") or "")
+        prefix = f"跟随窗口：{title} · " if hwnd else ""
         self.region_info.setText(
-            f"位置 {int(x)}, {int(y)} · 尺寸 {int(w)}×{int(h)} · DPR {region.dpr:g}"
-            f"{(' · ' + region.screen_name) if region.screen_name else ''}"
+            prefix
+            + f"位置 {int(x)}, {int(y)} · 尺寸 {int(w)}×{int(h)} · DPR {region.dpr:g}"
+            + (f" · {region.screen_name}" if region.screen_name else "")
         )
         self._panel_user_closed = False
-        self.log(f"已选择区域 {int(x)},{int(y)} {int(w)}×{int(h)}")
+        if not quiet:
+            self.log(f"已选择区域 {int(x)},{int(y)} {int(w)}×{int(h)}")
         if self.screen is not None and hasattr(self.screen, "update_region"):
             try:
                 self.screen.update_region(region)
@@ -2634,6 +3362,168 @@ class MainWindow(QMainWindow):
             self.panel.show_at_region(region, cover=self.cb_screen_cover.isChecked())
             self._sync_exclude_rects()
 
+    def _on_screen_region(self, region) -> None:
+        """窗口模式：目标窗口移动 / 缩放后，把新的客户区通知给界面。"""
+        try:
+            if isinstance(region, ScreenRegion) and region.is_valid:
+                self.set_region(region, auto_start=False, quiet=True)
+                if self._continuous_overlay:
+                    self._sync_exclude_rects()
+        except Exception as exc:  # noqa: BLE001
+            log.debug("同步窗口区域失败: %s", exc)
+
+    # ------------------------------------------------------ 窗口捕捉
+    def _capture_window_hwnd(self) -> int:
+        try:
+            return int(self.cb_window.currentData() or 0) if hasattr(self, "cb_window") else 0
+        except (TypeError, ValueError):
+            return 0
+
+    def _capture_window_title(self) -> str:
+        if not self._capture_window_hwnd():
+            return ""
+        return str(getattr(self.settings.screen, "window_title", "") or "")
+
+    def _refresh_windows(self, select_hwnd: int | None = None) -> None:
+        """重新枚举可捕捉的窗口；保留当前选择，选中的窗口消失了就退回框选模式。"""
+        combo = getattr(self, "cb_window", None)
+        if combo is None:
+            return
+        wins: list = []
+        try:
+            from app.engine.window_capture import list_windows
+
+            wins = list(list_windows(exclude_pids={os.getpid()}))
+        except Exception as exc:  # noqa: BLE001 - 枚举失败时只保留框选模式
+            log.debug("枚举窗口失败: %s", exc)
+            wins = []
+        if select_hwnd is None:
+            select_hwnd = self._capture_window_hwnd()
+        remembered = int(getattr(self.settings.screen, "window_hwnd", 0) or 0)
+        combo.blockSignals(True)
+        combo.clear()
+        # 文案要短到在 1020px 最小窗宽下也能完整显示；完整说明放在 tooltip 里
+        combo.addItem("框选区域（默认）", 0)
+        for w in wins:
+            try:
+                title = str(getattr(w, "title", "") or "").strip()
+                hwnd = int(getattr(w, "hwnd", 0) or 0)
+                proc = str(getattr(w, "process", "") or "").strip()
+            except Exception:  # noqa: BLE001
+                continue
+            if not title or not hwnd:
+                continue
+            label = f"{title}（{proc}）" if proc else title
+            combo.addItem(label[:80], hwnd)
+        idx = combo.findData(int(select_hwnd or 0)) if select_hwnd else -1
+        if select_hwnd and idx < 0:
+            combo.setCurrentIndex(0)
+            self.settings.screen.window_hwnd = 0
+            self.settings.screen.window_title = ""
+            if remembered:
+                self.log("之前捕捉的窗口已关闭，已切换回框选区域模式")
+            combo.blockSignals(False)
+            if remembered and self._screen_running:
+                self._push_screen_config()
+            return
+        combo.setCurrentIndex(idx if idx >= 0 else 0)
+        if combo.currentData():
+            self.settings.screen.window_hwnd = int(combo.currentData())
+            self.settings.screen.window_title = str(combo.currentText())
+        combo.blockSignals(False)
+        self._sync_window_combo_tooltip()
+
+    def _sync_window_combo_tooltip(self) -> None:
+        combo = getattr(self, "cb_window", None)
+        if combo is None:
+            return
+        base = "选择要翻译的窗口，持续捕捉并跟随其移动/缩放；第一项为按框选区域（默认）"
+        if combo.currentData():
+            combo.setToolTip(f"{combo.currentText()}\n{base}")
+        else:
+            combo.setToolTip(base)
+
+    def _on_window_selected(self, _index: int = 0) -> None:
+        if self._applying_settings or not hasattr(self, "cb_window"):
+            return
+        combo = self.cb_window
+        try:
+            hwnd = int(combo.currentData() or 0)
+        except (TypeError, ValueError):
+            hwnd = 0
+        if hwnd:
+            ok = True
+            region = None
+            try:
+                from app.engine.window_capture import is_window, window_rect, window_title
+
+                ok = bool(is_window(hwnd))
+                region = window_rect(hwnd) if ok else None
+                title = window_title(hwnd) or str(combo.currentText())
+            except Exception:  # noqa: BLE001
+                title = str(combo.currentText())
+            if not ok:
+                combo.blockSignals(True)
+                combo.setCurrentIndex(0)
+                combo.blockSignals(False)
+                self.settings.screen.window_hwnd = 0
+                self.settings.screen.window_title = ""
+                self.log("所选窗口已关闭，已切换回框选区域模式")
+                self._push_screen_config()
+                return
+            self.settings.screen.window_hwnd = hwnd
+            self.settings.screen.window_title = str(title)
+            if isinstance(region, ScreenRegion) and region.is_valid:
+                self.set_region(region, auto_start=False, quiet=True)
+            self._push_screen_config()
+            self.log(f"改为捕捉窗口：{self.settings.screen.window_title}")
+            self._sync_window_combo_tooltip()
+        else:
+            had = int(getattr(self.settings.screen, "window_hwnd", 0) or 0) != 0
+            self.settings.screen.window_hwnd = 0
+            self.settings.screen.window_title = ""
+            if had:
+                self._push_screen_config()
+                if self._region is not None:
+                    self.set_region(self._region, auto_start=False, quiet=True)
+                self.log("已切回框选区域模式")
+            self._sync_window_combo_tooltip()
+
+    def _clear_window_mode(self) -> None:
+        """选了框选区域 / 应用区域预设：退出窗口捕捉模式。"""
+        combo = getattr(self, "cb_window", None)
+        had = int(getattr(self.settings.screen, "window_hwnd", 0) or 0) != 0 or bool(
+            combo.currentData() if combo is not None else 0
+        )
+        self.settings.screen.window_hwnd = 0
+        self.settings.screen.window_title = ""
+        if combo is not None:
+            combo.blockSignals(True)
+            combo.setCurrentIndex(0)
+            combo.blockSignals(False)
+        if had:
+            self._push_screen_config()
+
+    def _fill_ocr_languages(self) -> None:
+        combo = getattr(self, "cb_ocr_lang", None)
+        if combo is None:
+            return
+        tags: list[str] = []
+        try:
+            from app.engine.window_capture import installed_ocr_languages
+
+            tags = [str(t) for t in (installed_ocr_languages() or []) if t]
+        except Exception:  # noqa: BLE001
+            tags = []
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItem("自动（英文优先用 Windows OCR）", "auto")
+        combo.addItem("仅 RapidOCR（中英混合）", "off")
+        for tag in tags:
+            combo.addItem(f"Windows OCR：{tag}", tag)
+        combo.setCurrentIndex(0)
+        combo.blockSignals(False)
+
     def current_live_config(self) -> LiveConfig:
         return LiveConfig(
             source=self.cb_source.currentData() or "loopback",
@@ -2646,6 +3536,8 @@ class MainWindow(QMainWindow):
             mt_mode=self.cb_live_mt.currentData() or self.settings.live_mt_mode,
             speech_engine=self.cb_speech.currentData() or "local",
             s2st_model=self.cb_s2st.currentData() or "",
+            pause_on_silence=bool(getattr(self, "cb_live_silence", None) is None or self.cb_live_silence.isChecked()),
+            punctuation=bool(getattr(self, "cb_live_punct", None) is None or self.cb_live_punct.isChecked()),
         )
 
     def current_screen_config(self) -> ScreenConfig:
@@ -2656,6 +3548,9 @@ class MainWindow(QMainWindow):
             tgt_lang=self.cb_screen_tgt.currentData() or "zh",
             cover=self.cb_screen_cover.isChecked(),
             mt_mode=self.cb_screen_mt.currentData() or self.settings.screen_mt_mode,
+            window_hwnd=self._capture_window_hwnd(),
+            window_title=self._capture_window_title(),
+            ocr_lang=self.cb_ocr_lang.currentData() or "auto" if hasattr(self, "cb_ocr_lang") else "auto",
         )
 
     def hotkey_mapping(self) -> dict[str, str]:
@@ -2769,6 +3664,8 @@ class MainWindow(QMainWindow):
             self._live_started_at = 0.0
             if not self.live_status.text().startswith(("控制器", "错误")):
                 self.live_status.setText("已停止")
+            if hasattr(self, "_level_meter"):
+                self._level_meter.set_value(0.0)
         self._update_title_state()
 
     def _on_live_partial(self, seg_id: int, text: str) -> None:
@@ -2782,6 +3679,17 @@ class MainWindow(QMainWindow):
 
     def _on_live_translated(self, seg_id: int, src: str, dst: str, latency: float) -> None:
         self._translated_count += 1
+        try:
+            from app.session_store import TranscriptEntry
+
+            self._live_entries.append(
+                TranscriptEntry(
+                    ts=time.time(), src=str(src), dst=str(dst),
+                    latency=float(latency or 0.0), kind="live",
+                )
+            )
+        except Exception:  # noqa: BLE001 - 记录失败不影响字幕
+            pass
         try:
             self._latencies.append(float(latency))
         except (TypeError, ValueError):
@@ -2842,6 +3750,20 @@ class MainWindow(QMainWindow):
             table.removeRow(table.rowCount() - 1)
         self.subtitle.replace_last(len(seg_ids or []), src, dst)
         self.subtitle.set_partial("")
+        try:
+            from app.session_store import TranscriptEntry
+
+            n_remove = min(len(seg_ids or []), len(self._live_entries))
+            if n_remove:
+                del self._live_entries[-n_remove:]
+            self._live_entries.append(
+                TranscriptEntry(
+                    ts=time.time(), src=str(src), dst=str(dst),
+                    latency=float(latency or 0.0), kind="live",
+                )
+            )
+        except Exception:  # noqa: BLE001
+            pass
         self.log(f"整句精修 #{utt_id}：{dst[:40]}")
 
     def _on_live_status(self, msg: str) -> None:
@@ -2854,6 +3776,10 @@ class MainWindow(QMainWindow):
         self._set_badge_style("BadgeOff")
 
     def _on_live_running(self, running: bool) -> None:
+        if running:
+            self._begin_session("live")
+        else:
+            self._finish_session("live")
         self._set_live_ui(bool(running))
         if running:
             # 开始即显示字幕窗，避免等第一句译文才出现
@@ -2864,6 +3790,16 @@ class MainWindow(QMainWindow):
                 self.log(f"显示字幕窗失败：{exc}")
         self._update_title_state()
         self.log("同传开始" if running else "同传结束")
+
+    def _on_live_level(self, value: float) -> None:
+        """输入电平（0~1）。没有音频输入时保持 0，让用户一眼看出设备没声音。"""
+        try:
+            if not self._live_running:
+                self._level_meter.set_value(0.0)
+                return
+            self._level_meter.set_value(float(value))
+        except (TypeError, ValueError):
+            self._level_meter.set_value(0.0)
 
     # ==================================================================
     # 动作：屏幕翻译
@@ -2935,6 +3871,11 @@ class MainWindow(QMainWindow):
     def _on_select_region(self) -> None:
         self._dispatch(self.select_region, "select_region", self._pick_region)
 
+    def _on_picked_region(self, region) -> None:
+        """框选完成：退出窗口捕捉模式，改用框选区域。"""
+        self._clear_window_mode()
+        self.set_region(region)
+
     def _pick_region(self) -> None:
         """内部兜底：延迟导入 app.ui.region_picker（由 cv agent 提供）。"""
         try:
@@ -2945,7 +3886,7 @@ class MainWindow(QMainWindow):
             return
         try:
             picker = RegionPicker()
-            picker.selected.connect(self.set_region)
+            picker.selected.connect(self._on_picked_region)
             picker.cancelled.connect(lambda: self.log("已取消区域框选"))
             picker.start()
             self._picker = picker
@@ -2959,7 +3900,7 @@ class MainWindow(QMainWindow):
         self._dispatch(self.stop_screen, "stop_screen", self._direct_stop_screen)
 
     def _direct_start_screen(self) -> None:
-        if self._region is None:
+        if self._region is None and not self._capture_window_hwnd():
             self.screen_status.setText("请先框选屏幕区域")
             self.log("屏幕翻译：尚未选择区域")
             return
@@ -2981,7 +3922,8 @@ class MainWindow(QMainWindow):
         else:
             self.overlay.clear()
             self.overlay.set_click_through(False)
-            self.panel.show_at_region(self._region, cover=self.cb_screen_cover.isChecked())
+            if self._region is not None:
+                self.panel.show_at_region(self._region, cover=self.cb_screen_cover.isChecked())
         self._sync_exclude_rects()
         self.screen.start(self.current_screen_config())
         self._set_screen_ui(True)
@@ -3023,6 +3965,26 @@ class MainWindow(QMainWindow):
                 except Exception:  # noqa: BLE001
                     continue
         self._last_screen_lines = valid[:120]
+        try:
+            from app.session_store import TranscriptEntry
+
+            sig = tuple((line.src, line.dst) for line in self._last_screen_lines)
+            prev = self._screen_sig or ()
+            if valid and sig != prev:
+                now = time.time()
+                for line in self._last_screen_lines:
+                    key = (line.src, line.dst)
+                    if key in prev:
+                        continue
+                    self._screen_entries.append(
+                        TranscriptEntry(
+                            ts=now, src=str(line.src or ""), dst=str(line.dst or ""),
+                            latency=0.0, kind="screen",
+                        )
+                    )
+            self._screen_sig = sig
+        except Exception:  # noqa: BLE001
+            pass
         self.screen_table.setRowCount(0)
         for line in self._last_screen_lines:
             row = self.screen_table.rowCount()
@@ -3185,6 +4147,10 @@ class MainWindow(QMainWindow):
             self.screen_status.setText(f"覆盖层失败：{msg}")
 
     def _on_screen_running(self, running: bool) -> None:
+        if running:
+            self._begin_session("screen")
+        else:
+            self._finish_session("screen")
         self._set_screen_ui(bool(running))
         if running:
             self._title_state.setText("屏幕翻译中")
@@ -3194,11 +4160,11 @@ class MainWindow(QMainWindow):
 
     def screen_once(self) -> None:
         """热键：对当前区域立即翻译一次。"""
-        if self._region is None:
+        if self._region is None and not self._capture_window_hwnd():
             self.log("一键翻译：请先框选区域")
             return
         self._panel_user_closed = False
-        if not self._continuous_overlay:
+        if not self._continuous_overlay and self._region is not None:
             self.panel.show_at_region(self._region, cover=self.cb_screen_cover.isChecked())
             self._sync_exclude_rects()
         if self.screen is not None and hasattr(self.screen, "translate_once"):
@@ -3216,8 +4182,11 @@ class MainWindow(QMainWindow):
             self._panel_user_closed = True
             self.btn_panel.setText("显示悬浮面板")
             return
-        if self._region is None:
+        if self._region is None and not self._capture_window_hwnd():
             self.log("悬浮面板：尚未选择区域")
+            return
+        if self._region is None:
+            self.log("悬浮面板：正在等待窗口位置，请稍候再试")
             return
         self._panel_user_closed = False
         self.panel.set_lines(self._last_screen_lines)
@@ -3354,8 +4323,194 @@ class MainWindow(QMainWindow):
             show_original=self.cb_sub_orig.isChecked(),
             max_lines=self.sb_sub_lines.value(),
             idle_hide_s=self.sb_sub_idle.value(),
+            reduce_motion=bool(self.cb_reduce_motion.isChecked()),
         )
         self.subtitle.set_click_through(self.cb_sub_click.isChecked())
+
+    def _on_reduce_motion_toggled(self, _checked: bool = False) -> None:
+        try:
+            self.subtitle.apply_style(
+                reduce_motion=bool(self.cb_reduce_motion.isChecked())
+            )
+        except Exception:  # noqa: BLE001 - 旧版字幕窗不支持该参数时忽略
+            pass
+
+    # ------------------------------------------------------ 术语表 / 许可 / 诊断
+    def _browse_glossary(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "选择术语表文件",
+            self.le_glossary_path.text().strip() or "",
+            "术语表 (*.tsv *.csv *.txt *.json);;所有文件 (*.*)",
+        )
+        if not path:
+            return
+        self.le_glossary_path.setText(path)
+        self.cb_glossary_enabled.setChecked(True)
+        self._apply_glossary_settings()
+
+    def _apply_glossary_settings(self) -> bool:
+        """把界面上的术语表设置立即应用到翻译器；返回是否成功。"""
+        path = (self.le_glossary_path.text().strip() if hasattr(self, "le_glossary_path") else "")
+        enabled = (
+            self.cb_glossary_enabled.isChecked() if hasattr(self, "cb_glossary_enabled") else True
+        )
+        ok, msg = True, ""
+        try:
+            from app.engine import glossary as glossary_mod
+
+            ok, msg = glossary_mod.configure(enabled, path or None)
+        except Exception as exc:  # noqa: BLE001 - 模块缺失/文件损坏都只提示，不影响翻译
+            ok, msg = False, f"术语表不可用：{exc}"
+        label = getattr(self, "glossary_status", None)
+        if label is not None:
+            label.setText(msg or "")
+            label.setObjectName("ChipOk" if (ok and enabled and path) else "Hint")
+            try:
+                label.style().unpolish(label)
+                label.style().polish(label)
+            except Exception:  # noqa: BLE001
+                pass
+        return bool(ok)
+
+    def _show_licenses(self) -> None:
+        base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[2]))
+        parts: list[str] = []
+        for name in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
+            try:
+                parts.append((base / name).read_text(encoding="utf-8"))
+            except Exception:  # noqa: BLE001
+                parts.append(f"（未找到 {name}；仓库里有完整文本）")
+        dlg = QDialog(self)
+        dlg.setWindowTitle("许可与第三方声明")
+        dlg.resize(760, 580)
+        lay = QVBoxLayout(dlg)
+        view = QPlainTextEdit(dlg)
+        view.setReadOnly(True)
+        view.setPlainText("\n\n".join(parts))
+        lay.addWidget(view, 1)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        btn = QPushButton("关闭", dlg)
+        btn.setObjectName("PrimaryBtn")
+        btn.clicked.connect(dlg.accept)
+        row.addWidget(btn)
+        lay.addLayout(row)
+        dlg.exec()
+
+    def _export_diagnostics(self) -> None:
+        """导出诊断包（版本 / 模型状态 / 显卡 / 日志尾部），用于反馈问题。"""
+        try:
+            from app import diagnostics
+
+            fn = getattr(diagnostics, "write_diagnostics_zip", None)
+            if not callable(fn):
+                raise RuntimeError("诊断模块不可用")
+            path = Path(fn())
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "导出诊断信息", f"导出失败：{exc}")
+            self.log(f"导出诊断信息失败：{exc}")
+            return
+        self.log(f"诊断信息已导出：{path}")
+        box = QMessageBox(self)
+        box.setWindowTitle("导出诊断信息")
+        box.setText(
+            f"已导出到：\n{path}\n\n"
+            "包含版本、模型状态、显卡信息与日志尾部，不含录音和字幕内容。"
+        )
+        btn_open = box.addButton("打开所在文件夹", QMessageBox.ButtonRole.ActionRole)
+        box.addButton("确定", QMessageBox.ButtonRole.AcceptRole)
+        box.exec()
+        if box.clickedButton() is btn_open:
+            try:
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.parent)))
+            except Exception:  # noqa: BLE001
+                pass
+
+    # ------------------------------------------------------ 首次使用向导
+    def _hotkey_lines_for_wizard(self) -> list[str]:
+        lines: list[str] = []
+        try:
+            if self.hotkeys is not None:
+                for item in self.hotkeys.describe():
+                    action, label, spec, ok = item[0], item[1], item[2], item[3]
+                    suffix = "" if ok else "（当前被占用，需改键）"
+                    lines.append(f"{spec}    {label}{suffix}")
+        except Exception:  # noqa: BLE001
+            lines = []
+        if not lines:
+            try:
+                from app.ui.hotkeys import ACTION_LABELS, DEFAULT_MAPPING
+
+                lines = [
+                    f"{spec}    {ACTION_LABELS.get(action, action)}"
+                    for action, spec in DEFAULT_MAPPING.items()
+                ]
+            except Exception:  # noqa: BLE001
+                lines = []
+        return lines
+
+    def maybe_show_first_run(self) -> None:
+        """首次启动时弹出 3 步引导；已完成 / 跳过过则不再自动弹。"""
+        if bool(getattr(self.settings, "first_run_done", False)):
+            return
+        if getattr(self, "_first_run_shown", False):
+            return
+        self._first_run_shown = True
+        try:
+            from app.ui.first_run import FirstRunWizard
+
+            wiz = FirstRunWizard(self, model_status(), self._hotkey_lines_for_wizard())
+        except Exception as exc:  # noqa: BLE001 - 向导模块缺失不影响使用
+            log.debug("首次使用向导不可用: %s", exc)
+            return
+        self._first_run_wizard = wiz
+        wiz.open_models_requested.connect(lambda: self._on_first_run_open_models(wiz))
+        wiz.start_live_requested.connect(lambda: self._on_first_run_start_live(wiz))
+        wiz.finished_ok.connect(self._on_first_run_finished)
+        try:
+            wiz.show()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_first_run_finished(self, _ok: bool) -> None:
+        self.settings.first_run_done = True
+        try:
+            self.settings.save()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_first_run_open_models(self, wizard) -> None:
+        self.settings.first_run_done = True
+        try:
+            self.settings.save()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            wizard.hide()
+        except Exception:  # noqa: BLE001
+            pass
+        self._switch_page(2)
+        self.log("首次使用向导：已打开模型页")
+
+    def _on_first_run_start_live(self, wizard) -> None:
+        self.settings.first_run_done = True
+        try:
+            self.settings.save()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            wizard.hide()
+        except Exception:  # noqa: BLE001
+            pass
+        self._switch_page(0)
+        QTimer.singleShot(0, self.toggle_live)
+
+    def _reopen_first_run(self) -> None:
+        self.settings.first_run_done = False
+        self._first_run_shown = False
+        self._switch_page(3)
+        self.maybe_show_first_run()
 
     def _reset_hotkeys(self) -> None:
         for action, field in self.hk_fields.items():
@@ -3373,6 +4528,8 @@ class MainWindow(QMainWindow):
             self.log(f"重新注册热键失败：{exc}")
         self.settings.hotkeys = self._collect_hotkeys()
         self.hk_status.setText(f"已注册 {n} 个热键")
+        # 用户主动改键后重新给一次提醒机会：如果还是冲突，横幅会再次出现
+        self.settings.hotkey_banner_dismissed = False
         self._update_hotkey_status()
 
     def _collect_hotkeys(self):
@@ -3399,6 +4556,7 @@ class MainWindow(QMainWindow):
         if fail:
             text += "；未注册：" + "、".join(fail)
         self.hk_status.setText(text)
+        self._update_hotkey_banner()
 
     def _save_settings(self) -> None:
         s = self.settings
@@ -3412,12 +4570,26 @@ class MainWindow(QMainWindow):
         s.live.refine = self.cb_refine.isChecked()
         s.live.speech_engine = self.cb_speech.currentData() or "local"
         s.live.s2st_model = self.cb_s2st.currentData() or ""
+        s.live.punctuation = bool(getattr(self, "cb_live_punct", None) is None or self.cb_live_punct.isChecked())
+        s.live.pause_on_silence = bool(
+            getattr(self, "cb_live_silence", None) is None or self.cb_live_silence.isChecked()
+        )
         s.live.file_path = getattr(self, "_audio_file", "") or s.live.file_path
 
         s.screen.interval_s = float(self.sb_interval.value())
         s.screen.tgt_lang = self.cb_screen_tgt.currentData() or "zh"
         s.screen.cover = self.cb_screen_cover.isChecked()
         s.screen.show_original = self.cb_screen_orig.isChecked()
+        s.screen.window_hwnd = self._capture_window_hwnd()
+        s.screen.window_title = self._capture_window_title()
+        s.screen.ocr_lang = (
+            self.cb_ocr_lang.currentData() or "auto" if hasattr(self, "cb_ocr_lang") else "auto"
+        )
+        s.glossary_path = self.le_glossary_path.text().strip() if hasattr(self, "le_glossary_path") else ""
+        s.glossary_enabled = bool(getattr(self, "cb_glossary_enabled", None) is None or self.cb_glossary_enabled.isChecked())
+        s.history_enabled = bool(getattr(self, "cb_history_enabled", None) is None or self.cb_history_enabled.isChecked())
+        s.history_keep = int(self.sb_history_keep.value()) if hasattr(self, "sb_history_keep") else 20
+        s.reduce_motion = bool(getattr(self, "cb_reduce_motion", None) is not None and self.cb_reduce_motion.isChecked())
         s.live_mt_mode = self.cb_live_mt.currentData() or "quality"
         s.screen_mt_mode = self.cb_screen_mt.currentData() or "quality"
 
@@ -3936,7 +5108,11 @@ class MainWindow(QMainWindow):
 
             menu = QMenu(self)
             menu.addAction("显示主窗口", self._restore_from_tray)
+            menu.addAction("开始 / 停止同传", self.toggle_live)
+            menu.addAction("开始 / 停止屏幕翻译", self._toggle_screen_from_tray)
             menu.addAction("显示/隐藏字幕", self.toggle_subtitle)
+            menu.addAction("显示/隐藏悬浮面板", self.toggle_panel)
+            menu.addAction("屏幕翻译一次", self.screen_once)
             menu.addSeparator()
             menu.addAction("退出", self._quit_app)
             tray.setContextMenu(menu)
@@ -3958,6 +5134,23 @@ class MainWindow(QMainWindow):
         self.raise_()
         self.activateWindow()
 
+    def on_external_show(self) -> None:
+        """第二个实例唤起 / 托盘双击：把主窗口还原并置前。"""
+        try:
+            if self.isMinimized():
+                self.showNormal()
+            self.show()
+            self.raise_()
+            self.activateWindow()
+        except Exception as exc:  # noqa: BLE001
+            log.debug("还原主窗口失败: %s", exc)
+
+    def _toggle_screen_from_tray(self) -> None:
+        if self._screen_running:
+            self._on_stop_screen()
+        else:
+            self._on_start_screen()
+
     def _quit_app(self) -> None:
         self._force_quit = True
         self.close()
@@ -3974,6 +5167,18 @@ class MainWindow(QMainWindow):
         if not getattr(self, "_native_ready", False):
             self._native_ready = True
             QTimer.singleShot(0, self._apply_native_effects)
+        if not getattr(self, "_initial_focus_set", False):
+            self._initial_focus_set = True
+            QTimer.singleShot(0, self._apply_initial_focus)
+
+    def _apply_initial_focus(self) -> None:
+        """启动时把键盘焦点给主操作，而不是标题栏第一个图标（避免一开窗就有焦点环）。"""
+        try:
+            focus = QApplication.focusWidget()
+            if focus is None or focus is self._btn_theme or isinstance(focus, _WinBtn):
+                self.btn_start_live.setFocus(Qt.FocusReason.OtherFocusReason)
+        except Exception:  # noqa: BLE001 - 焦点设置失败不影响功能
+            pass
 
     def _apply_native_effects(self) -> None:
         """Win11：圆角 + 深色标题栏。
@@ -4007,6 +5212,11 @@ class MainWindow(QMainWindow):
         for fn in (self._save_settings_quietly, self._stop_controllers_quietly):
             try:
                 fn()
+            except Exception:  # noqa: BLE001
+                pass
+        for mode in ("live", "screen"):
+            try:
+                self._finish_session(mode)
             except Exception:  # noqa: BLE001
                 pass
         self._restore_resize_hook()

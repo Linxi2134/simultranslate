@@ -1,15 +1,33 @@
 name: CI
 
+# 每次推送与 PR 都跑：lint（ruff）、model-free 单元测试、离屏 UI 冒烟。
+# 手工触发（workflow_dispatch）时额外执行打包 job（PyInstaller，不发布）。
 on:
   push:
   pull_request:
+  workflow_dispatch:
+
+env:
+  PYTHONIOENCODING: utf-8
+  PYTHONUTF8: "1"
 
 jobs:
-  check:
+  lint:
+    name: lint (ruff)
     runs-on: windows-latest
-    env:
-      PYTHONIOENCODING: utf-8
-      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install ruff
+        run: python -m pip install "ruff==0.17.8"
+      - name: Run ruff
+        run: python -m ruff check app tools tests
+
+  test:
+    name: unittest (numpy only, model-free)
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -22,4 +40,89 @@ jobs:
       - name: Compile all sources
         run: python -m compileall app tools tests
       - name: Run model-free unit tests
-        run: python -m unittest tests.test_segmenter tests.test_mt_bili tests.test_update tests.test_echo tests.test_model_cache tests.test_model_download
+        shell: pwsh
+        run: |
+          # 只依赖 numpy / 标准库的模块；不需要模型文件、Qt、音频硬件或网络。
+          # tests.test_audio 需要 soundcard 与模型目录里的测试 wav，故不在此处运行。
+          $modules = @(
+            'tests.test_segmenter',
+            'tests.test_mt_bili',
+            'tests.test_update',
+            'tests.test_echo',
+            'tests.test_model_cache',
+            'tests.test_model_download',
+            'tests.test_session_store',
+            'tests.test_glossary',
+            'tests.test_punctuation',
+            'tests.test_window_capture',
+            'tests.test_live_silence',
+            'tests.test_single_instance',
+            'tests.test_diagnostics',
+            'tests.test_ocr_lang'
+          )
+          # 新测试可能晚于流水线合入：只跑当前仓库里实际存在的文件，避免硬编码列表误报
+          $existing = $modules | Where-Object {
+            Test-Path (Join-Path 'tests' (($_ -replace '^tests\.', '') + '.py'))
+          }
+          Write-Host "Running: $($existing -join ' ')"
+          python -m unittest $existing
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  ui-smoke:
+    name: ui smoke (offscreen)
+    runs-on: windows-latest
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install minimal UI deps
+        run: |
+          python -m pip install --upgrade pip
+          # 主窗口/覆盖层顶层只 import PySide6 与 numpy；截图用 QPixmap.save，无需 Pillow
+          python -m pip install numpy PySide6-Essentials
+      - name: Run offscreen UI smoke
+        shell: pwsh
+        run: |
+          python tests/smoke_ui.py --no-hotkeys --offscreen --shots "${{ runner.temp }}/shots"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run first-run wizard tests (Qt only)
+        shell: pwsh
+        run: |
+          # tests.test_first_run 为 Qt-only（无 PySide6 时整类 skip），故放在 ui-smoke 而非 test job
+          python -m unittest tests.test_first_run
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload smoke screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-smoke-shots
+          path: ${{ runner.temp }}/shots
+          if-no-files-found: ignore
+
+  package:
+    # 仅手工触发：构建 PyInstaller 产物并生成 zip + .sha256，不上传 GitHub Release。
+    name: package (PyInstaller, workflow_dispatch)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install build deps
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt -r requirements-build.txt
+      - name: Build and package (no publish)
+        run: python tools/release.py --no-publish
+      - name: Upload zip artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: SimulTranslate-win64
+          path: |
+            dist/SimulTranslate-v*-win64.zip
+            dist/SimulTranslate-v*-win64.zip.sha256
+          if-no-files-found: error

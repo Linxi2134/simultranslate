@@ -28,7 +28,7 @@ import numpy as np
 
 from app.models import OcrLine
 
-__all__ = ["OcrEngine", "merge_boxes_into_lines"]
+__all__ = ["OcrEngine", "merge_boxes_into_lines", "installed_windows_ocr_langs"]
 
 
 # --------------------------------------------------------------------------------------
@@ -160,13 +160,65 @@ def merge_boxes_into_lines(
 # 引擎
 # --------------------------------------------------------------------------------------
 # --------------------------------------------------------------------------------------
-# Windows 自带 OCR（可选）：英文/拉丁文本保留空格，约 30~80ms
+# Windows 自带 OCR（可选）：默认英文/拉丁文本保留空格，约 30~80ms；也可指定已安装语言
 # --------------------------------------------------------------------------------------
 _WIN_LOCK = threading.Lock()
 _WIN_STATE = {"checked": False, "lang": None, "error": ""}
+#: 已安装 Windows OCR 语言列表的缓存；None 表示尚未探测
+_WIN_LANGS_CACHE: list[str] | None = None
+_WIN_LANGS_LOCK = threading.Lock()
+#: 关闭 Windows OCR 路径的语言偏好（不区分大小写）
+_WIN_OFF_VALUES = ("off", "none", "rapid", "rapidocr")
 
 
-def _windows_ocr_lang() -> str | None:
+def installed_windows_ocr_langs(refresh: bool = False) -> list[str]:
+    """本机已安装的 Windows OCR 语言标签；没有 winrt / 非 Windows / 调用失败返回 ``[]``。
+
+    结果去重（大小写不敏感，保留系统给出的写法），en-US 优先，其余按标签排序；
+    列表经模块级缓存，``refresh=True`` 强制重新探测。
+    """
+    global _WIN_LANGS_CACHE
+    if not refresh and _WIN_LANGS_CACHE is not None:
+        return list(_WIN_LANGS_CACHE)
+    with _WIN_LANGS_LOCK:
+        if not refresh and _WIN_LANGS_CACHE is not None:
+            return list(_WIN_LANGS_CACHE)
+        tags: list[str] = []
+        try:
+            from winrt.windows.media.ocr import OcrEngine as WinOcr
+
+            seen: set[str] = set()
+            for item in WinOcr.available_recognizer_languages:
+                tag = str(getattr(item, "language_tag", "") or "").strip()
+                if not tag or tag.lower() in seen:
+                    continue
+                seen.add(tag.lower())
+                tags.append(tag)
+            tags.sort(key=lambda t: (0 if t.lower() == "en-us" else 1, t.lower(), t))
+        except Exception:  # noqa: BLE001 - 没有 Windows OCR 时安静返回空列表
+            tags = []
+        _WIN_LANGS_CACHE = tags
+        return list(tags)
+
+
+def _normalize_windows_lang(value: str | None) -> str:
+    """规范化 OCR 语言偏好：None / 空白 → ``auto``，其余去首尾空白。"""
+    return (str(value) if value is not None else "").strip() or "auto"
+
+
+def _pick_auto_windows_lang(langs: list[str]) -> str | None:
+    """auto 选择规则：en-US → en-GB → 第一个 en* 标签；都没有英文引擎返回 None。"""
+    for cand in ("en-US", "en-GB"):
+        if cand in langs:
+            return cand
+    for tag in langs:
+        if str(tag).lower().startswith("en"):
+            return str(tag)
+    return None
+
+
+def _auto_windows_lang() -> str | None:
+    """auto 偏好的 Windows OCR 语言；沿用 ``_WIN_STATE`` 缓存（测试可重置/替换该字典）。"""
     if _WIN_STATE["checked"]:
         return _WIN_STATE["lang"]
     with _WIN_LOCK:
@@ -174,34 +226,88 @@ def _windows_ocr_lang() -> str | None:
             return _WIN_STATE["lang"]
         _WIN_STATE["checked"] = True
         try:
-            from winrt.windows.media.ocr import OcrEngine as WinOcr
-
-            langs = [l.language_tag for l in WinOcr.available_recognizer_languages]
-            for cand in ("en-US", "en-GB"):
-                if cand in langs:
-                    _WIN_STATE["lang"] = cand
-                    break
-            else:
-                for tag in langs:
-                    if str(tag).lower().startswith("en"):
-                        _WIN_STATE["lang"] = tag
-                        break
+            _WIN_STATE["lang"] = _pick_auto_windows_lang(installed_windows_ocr_langs())
+            _WIN_STATE["error"] = ""
         except Exception as exc:  # noqa: BLE001 - 没有 Windows OCR 时安静回退
             _WIN_STATE["error"] = str(exc)
+            _WIN_STATE["lang"] = None
         return _WIN_STATE["lang"]
 
 
-def _windows_latin_lines(img_rgb: np.ndarray) -> list[OcrLine] | None:
-    """用 Windows OCR 识别英文/拉丁文本；不可用时返回 None。"""
-    lang = _windows_ocr_lang()
-    if not lang:
+def _resolve_windows_lang(preferred: str = "auto") -> str | None:
+    """把语言偏好解析为实际使用的 Windows OCR 标签；None 表示不用 Windows OCR。
+
+    - ``off`` / ``none`` / ``rapid`` / ``rapidocr``（不区分大小写）→ None（只用 RapidOCR）
+    - ``auto`` → en-US / en-GB / 第一个 en* 标签
+    - 其它标签 → 已安装则使用（大小写不敏感，返回系统标签写法）；未安装回退 auto 逻辑
+    """
+    pref = _normalize_windows_lang(preferred)
+    low = pref.lower()
+    if low in _WIN_OFF_VALUES:
+        return None
+    if low != "auto":
+        for tag in installed_windows_ocr_langs():
+            if str(tag).lower() == low:
+                return str(tag)
+    return _auto_windows_lang()
+
+
+def _windows_ocr_lang(preferred: str = "auto") -> str | None:
+    """Windows OCR 语言解析；无参数调用保持旧的 auto 行为。
+
+    auto 结果沿用 ``_WIN_STATE`` 缓存；显式标签每次从已缓存的已安装列表里查（开销可忽略），
+    因此安装列表变化（或测试 monkeypatch）后立即生效，不会读到旧的解析结果。
+    """
+    pref = _normalize_windows_lang(preferred)
+    low = pref.lower()
+    if low in _WIN_OFF_VALUES:
+        return None
+    if low == "auto":
+        return _auto_windows_lang()
+    return _resolve_windows_lang(pref)
+
+
+def _reset_windows_lang_cache() -> None:
+    """清空 Windows OCR 语言探测缓存（测试用；语言列表刷新后也可调用）。"""
+    global _WIN_LANGS_CACHE
+    with _WIN_LANGS_LOCK:
+        _WIN_LANGS_CACHE = None
+    with _WIN_LOCK:
+        _WIN_STATE.update({"checked": False, "lang": None, "error": ""})
+
+
+def _windows_any_text(lang: str | None) -> bool:
+    """已解析语言为非英文时，Windows OCR 对任意文本生效（用户明确选了该语言）。
+
+    auto 只会解析出 en* 标签，因此这里为 True 一定来自用户显式选择的非英文语言。
+    """
+    return bool(lang) and not str(lang).lower().startswith("en")
+
+
+def _windows_covers_rapid(rapid_text: str, win_text: str) -> bool:
+    """auto / 英文模式下是否用 Windows OCR 结果替换 RapidOCR 结果（不能漏掉太多内容）。"""
+    rapid_letters = sum(1 for ch in rapid_text if ch.isalpha())
+    win_letters = sum(1 for ch in win_text if ch.isalpha())
+    return win_letters >= max(4, int(rapid_letters * 0.8))
+
+
+def _windows_latin_lines(
+    img_rgb: np.ndarray, lang: str | None = None
+) -> list[OcrLine] | None:
+    """用 Windows OCR 识别文本；``lang`` 为语言标签（缺省按 auto 选择）；不可用时返回 None。"""
+    tag = _normalize_windows_lang(lang)
+    if tag.lower() in _WIN_OFF_VALUES:
+        return None
+    if tag.lower() == "auto":
+        tag = _windows_ocr_lang("auto") or ""
+    if not tag:
         return None
     try:
         import winocr
         from PIL import Image
 
         with _WIN_LOCK:
-            res = winocr.recognize_pil_sync(Image.fromarray(img_rgb), lang)
+            res = winocr.recognize_pil_sync(Image.fromarray(img_rgb), tag)
     except Exception:  # noqa: BLE001
         return None
     lines: list[OcrLine] = []
@@ -253,6 +359,13 @@ class OcrEngine:
         传给 onnxruntime 的 intra/inter 线程数；None 表示交给库默认（用满物理核）。
     max_upscale : float
         对超小区域（最长边 < 640）的可选上采样倍数，默认 1.0 关闭（不额外增加延迟）。
+    windows_latin : bool
+        是否允许 Windows 自带 OCR 参与（False 时完全不用，始终 RapidOCR）。
+    windows_lang : str
+        Windows OCR 语言偏好：``"auto"``（默认，英文/拉丁文本优先用 en-US/en-GB）；
+        ``"off"`` / ``"none"`` / ``"rapid"`` / ``"rapidocr"`` 只用 RapidOCR；
+        其它为 BCP-47 标签（如 ``"ja-JP"``、``"ko-KR"``、``"zh-Hans"``），已安装时
+        允许对任意文本走 Windows OCR，未安装回退 ``auto``。
     """
 
     def __init__(
@@ -268,6 +381,7 @@ class OcrEngine:
         merge_y_overlap: float = 0.5,
         word_spacing: bool = False,
         windows_latin: bool = True,
+        windows_lang: str = "auto",
         use_gpu: bool = True,
     ) -> None:
         self.min_score = float(min_score)
@@ -281,6 +395,7 @@ class OcrEngine:
         # Windows 自带 OCR（en-US）保留英文空格且只要 ~30ms；纯拉丁文本优先用它，
         # 中文/混排仍用 RapidOCR（Windows zh-Hans 引擎会把汉字拆碎）。
         self.windows_latin = bool(windows_latin)
+        self.windows_lang = _normalize_windows_lang(windows_lang)
         self.use_gpu = bool(use_gpu)
         self._prefer_windows = False
         self.last_backend = "rapidocr"
@@ -360,12 +475,26 @@ class OcrEngine:
 
         bgr = np.ascontiguousarray(arr[:, :, ::-1])  # RGB → BGR
 
-        # 上一帧是纯英文（Windows OCR）：直接走 Windows OCR，省掉 RapidOCR 的 ~50ms
+        # Windows OCR 语言：windows_latin=False 或 windows_lang=off 时完全不启用；
+        # auto / en* 仍只对拉丁文本启用；明确选择已安装的非英文标签时对任意文本优先走
+        # Windows OCR（用户主动选择，识别不到文本再退回 RapidOCR）。
+        win_lang = _windows_ocr_lang(self.windows_lang) if self.windows_latin else None
+        win_any_text = _windows_any_text(win_lang)
+
         win_lines = None
         tried_win = False
-        if self.windows_latin and self._prefer_windows:
+        if win_any_text:
             tried_win = True
-            win_lines = _windows_latin_lines(img_rgb)
+            win_lines = _windows_latin_lines(img_rgb, win_lang)
+            if win_lines:
+                self.last_backend = "windows"
+                self.last_ms = 0.0
+                return win_lines
+
+        # 上一帧是纯英文（Windows OCR）：直接走 Windows OCR，省掉 RapidOCR 的 ~50ms
+        if self.windows_latin and self._prefer_windows and win_lang and not win_any_text:
+            tried_win = True
+            win_lines = _windows_latin_lines(img_rgb, win_lang)
             if win_lines:
                 win_text = "".join(l.text for l in win_lines)
                 if not any("\u3400" <= ch <= "\u9fff" for ch in win_text) and sum(
@@ -395,15 +524,13 @@ class OcrEngine:
 
         rapid_text = "".join(l.text for l in rapid_lines)
         rapid_cjk = sum(1 for ch in rapid_text if "\u3400" <= ch <= "\u9fff")
-        if self.windows_latin and rapid_cjk == 0:
+        if self.windows_latin and win_lang and not win_any_text and rapid_cjk == 0:
             if win_lines is None and not tried_win:
-                win_lines = _windows_latin_lines(img_rgb)
+                win_lines = _windows_latin_lines(img_rgb, win_lang)
             if win_lines:
                 win_text = "".join(l.text for l in win_lines)
-                rapid_letters = sum(1 for ch in rapid_text if ch.isalpha())
-                win_letters = sum(1 for ch in win_text if ch.isalpha())
                 # 只有「RapidOCR 没识别出中文」且「Windows OCR 没漏内容」时才替换
-                if win_letters >= max(4, int(rapid_letters * 0.8)):
+                if _windows_covers_rapid(rapid_text, win_text):
                     self.last_backend = "windows"
                     self._prefer_windows = True
                     return win_lines

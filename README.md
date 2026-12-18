@@ -19,6 +19,8 @@ GitHub: <https://github.com/Linxi2134/simultranslate>
 - 局部一致性增量切分：连续讲话每 1.5~2.5 秒提交一段并立即翻译
 - **五种翻译引擎可切换**：默认 NLLB-600M（片段约 0.3s/句，全离线）；低配机器可选 Opus-MT（40~70ms/句，省 CPU）；也可选 **B站 Index-Translate 在线接口**——2B（快）/ 9B（均衡）/ 35B-A3B（预览），中文表达与整句质量更好，需联网
 - **句末整句精修**：边说边出片段字幕，停顿后自动用完整句子重译并替换，明显减少「半句直译」错误；可在同传页关闭
+- **输入电平条 + 静音自动暂停**：同传页实时显示采集电平（-60 dBFS ~ 0 dBFS）；连续静音约 6 秒自动暂停识别以省 CPU，检测到声音自动恢复并重新断句；可在设置页关闭
+- **整句自动补标点**：流式识别本身不输出标点，最终整句会自动补上逗号 / 句号 / 问号，英文句首自动大写；片段字幕保持原样，已有标点不会重复；可在设置页关闭
 - 屏幕底部悬浮**双语字幕**：原文灰色、译文高亮；点击穿透、始终置顶、空闲淡出
 - 可选 **语音朗读**（MeloTTS 中英混读）
 - 支持 中/英/日/韩/法/德/西/俄/葡/意/阿/粤/越/泰/印尼 等 16+ 语言（非中英方向自动用 NLLB）
@@ -29,8 +31,11 @@ GitHub: <https://github.com/Linxi2134/simultranslate>
 
 ### 2. 屏幕小范围翻译
 - 快捷键框选任意屏幕区域（视频字幕、PDF、游戏、软件界面）
+- **捕捉指定窗口**：「捕捉窗口」下拉选择任意已打开的窗口（显示标题与进程），持续捕捉该窗口的客户区，窗口移动 / 缩放自动跟随；PrintWindow 取图，字幕窗 / 面板遮挡不会影响识别；窗口最小化或关闭会给出状态提示
 - 截图 → OCR → **按段落合并后翻译** → 悬浮面板贴边显示，默认 1 秒刷新
 - **英文区域走 Windows 自带 OCR**：保留单词空格（RapidOCR 会吞空格），约 90~100ms；中文/混排自动用 RapidOCR
+- **OCR 语言可选**：自动 / 仅 RapidOCR（中英混合）/ 已安装的 Windows OCR 语言（如 en-US、ja、zh-Hans-CN）；显式选择非英文语言时 Windows OCR 可处理任意文本，下次开始生效
+- **区域预设**：把当前选区保存为命名预设，随时一键切换；重新框选或应用预设会自动退出窗口捕捉模式
 - 默认使用 NLLB 高质量引擎，译文更准确；也可切到快速引擎降低 CPU 占用
 - **整页阅读模式**：框选文章后一键抓取，按段落翻译成可滚动文章（仅译文/双语、调字号、复制、置顶、重新识别），比悬浮面板更适合长文
 - **沉浸式覆盖层**：译文按 OCR 段落直接画在原文位置，只遮住文字块，页面图片/留白/其它控件仍可见；右键刷新/隐藏，Esc 关闭
@@ -44,6 +49,15 @@ GitHub: <https://github.com/Linxi2134/simultranslate>
 
 ### 3. 其它
 - 全局热键：`Ctrl+Alt+S` 框选、`Ctrl+Alt+T` 立即翻译、`Ctrl+Alt+H` 字幕开关、`Ctrl+Alt+L` 同传开始/停止、`Ctrl+Alt+P` 面板开关、`Ctrl+Alt+Q` 退出
+- **热键冲突提示**：启动或重新注册热键后若有组合键被占用，内容区顶部出现提醒条，列出未注册项并可一键跳到「设置 → 热键」改键
+- **术语表**：支持 TSV / CSV / JSON，翻译完成后对译文按最长源词优先、单遍替换（可选第 3 列按目标语言过滤），如 `AI → 人工智能`；设置页「识别、术语与记录」启用并选择文件，示例见 `docs/glossary.example.tsv`；对同传与屏幕翻译同时生效
+- **会话历史与导出**：同传 / 屏幕翻译的记录可导出 **SRT / TXT / Markdown / JSON** 或一键复制全部；会话结束后按设置自动保存历史（`%APPDATA%\SimulTranslate\history`，可设最多保留份数），「历史…」对话框可预览、导出、删除；导出、复制、历史入口在「最近字幕」「最近 OCR 结果」标题行右侧
+- **首次使用向导**：首次启动三步引导——音源说明 → 模型就绪检查（可点「去下载模型」）→ 热键速览并可「开始同传」；跳过或完成后不再自动弹出，设置页「关于与更新 → 首次使用向导」可重看
+- **单实例**：重复启动 EXE 时会唤起已运行的主窗口后退出；设 `SIMULTRANS_ALLOW_MULTI=1` 可临时多开（`--offscreen` 自检也不受限制）
+- **日志轮转 + 诊断导出**：`app.log` 约 5 MB × 5 份自动轮转；「设置 → 关于与更新 → 导出诊断信息」生成 zip（版本、系统、Python/Qt、模型状态、GPU、磁盘、日志尾部，用户名路径脱敏，不含字幕/录音），也可命令行 `--diagnostics`
+- **托盘菜单**：开始/停止同传、开始/停止屏幕翻译、屏幕翻译一次、显示/隐藏字幕与悬浮面板、显示主窗口、退出
+- **减少界面动画**：设置页可关闭字幕窗空闲淡出动画，字幕到点直接隐藏（远程桌面 / 对动效敏感时使用）
+- **键盘可达性**：Tab 焦点环（按钮 / 输入控件可见）、标题栏自绘按钮与输入电平条提供可访问名称
 - 主窗口：模型准备状态、运行时长、已翻译句数、平均延迟、RTF、字幕表、日志、GPU 状态
 - **界面**：Windows 11 Fluent 风格，Segoe UI Variable 字体、4px 栅格、浅色/深色/跟随系统三档；标题栏、导航、卡片、表格、复选框全部重做，主窗口、字幕窗、屏幕面板、阅读窗、覆盖层、框选遮罩共用一套设计语言
 - **本地模型准备状态**：底部「模型 x/5」总览 + ASR/MT/快译/OCR/TTS 胶囊（已下载/加载中/就绪/缺失/在线）；设置页可看详情、重新检测、后台预热
@@ -188,7 +202,7 @@ python -m venv .venv
 
 ### 直接运行 EXE（不需要 Python）
 
-1. 从 [Releases](https://github.com/Linxi2134/simultranslate/releases) 下载 `SimulTranslate-v1.7.5-win64.zip`
+1. 从 [Releases](https://github.com/Linxi2134/simultranslate/releases) 下载 `SimulTranslate-v1.8.0-win64.zip`（发布页附同名 `.sha256`，可自行校验）
 2. 解压到任意目录，双击 `SimulTranslate.exe`
 3. 首次运行若没有模型，会自动提示；打开侧栏「模型」页点「下载全部缺失」即可（也可先运行 `下载模型.bat`，或执行 `tools\fetch_models.py --all`）
 
@@ -246,8 +260,10 @@ EXE 只打包程序与 OCR 模型，不包含 1.1GB 翻译/识别模型（模型
 .venv\Scripts\python.exe -X utf8 -m app.main --file assets\demo_en.wav --src en --tgt zh
 .venv\Scripts\python.exe -X utf8 -m app.main --region 40,110,860,300 --screen --src en --tgt zh --hide-main
 .venv\Scripts\python.exe -X utf8 -m app.main --offscreen          :: 无界面自检
+.venv\Scripts\python.exe -X utf8 -m app.main --diagnostics        :: 写出诊断 zip 到 %TEMP% 并退出（可跟路径）
 ```
 `--mt-mode fast|quality|bili|bili-2b|bili-9b|bili-35b` 可强制覆盖两个页面的翻译引擎。
+`--diagnostics [PATH]` 不需要界面与模型，直接收集版本 / 模型状态 / 日志尾部并打包，方便反馈问题。
 
 ## 使用
 
@@ -267,6 +283,15 @@ EXE 只打包程序与 OCR 模型，不包含 1.1GB 翻译/识别模型（模型
 2. 译文悬浮在选区旁边；**按住面板可拖动位置**（普通/覆盖模式都可拖，双击恢复贴边或对齐选区，右键菜单可跟随选区/关闭）；**Ctrl+滚轮缩放字号**；拖右下角调整面板大小；位置和尺寸会记住
 3. 可开启「覆盖原文」、调刷新间隔（默认 1.0s）与字号；翻译引擎默认 NLLB，可改 Opus-MT 降低 CPU 占用
 4. `Ctrl+Alt+T` 立即翻译一次；`Ctrl+Alt+P` 显示/隐藏面板
+
+#### 捕捉指定窗口（跟随窗口）
+
+1. 「屏幕翻译 → 捕捉窗口」下拉里选择一个窗口（显示「标题（进程）」，点「刷新」重新枚举）
+2. 点「开始」；程序用 PrintWindow 直接抓取该窗口客户区，不依赖屏幕上它是否被遮挡，窗口移动 / 缩放后自动把新矩形同步给面板、覆盖层与选区状态
+3. 不想跟随时把下拉拨回「框选区域（默认）」，或直接框选 / 应用区域预设
+4. 窗口最小化、关闭或改为独占渲染时会显示中文状态提示（不会崩、也不会每轮报错）；某些全屏游戏 PrintWindow 全黑，程序会回退到屏幕截图
+
+> 窗口模式下 OCR 语言与翻译引擎同样在「开始」时生效；「OCR 语言」选「仅 RapidOCR」可强制走中英混合模型。
 
 > 普通模式下，面板/字幕窗如果压在选区上，截图时会先把它们涂黑再 OCR，不会出现「翻译自己」。
 > 「覆盖原文」模式每秒会先把面板隐藏约 50ms 再截图（读取下面的原文），随后恢复显示；画面可能有轻微闪烁。
@@ -317,6 +342,13 @@ EXE 只打包程序与 OCR 模型，不包含 1.1GB 翻译/识别模型（模型
 
 > 持续覆盖是逐帧重新识别，CPU 占用比一次性覆盖高；刷新间隔建议 1~2 秒。
 
+### 术语表、历史记录与导出
+
+- **术语表**：设置 →「识别、术语与记录」→ 术语表文件（浏览选择 TSV / CSV / JSON）→ 勾选启用 → 保存。格式：每行 `原文<TAB>译文[<TAB>目标语言]`，`#` 开头为注释；术语在翻译完成后对**译文**替换，最长优先、单遍不连锁；同样适用于同传与屏幕翻译。仓库附带 [docs/glossary.example.tsv](docs/glossary.example.tsv)
+- **级别与静音**：同页可开关「整句字幕自动补标点」与「长时间静音自动暂停识别」；运行中改开关下一句 / 下一块立即生效
+- **导出**：「最近字幕」「最近 OCR 结果」标题行右侧「导出 ▾」可选 SRT（本地时间轴）/ TXT / Markdown / JSON，「复制」把当前全部记录复制到剪贴板
+- **历史**：会话结束（停止同传 / 屏幕翻译或退出程序）时若有内容且开启了「会话结束后自动保存到历史记录」，会写入 `%APPDATA%\SimulTranslate\history\<时间>-<模式>.json`；「历史…」可预览、导出、删除、打开历史目录；「最多保留 N 份」= 0 表示不自动清理
+
 ## 性能实测（本机 Ryzen 5 5600 / 16GB / 无独显）
 
 | 指标 | 结果 |
@@ -359,6 +391,10 @@ app/
   main.py                 入口（窗口/热键/DPI/模型预热/命令行）
   config.py               配置、路径、模型状态
   models.py               共享数据类
+  session_store.py        会话历史（原子 JSON 存储、清理）
+  exporters.py            SRT / TXT / Markdown / JSON 导出
+  single_instance.py      单实例（QSharedMemory + QLocalServer）
+  diagnostics.py          诊断信息收集与 zip 导出（路径脱敏）
   engine/
     asr.py                流式识别（端点 0.7s 可调）
     audio.py              采集（loopback / 麦克风 / wav）
@@ -369,6 +405,9 @@ app/
     mt_hybrid.py          翻译引擎路由（fast/quality/bili + 语言回退）
     model_cache.py        ASR/MT/OCR/TTS 单例与后台预热
     lang.py               语言码与自动检测
+    glossary.py           术语表加载 / 最长优先替换
+    punctuation.py        整句标点恢复（中 / 英）
+    window_capture.py     窗口枚举、客户区矩形、PrintWindow 抓图
     tts.py                语音合成（可选）
     ocr.py                OCR（RapidOCR + Windows OCR，行聚类）
     screen.py             截图 / 多屏 / DPI
@@ -376,14 +415,20 @@ app/
     screen_pipeline.py    屏幕翻译流水线（段落合并、去噪）
   controllers/            Qt 控制器
   ui/                     主窗口、字幕窗、屏幕面板、框选、热键、主题（theme.py）
+  ui/first_run.py         首次使用向导（3 步）
 tools/
   fetch_models.py         模型下载 / 校验（--all / --fast）
   fetch_fast_mt.py        只下载 Opus-MT
   make_demo_audio.py      生成演示音频
   demo_screen_window.py   屏幕翻译演示窗口
+  release.py              打包 → 正斜杠 zip → sha256 → 可选发布 GitHub Release
   play_wav.py / capture_demo.py
-tests/                    模块自测、端到端、性能基准
-docs/                     架构、性能、模型踩坑、截图
+tests/                    模块自测、端到端、性能基准、UI 冒烟（unittest）
+docs/                     架构、性能、模型踩坑、截图、术语表示例
+CHANGELOG.md              版本变更记录
+SECURITY.md               安全问题报告方式
+pyproject.toml            ruff 静态检查配置
+.github/workflows/ci.yml  CI：lint / 单元测试 / 离屏 UI 冒烟
 ```
 
 ## 已知限制
@@ -391,6 +436,10 @@ docs/                     架构、性能、模型踩坑、截图
 - 流式 ASR 不输出标点，字幕按短语切分；默认开启「句末整句精修」，最终译文以整句重译为准，片段译文可能短暂不完整
 - 关闭「句末整句精修」可降低 CPU 占用，但片段直译错误会保留。
 - OCR 对极小字号/艺术字仍有误差；Windows OCR 仅用于纯英文区域。
+- 术语表是纯子串替换（无词边界），`AI` 也会命中 `OPENAI` 这类更长单词；需要整词精确替换时请把术语写全。
+- 标点恢复是规则法（基于连接词 / 疑问语气词等），可能对部分间接疑问句或口语语气词判断不准；它只补缺失的逗号与句末标点，不改写已有标点。
+- 首次使用向导与「减少界面动画」仅对主程序界面生效；界面文案目前仅中文，英文界面尚未提供。
+- 窗口捕捉依赖 PrintWindow / 屏幕回退，个别独占全屏或受保护窗口可能抓不到（会给出提示，可改用框选区域）。
 - 朗读 RTF≈0.4，长段朗读会滞后于字幕。
 - 全局热键可能被其它软件占用（设置页可改键）。
 - B站在线引擎依赖网络与第三方接口，可能限流或变更；离线场景请用 NLLB/Opus。
@@ -415,8 +464,16 @@ docs/                     架构、性能、模型踩坑、截图
 .venv\Scripts\python.exe -X utf8 tests\test_e2e.py          :: 同传端到端
 .venv\Scripts\python.exe -X utf8 tests\test_screen_e2e.py   :: 屏幕翻译端到端
 .venv\Scripts\python.exe -X utf8 tests\smoke_ui.py          :: 界面冒烟
+.venv\Scripts\python.exe -X utf8 tests\smoke_ui.py --docs --theme light   :: 重新生成 README 脱敏截图
+.venv\Scripts\python.exe -X utf8 -m unittest tests.test_window_capture tests.test_live_silence
+.venv\Scripts\python.exe -X utf8 -m unittest tests.test_glossary tests.test_punctuation
+.venv\Scripts\python.exe -X utf8 -m unittest tests.test_session_store tests.test_single_instance tests.test_diagnostics
+.venv\Scripts\python.exe -X utf8 -m unittest tests.test_ocr_lang tests.test_first_run
+.venv\Scripts\ruff.exe check app tools tests                    :: 静态检查（ruff）
+.venv\Scripts\python.exe -X utf8 tools\release.py --help        :: 发布脚本
 .venv\Scripts\python.exe -X utf8 tests\bench.py             :: 性能基准
 ```
+CI（GitHub Actions，Windows）分三个 job：ruff 静态检查、纯 numpy 单元测试、离屏 UI 冒烟；详见 `.github/workflows/ci.yml`。变更记录见 [CHANGELOG.md](CHANGELOG.md)，安全问题请按 [SECURITY.md](SECURITY.md) 私下报告。
 
 ## 贡献
 欢迎 Issue / PR，开发与提交约定见 [CONTRIBUTING.md](CONTRIBUTING.md)。
