@@ -109,9 +109,9 @@ EN_MESSAGES: dict[str, str] = {
         "Global hotkeys\nL  Interpreting · S  Region\nT  Once · P  Panel\nH  Subtitles · Q  Quit"
     ),
     # ---- 同传页 ----
-    "系统声音或麦克风 → 流式识别 → 本地翻译 → 双语字幕；纯 CPU 推理，数据不出本机。": (
-        "System audio or microphone → streaming recognition → local translation → bilingual subtitles; "
-        "CPU-only inference, data never leaves this computer."
+    "Windows 实时字幕 / 本地流式 ASR → 翻译 → 双语字幕；识别与翻译默认全在本机。": (
+        "Windows Live Captions / local streaming ASR → translation → bilingual subtitles; recognition and "
+        "translation stay on this device by default."
     ),
     "音源与语言": "Audio Source & Language",
     "选择采集来源、语言对与翻译引擎；点开始即生效。": (
@@ -138,6 +138,58 @@ EN_MESSAGES: dict[str, str] = {
     "句末整句精修": "Refine Full Sentences at the End",
     "句末用整句重新翻译，更准，约 +0.3~1s 延迟": (
         "Re-translate the whole sentence at the end for better accuracy; adds about 0.3–1 s of latency"
+    ),
+    "语音识别": "Speech Recognition",
+    "自动（优先 Windows 实时字幕）": "Auto (prefer Windows Live Captions)",
+    "Windows 实时字幕（推荐，Win11）": "Windows Live Captions (recommended, Win11)",
+    "本地流式 ASR（sherpa-onnx）": "Local streaming ASR (sherpa-onnx)",
+    "Windows 实时字幕是 Win11 自带的语音识别：准确率高、带标点和大小写，需先在 Windows 里启用「实时字幕」并把语言设为与上方「源语言」一致。它按实时字幕自己的设置收听（默认系统声音，可在实时字幕设置里勾选麦克风），本页「音源 / 设备」、输入电平与语音朗读不生效。选「本地流式 ASR」则仍用 sherpa-onnx 与所选音源。": (
+        "Windows Live Captions is the built-in speech recognition in Windows 11: accurate, with punctuation and "
+        "capitalization. Enable Live Captions in Windows first and set its language to match the Source language above. "
+        "It listens according to Live Captions' own settings (system audio by default; microphone can be enabled in its "
+        "settings); the audio source/device, input level and TTS on this page do not apply. Choose Local streaming ASR to keep using "
+        "sherpa-onnx with the selected audio source."
+    ),
+    "先在实时字幕设置里选与「源语言」一致的语言（Win+Ctrl+L）；音频由实时字幕决定（默认系统声音），本页音源 / 设备、电平与朗读不生效。": (
+        "In Live Captions settings, choose the same language as the Source language (Win+Ctrl+L); audio is controlled "
+        "by Live Captions (system audio by default), so the audio source/device, input level and TTS on this page do not "
+        "apply."
+    ),
+    "Windows 实时字幕不可用（需要 Windows 11 22H2 及以上）；自动模式将使用本地流式 ASR。": (
+        "Windows Live Captions is unavailable (requires Windows 11 22H2 or later); Auto mode will use local streaming ASR."
+    ),
+    "Windows 实时字幕不可用（需要 Windows 11 22H2 及以上）；请改选「本地流式 ASR」。": (
+        "Windows Live Captions is unavailable (requires Windows 11 22H2 or later); please choose Local streaming ASR."
+    ),
+    "Windows 实时字幕不能识别音频文件；请改选「本地流式 ASR」。": (
+        "Windows Live Captions cannot transcribe audio files; please choose Local streaming ASR."
+    ),
+    "音频文件使用本地流式 ASR（Windows 实时字幕只收听系统声音 / 麦克风）。": (
+        "Audio files use local streaming ASR (Windows Live Captions only listens to system audio / microphone)."
+    ),
+    "语音识别：Windows 实时字幕（语言需与源语言一致）": (
+        "Speech recognition: Windows Live Captions (language must match the source language)"
+    ),
+    "同传已开始（Windows 实时字幕）": "Interpreting started (Windows Live Captions)",
+    "没有收到 Windows 实时字幕文字：请确认已在 Windows 实时字幕设置中选择与「源语言」一致的语言、正在播放音频，且已启用实时字幕": (
+        "No text received from Windows Live Captions: make sure its language matches the Source language, audio is "
+        "playing, and Live Captions is enabled"
+    ),
+    "Windows 实时字幕不能识别音频文件；请改用本地流式 ASR": (
+        "Windows Live Captions cannot transcribe audio files; please use local streaming ASR"
+    ),
+    "Windows 实时字幕不可用：需要 Windows 11 22H2 及以上并已安装 uiautomation 依赖；可把「语音识别」改选「本地流式 ASR」": (
+        "Windows Live Captions is unavailable: it requires Windows 11 22H2 or later and the uiautomation dependency; "
+        "change Speech Recognition to Local streaming ASR"
+    ),
+    "Windows 实时字幕模式不采集音频，语音朗读不生效": (
+        "Windows Live Captions mode does not capture audio; text-to-speech is disabled"
+    ),
+    "Windows 实时字幕模式不采集音频，B站语音直译不生效": (
+        "Windows Live Captions mode does not capture audio; Bilibili S2TT is disabled"
+    ),
+    "Windows 实时字幕模式不采集音频，语音译语音不生效": (
+        "Windows Live Captions mode does not capture audio; speech-to-speech is disabled"
     ),
     "语音译文字": "Speech → Text",
     "本地流式：ASR + 本地翻译（默认，全离线）": "Local streaming: ASR + local translation (default, fully offline)",
@@ -853,6 +905,10 @@ _DYNAMIC_RULES: list[tuple[re.Pattern[str], Any]] = [
             r"可到「设置 → 热键」换一组组合键后重新注册。$"
         ),
         _tr_hotkey_banner,
+    ),
+    (
+        re.compile(r"^Windows 实时字幕不可用，回退本地流式 ASR：(?P<reason>.+)$", re.S),
+        lambda m: f"Windows Live Captions unavailable; falling back to local streaming ASR: {m.group('reason')}",
     ),
 ]
 

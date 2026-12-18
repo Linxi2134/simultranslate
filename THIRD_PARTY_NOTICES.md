@@ -46,5 +46,6 @@
 | pycaw（窗口声音回退：定位进程的播放设备，仅 Windows） | MIT |
 | psutil（进程信息，随 pycaw/窗口声音使用） | BSD-3-Clause |
 | comtypes（pycaw 的 COM 封装） | MIT |
+| uiautomation（读取 Windows 11 实时字幕的无障碍文字，可选语音识别后端） | Apache-2.0 |
 
 完整依赖版本见 `requirements.txt`。各依赖的完整许可文本以其发行包/仓库为准。

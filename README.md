@@ -15,7 +15,7 @@ GitHub: <https://github.com/Linxi2134/simultranslate>
 
 ### 1. 实时同声传译
 - 采集 **系统声音**（WASAPI loopback，会议 / 视频 / 网课都能译）或 **麦克风**
-- 真流式语音识别（sherpa-onnx Zipformer 中英双语，RTF≈0.06）
+- **语音识别（默认自动，Win11 优先 Windows 实时字幕）**：Win11 22H2+ 用系统自带的 **Windows 实时字幕**（Windows Live Captions）——准确率高、带标点与大小写、可离线；系统不可用或选择「本地流式 ASR」时用 sherpa-onnx Zipformer（中英双语，RTF≈0.06，可配合窗口声音/音频文件）。同传页「语音识别」可切换
 - 局部一致性增量切分：连续讲话每 1.5~2.5 秒提交一段并立即翻译
 - **五种翻译引擎可切换**：默认 NLLB-600M（片段约 0.3s/句，全离线）；低配机器可选 Opus-MT（40~70ms/句，省 CPU）；也可选 **B站 Index-Translate 在线接口**——2B（快）/ 9B（均衡）/ 35B-A3B（预览），中文表达与整句质量更好，需联网
 - **句末整句精修**：边说边出片段字幕，停顿后自动用完整句子重译并替换，明显减少「半句直译」错误；可在同传页关闭
@@ -210,7 +210,7 @@ python -m venv .venv
 
 ### 直接运行 EXE（不需要 Python）
 
-1. 从 [Releases](https://github.com/Linxi2134/simultranslate/releases) 下载 `SimulTranslate-v1.11.0-win64.zip`（发布页附同名 `.sha256`，可自行校验），或下载 `SimulTranslate-v1.11.0-setup.exe` 安装程序
+1. 从 [Releases](https://github.com/Linxi2134/simultranslate/releases) 下载 `SimulTranslate-v1.12.0-win64.zip`（发布页附同名 `.sha256`，可自行校验），或下载 `SimulTranslate-v1.12.0-setup.exe` 安装程序
 2. 绿色包解压到任意目录，双击 `SimulTranslate.exe`；安装程序则按向导完成（默认装到 `%LOCALAPPDATA%\Programs\SimulTranslate`，可创建桌面快捷方式），开始菜单/桌面图标使用新图标
 3. 首次运行若没有模型，会自动提示；打开侧栏「模型」页点「下载全部缺失」即可（也可先运行 `下载模型.bat`，或执行 `tools\fetch_models.py --all`）
 
@@ -290,6 +290,16 @@ EXE 只打包程序与 OCR 模型，不包含 1.1GB 翻译/识别模型（模型
 7. 字幕位置、宽度、字号会保存到配置
 
 > loopback 会采集系统全部声音（含音乐、提示音）。正式会议建议关闭其它音频源；启用朗读时程序会在朗读期间暂停采集，避免回环。
+
+#### 语音识别：Windows 实时字幕（Win11 推荐，默认「自动」）
+
+同传页「语音识别」三种选择：
+
+- **自动（默认）**：Win11 22H2+ 且系统有实时字幕时用 Windows 实时字幕；否则回退本地流式 ASR。音频文件始终用本地 ASR。
+- **Windows 实时字幕**：用 Win11 自带的「实时字幕」做语音识别，本项目只负责读它的字幕文字，再交给本应用自己的翻译引擎（NLLB / Opus-MT / B站）翻译。首次需在 Windows 里启用实时字幕（按 `Win + Ctrl + L`，按提示同意并下载语言）；**在 Windows 实时字幕的设置里把语言设为与同传页「源语言」一致**（英文内容选英语，中文内容选中文），否则识别会不对。它按自己的音频设置收听：默认系统声音，可在实时字幕设置里勾选「包含麦克风」；**本页音源 / 设备、输入电平、静音自动暂停与语音朗读在此模式下不生效**（实时字幕接管音频）。停止同传会恢复实时字幕窗口。
+- **本地流式 ASR**：原来的 sherpa-onnx（需 ASR 模型），按本页音源（系统声音 / 麦克风 / 窗口声音 / 音频文件）与静音暂停等设置工作；适合「只抓某个窗口」、音频文件、Win10 或不想用系统实时字幕的场景。
+
+> 实时字幕读的是滚动字幕全文（约 500~700 字），程序按句末标点切句、等约 1.2 秒确认标点不再被修订后才送去翻译（WLC 会晚到改标点/大小写）；没有标点的长停顿会先翻再只补新增部分。实时字幕不经过本进程的网络，Win11 内置识别在本机完成。
 
 #### 窗口声音（只抓某个软件的声音）
 
@@ -391,11 +401,14 @@ EXE 只打包程序与 OCR 模型，不包含 1.1GB 翻译/识别模型（模型
 ## 架构
 
 ```
+Win11 默认「自动」：Windows 实时字幕(Live Captions) ─► UIA 读 CaptionsTextBlock 滚动全文
+                                          ─► 稳定断句(1.2s) ─────────────────────────┐
+                                                                                       ▼
 系统声音 / 麦克风 ─► WASAPI 采集(16k) ─► 流式 ASR(Zipformer int8)
                                               │ partial / endpoint(0.7s)
                                               ▼
                                   局部一致性增量切分（10~12 字/片）
-                                              │ 提交片段
+                                              │ 提交片段（或上面的实时字幕整句）
                                               ▼
                      HybridTranslator（默认 NLLB-600M；可选 Opus-MT / B站在线，失败回退 NLLB）
                                               │
@@ -420,11 +433,12 @@ app/
   single_instance.py      单实例（QSharedMemory + QLocalServer）
   diagnostics.py          诊断信息收集与 zip 导出（路径脱敏）
   whats_new.py            「更新后显示更新日志」状态与 CHANGELOG 提取
-  i18n.py                 界面英文翻译（492 条 + 42 动态模板）、控件 walker、系统语言探测
+  i18n.py                 界面英文翻译（510 条 + 42 动态模板）、控件 walker、系统语言探测
   update.py               检查更新 / 下载校验 / 完整包与增量补丁安装
   update_patch.py         增量补丁清单解析校验、解压树校验、删除列表
   engine/
     asr.py                流式识别（端点 0.7s 可调）
+    live_captions.py      Windows 11 实时字幕（Live Captions）UIA 读取 + 滚动全文稳定断句
     audio.py              采集（loopback / 麦克风 / wav / 窗口声音）
     window_audio.py       按窗口/进程抓音频（proc-tap 进程回环 + pycaw 端点回退）
     segmenter.py          增量切分（局部一致性）
@@ -468,7 +482,9 @@ pyproject.toml            ruff 静态检查配置
 
 ## 已知限制
 - Opus-MT 更直译，专有名词/习语不如 NLLB；需要更高质量时切「高质量」引擎。
-- 流式 ASR 不输出标点，字幕按短语切分；默认开启「句末整句精修」，最终译文以整句重译为准，片段译文可能短暂不完整
+- 本地流式 ASR（sherpa-onnx）不输出标点/大小写，字幕按短语切分；默认开启「句末整句精修」，最终译文以整句重译为准，片段译文可能短暂不完整。中文/嘈杂环境准确率明显不如 Windows 实时字幕——Win11 建议保持默认「自动」。
+- **Windows 实时字幕**需要 Win11 22H2+、已启用实时字幕并下载对应语言；其语言必须与「源语言」一致（需在 Windows 实时字幕设置里改，程序不代改）。它按自己的设置收听（默认系统声音，可选麦克风），不遵循本页的窗口声音/音频文件/设备；该模式下输入电平、静音暂停、语音朗读、B站语音直译/语音译语音不生效。实时字幕窗口会被临时最小化，停止同传后恢复；若程序异常退出，可按 Win+Ctrl+L 或从开始菜单重新打开实时字幕。
+- Windows 实时字幕的中文识别效果取决于 Windows 语言包；没有对应语言包时请改用本地流式 ASR。实时字幕的滚动缓冲有长度上限，极长连续讲话的句首可能被裁掉；程序会丢弃裁头残片，不会翻译半句。
 - 关闭「句末整句精修」可降低 CPU 占用，但片段直译错误会保留。
 - OCR 对极小字号/艺术字仍有误差；自动模式下 Windows OCR 只用于纯英文区域（显式选择其他 OCR 语言时例外）。
 - 术语表是纯子串替换（无词边界），`AI` 也会命中 `OPENAI` 这类更长单词；需要整词精确替换时请把术语写全。
@@ -511,6 +527,7 @@ pyproject.toml            ruff 静态检查配置
 .venv\Scripts\python.exe -X utf8 -m unittest tests.test_window_audio tests.test_theme_palettes tests.test_i18n
 .venv\Scripts\python.exe -X utf8 -m unittest tests.test_splash tests.test_update   :: 启动画面 / 更新通道 / 更新日志
 .venv\Scripts\python.exe -X utf8 -m unittest tests.test_click_through            :: 覆盖原文纯渲染 / 鼠标穿透（本机 Windows 含真实点击）
+.venv\Scripts\python.exe -X utf8 -m unittest tests.test_live_captions tests.test_live_captions_pipeline   :: Windows 实时字幕断句 / 管线接入（默认不启动实时字幕）
 .venv\Scripts\ruff.exe check app tools tests                    :: 静态检查（ruff）
 .venv\Scripts\python.exe -X utf8 tools\release.py --help        :: 发布脚本
 .venv\Scripts\python.exe -X utf8 tools\build_installer.py        :: Inno Setup 安装包（先有 dist\SimulTranslate）

@@ -18,6 +18,8 @@ winocr>=0.0.14 ; sys_platform == "win32"
 proc-tap>=1.1.1 ; sys_platform == "win32"
 pycaw>=20240228 ; sys_platform == "win32"
 psutil>=5.9 ; sys_platform == "win32"
+# Windows 实时字幕（Win11，可选语音识别后端）：UI Automation 读取实时字幕文字
+uiautomation>=2.0.29 ; sys_platform == "win32"
 # 可选：仅 tools/make_demo_audio.py（SAPI 演示音频）需要
 pyttsx3>=2.90 ; sys_platform == "win32"
 

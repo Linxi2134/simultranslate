@@ -13,7 +13,7 @@ from pathlib import Path
 
 APP_NAME = "SimulTranslate"
 APP_NAME_CN = "同传小译"
-VERSION = "1.11.0"
+VERSION = "1.12.0"
 
 #: 允许的界面主题 id（真正调色板在 app.ui.theme；这里只做配置校验，避免导入 Qt）
 ALLOWED_THEMES = frozenset({
@@ -36,6 +36,9 @@ MT_MODES = ("fast", "quality", "bili", "bili-2b", "bili-9b", "bili-35b")
 
 #: 语音直译（S2TT）模式；local=本地 ASR+MT，s2tt-* = B站 Index-Echo
 SPEECH_ENGINES = ("local", "s2tt-2b", "s2tt-9b")
+
+#: 语音识别来源：auto=Windows 11 实时字幕可用时优先它；live_captions=强制 Windows 实时字幕；local=本地 sherpa-onnx
+ASR_ENGINES = ("auto", "live_captions", "local")
 
 #: 语音译语音（S2ST）模型；""=关闭
 S2ST_MODELS = ("", "2b", "9b")
@@ -113,6 +116,7 @@ class LiveSettings:
     tts: bool = False
     refine: bool = True  # 句末整句重译（更准，延迟略增）
     speech_engine: str = "local"  # local | s2tt-2b | s2tt-9b
+    asr_engine: str = "auto"       # auto | live_captions | local（auto: Win11 优先 Windows 实时字幕）
     s2st_model: str = ""          # "" | 2b | 9b（语音译语音）
     pause_on_silence: bool = True   # 静音自动暂停识别（省 CPU），有声音自动恢复
     punctuation: bool = True        # 为整句字幕补标点
@@ -262,6 +266,8 @@ class AppSettings:
             cfg.screen_mt_mode = data["mt_mode"]
         if cfg.live.speech_engine not in SPEECH_ENGINES:
             cfg.live.speech_engine = "local"
+        if str(getattr(cfg.live, "asr_engine", "auto") or "auto") not in ASR_ENGINES:
+            cfg.live.asr_engine = "auto"
         if cfg.live.s2st_model not in S2ST_MODELS:
             cfg.live.s2st_model = ""
         return cfg

@@ -14,6 +14,12 @@ from typing import Protocol
 import numpy as np
 
 from app.config import ASR_DIR, AUDIO_SAMPLE_RATE, TTS_DIR
+from app.engine.live_captions import (
+    LiveCaptionsError,
+    LiveCaptionsReader,
+    LiveCaptionsStream,
+    live_captions_available,
+)
 from app.models import LiveConfig
 
 try:  # 可选能力：补标点模块缺失/导入失败时原样返回（不阻塞同传）
@@ -66,6 +72,31 @@ NO_SOUND_WINDOW_HINT_STATUS = (
     "没有检测到声音：请确认所选窗口正在播放声音；"
     "若该软件输出到别的扬声器，可重新选择窗口，或改用「系统声音」并选择对应设备"
 )
+
+# ------------------------------------------------------------------ Windows 实时字幕（WLC）
+# asr_engine：auto（Win11 且可用时优先 WLC）| live_captions（强制 WLC）| local（本地流式 ASR）。
+# WLC 模式不采集音频、不加载本地 ASR/TTS：识别由 Windows 实时字幕完成，这里只读它的滚动文字。
+WLC_STABLE_S = 1.2  # 完整句保持不变多久才算 final（等 WLC 晚到的标点/大小写修订）
+WLC_IDLE_FLUSH_S = 2.4  # 无标点半句静置多久后强制 final
+WLC_POLL_S = 0.12  # 轮询实时字幕全文的间隔
+WLC_NO_TEXT_HINT_S = 8.0  # 启动后多久没读到任何新字幕文字就提示一次
+WLC_STATS_INTERVAL_S = 1.0  # 统计事件发送间隔（秒）
+WLC_MAX_READ_ERRORS = 8  # 连续读取失败多少次后放弃（偶发 UIA 元素重建不算）
+WLC_MODE_STATUS = "语音识别：Windows 实时字幕（语言需与源语言一致）"
+WLC_STARTED_STATUS = "同传已开始（Windows 实时字幕）"
+WLC_NO_TEXT_HINT_STATUS = (
+    "没有收到 Windows 实时字幕文字：请确认已在 Windows 实时字幕设置中选择与「源语言」一致的语言、"
+    "正在播放音频，且已启用实时字幕"
+)
+WLC_FILE_ERROR = "Windows 实时字幕不能识别音频文件；请改用本地流式 ASR"
+WLC_UNAVAILABLE_ERROR = (
+    "Windows 实时字幕不可用：需要 Windows 11 22H2 及以上并已安装 uiautomation 依赖；"
+    "可把「语音识别」改选「本地流式 ASR」"
+)
+WLC_FALLBACK_STATUS = "Windows 实时字幕不可用，回退本地流式 ASR：{reason}"
+WLC_TTS_IGNORED_STATUS = "Windows 实时字幕模式不采集音频，语音朗读不生效"
+WLC_S2TT_IGNORED_STATUS = "Windows 实时字幕模式不采集音频，B站语音直译不生效"
+WLC_S2ST_IGNORED_STATUS = "Windows 实时字幕模式不采集音频，语音译语音不生效"
 
 
 def _rms_amplitude(block) -> float:
@@ -294,6 +325,13 @@ class LivePipeline:
     SILENCE_REPAUSE_HOLD_S = SILENCE_REPAUSE_HOLD_S
     SILENCE_PAUSE_S = SILENCE_PAUSE_S
     NO_SOUND_HINT_S = NO_SOUND_HINT_S
+    # Windows 实时字幕（WLC）可调参数：测试/调参可用 setattr 覆盖实例或类属性
+    WLC_STABLE_S = WLC_STABLE_S
+    WLC_IDLE_FLUSH_S = WLC_IDLE_FLUSH_S
+    WLC_POLL_S = WLC_POLL_S
+    WLC_NO_TEXT_HINT_S = WLC_NO_TEXT_HINT_S
+    WLC_STATS_INTERVAL_S = WLC_STATS_INTERVAL_S
+    WLC_MAX_READ_ERRORS = WLC_MAX_READ_ERRORS
 
     def __init__(
         self,
@@ -304,6 +342,7 @@ class LivePipeline:
         speaker=None,
         segmenter=None,
         source=None,
+        captions=None,
     ) -> None:
         self.cfg = cfg
         self.events = events
@@ -312,6 +351,11 @@ class LivePipeline:
         self._speaker = speaker
         self._segmenter = segmenter
         self._source = source
+        # WLC reader 可注入（测试替身）；start()/read_text() 由识别线程调用，stop() 线程安全
+        self._captions_reader = captions
+        self._asr_mode = "local"  # local | live_captions：_setup() 按 cfg.asr_engine 解析
+        self._captions_mode_active = False  # 本轮是否已进入 WLC 模式（stop 时据此恢复窗口）
+        self._captions_can_fallback = False  # 仅 auto 选中的 WLC 在启动失败时回退本地
         self._stop = threading.Event()
         self._audio_q: queue.Queue[np.ndarray | None] = queue.Queue(maxsize=200)
         self._mt_q: queue.Queue[tuple] = queue.Queue()
@@ -368,14 +412,21 @@ class LivePipeline:
         # 上一次 stop() 留在队列里的哨兵/残余任务不能带到新一轮（否则 MT 线程一启动就退出）
         self._drain(self._mt_q)
         self._drain(self._echo_q)
-        self._threads = [
-            threading.Thread(target=self._capture_loop, name="live-capture", daemon=True),
-            threading.Thread(target=self._run_loop, name="live-asr", daemon=True),
-            threading.Thread(target=self._mt_loop, name="live-mt", daemon=True),
-            threading.Thread(target=self._echo_loop, name="live-echo", daemon=True),
-        ]
-        self._run_thread = self._threads[1]  # live-asr：_mt_loop 用它判断收尾是否结束
-        for t in self._threads:
+        threads: list[threading.Thread] = []
+        if self._asr_mode != "live_captions":
+            # 本地模式才需要采集线程；WLC 模式只读实时字幕文字，不创建音源/采集线程
+            threads.append(
+                threading.Thread(target=self._capture_loop, name="live-capture", daemon=True)
+            )
+        run_thread = threading.Thread(target=self._run_loop, name="live-asr", daemon=True)
+        threads.append(run_thread)
+        threads.append(threading.Thread(target=self._mt_loop, name="live-mt", daemon=True))
+        threads.append(threading.Thread(target=self._echo_loop, name="live-echo", daemon=True))
+        self._threads = threads
+        self._run_thread = run_thread  # live-asr：_mt_loop 用它判断收尾是否结束
+        # 注意用快照启动：auto 回退本地时识别线程会往 self._threads 追加采集线程并自行启动它，
+        # 若这里直接遍历同一个列表，可能把已被回退分支启动的采集线程再 start 一次。
+        for t in list(threads):
             t.start()
 
     def stop(self, timeout: float = 3.0) -> None:
@@ -403,6 +454,12 @@ class LivePipeline:
         for t in self._threads:
             t.join(timeout=timeout)
         self._threads = []
+        # 线程已退出再恢复实时字幕窗口（reader.stop 只用 Win32 ctypes，不碰 UIA，可在本线程调）
+        if self._captions_mode_active and self._captions_reader is not None:
+            try:
+                self._captions_reader.stop(restore=True)
+            except Exception:  # noqa: BLE001 - 恢复窗口失败不能影响停止流程
+                pass
         if self._speaker is not None:
             try:
                 self._speaker.stop()
@@ -451,6 +508,9 @@ class LivePipeline:
         """按 cfg.punctuation 给“最终整句”补标点；模块缺失/异常时原样返回。"""
         if not text or not getattr(self.cfg, "punctuation", True):
             return text
+        if getattr(self, "_asr_mode", "local") == "live_captions":
+            # Windows 实时字幕本来就带标点/大小写，再补标点可能改坏原句
+            return text
         try:
             out = restore_punctuation(text, getattr(self.cfg, "src_lang", "auto"))
         except Exception:  # noqa: BLE001 - 可选能力，失败不能影响字幕
@@ -483,20 +543,49 @@ class LivePipeline:
             return NO_SOUND_WINDOW_HINT_STATUS
         return NO_SOUND_HINT_STATUS
 
+    # ------------------------------------------------------------------ 识别后端选择
+    def _asr_engine_kind(self) -> str:
+        """配置的 asr_engine 规整值：auto | live_captions | local（未知值按 auto）。"""
+        raw = str(getattr(self.cfg, "asr_engine", "auto") or "auto").strip().lower()
+        return raw if raw in ("auto", "live_captions", "local") else "auto"
+
+    def _resolve_asr_mode(self) -> str:
+        """本次运行用哪种识别后端：``"live_captions"`` 或 ``"local"``。
+
+        - ``local``：始终本地流式 ASR；
+        - ``live_captions``：强制 Windows 实时字幕（文件音源/系统不可用在 _setup 报错）；
+        - ``auto``：仅当没有显式注入本地 ASR（``self._asr is None``）、音源不是文件且系统可用时
+          才用 Windows 实时字幕；否则走原来的本地路径。
+        """
+        kind = self._asr_engine_kind()
+        if kind == "local":
+            return "local"
+        if kind == "live_captions":
+            return "live_captions"
+        if self._asr is not None:
+            return "local"  # 测试/调用方显式给了 ASR：按本地识别处理
+        if getattr(self.cfg, "source", "") == "file":
+            return "local"
+        if live_captions_available():
+            return "live_captions"
+        return "local"
+
     # ------------------------------------------------------------------ 初始化
     def _setup(self) -> None:
         e = self.events
         from app.engine import model_cache
 
+        mode = self._resolve_asr_mode()
+        self._asr_mode = mode
+        self._captions_mode_active = False
+        self._captions_can_fallback = False
+        if mode == "live_captions":
+            self._validate_live_captions()
+            self._captions_mode_active = True
+            # 只有 auto 选中的 WLC 才允许运行期回退本地；显式 live_captions 失败直接报错
+            self._captions_can_fallback = self._asr_engine_kind() == "auto"
         if self._translator is None:
             self._translator = model_cache.get_translator(self.cfg.mt_mode)
-        if self._asr is None:
-            self._asr = model_cache.get_asr(self.cfg.num_threads)
-        if self._segmenter is None:
-            from app.engine.segmenter import LiveSegmenter
-
-            self._segmenter = LiveSegmenter()
-
         e.status("正在加载翻译/识别模型…")
         if not getattr(self._translator, "is_ready", False):
             try:
@@ -507,6 +596,53 @@ class LivePipeline:
         eng = getattr(self._translator, "engine_name", "")
         if eng:
             e.status(f"翻译引擎：{eng}")
+        if self._captions_mode_active:
+            # WLC 模式：不加载本地 ASR / TTS，不建 Echo 客户端，不创建也不启动音源
+            self._announce_live_captions()
+            return
+        self._start_local_backend()
+
+    def _validate_live_captions(self) -> None:
+        """WLC 启动前校验：文件音源 / 显式选择但系统不可用 → 报错并中止（不加载模型）。"""
+        e = self.events
+        if getattr(self.cfg, "source", "") == "file":
+            e.error(WLC_FILE_ERROR)
+            raise LiveCaptionsError(WLC_FILE_ERROR)
+        if (
+            self._asr_engine_kind() == "live_captions"
+            and self._captions_reader is None
+            and not live_captions_available()
+        ):
+            e.error(WLC_UNAVAILABLE_ERROR)
+            raise LiveCaptionsError(WLC_UNAVAILABLE_ERROR)
+
+    def _announce_live_captions(self) -> None:
+        """WLC 模式的启动状态（说明被忽略的在线语音能力；保留『同传已开始』前缀）。"""
+        e = self.events
+        e.status(WLC_MODE_STATUS)
+        if getattr(self.cfg, "speech_engine", "local") != "local":
+            e.status(WLC_S2TT_IGNORED_STATUS)
+        if getattr(self.cfg, "s2st_model", ""):
+            e.status(WLC_S2ST_IGNORED_STATUS)
+        if getattr(self.cfg, "tts", False):
+            e.status(WLC_TTS_IGNORED_STATUS)
+        e.status(WLC_STARTED_STATUS)
+
+    def _start_local_backend(self) -> None:
+        """加载本地流式 ASR + 可选语音能力 + 音源并启动采集。
+
+        本地模式在 ``_setup`` 里调用；auto 模式下 Windows 实时字幕启动失败时，也在识别线程里
+        复用这里切回本地流式 ASR。
+        """
+        e = self.events
+        from app.engine import model_cache
+
+        if self._asr is None:
+            self._asr = model_cache.get_asr(self.cfg.num_threads)
+        if self._segmenter is None:
+            from app.engine.segmenter import LiveSegmenter
+
+            self._segmenter = LiveSegmenter()
         if not getattr(self._asr, "is_ready", False):
             try:
                 self._asr.load()
@@ -657,7 +793,10 @@ class LivePipeline:
         True，界面停在"同传中"却没有字幕。
         """
         try:
-            self._run_loop_body()
+            if getattr(self, "_asr_mode", "local") == "live_captions":
+                self._run_live_captions_body()
+            else:
+                self._run_loop_body()
         except Exception as exc:  # noqa: BLE001 - 线程内异常不能静默吞掉
             if not self._stop.is_set():
                 self.events.error(f"识别失败：{exc}")
@@ -822,6 +961,156 @@ class LivePipeline:
             if now - last_stats >= 1.0:
                 last_stats = now
                 self.events.stats(self.stats())
+
+    # ------------------------------------------------------------------ Windows 实时字幕主循环
+    def _handle_wlc_events(self, events, seg_id: int) -> tuple[int, bool]:
+        """处理一批 LiveCaptionsStream 事件：final→清 partial、提交、换段；partial→发给当前段。
+
+        返回 ``(新的 seg_id, 本批是否有 final)``；有 final 时调用 ``_finish_utterance()``
+        （WLC 模式没有音频，语音直译/语音译语音在那里自然跳过）。
+        """
+        got_final = False
+        for kind, text in events or ():
+            if kind == "final":
+                text = str(text or "").strip()
+                if not text:
+                    continue
+                self.events.partial(seg_id, "")
+                self._submit(seg_id, text)
+                seg_id += 1
+                got_final = True
+            elif kind == "partial":
+                self.events.partial(seg_id, str(text or ""))
+        if got_final:
+            self._finish_utterance()
+        return seg_id, got_final
+
+    def _stop_local_source_quietly(self) -> None:
+        """回退本地后兜底停音源（stop() 可能早于音源创建，幂等）。"""
+        src = self._source
+        if src is not None:
+            try:
+                src.stop()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _run_live_captions_body(self) -> None:
+        """Windows 实时字幕识别主循环（在 live-asr 线程里运行）。
+
+        reader.start()/read_text() 必须同线程（UIA 线程要求），所以启动放在这里而不是 _setup。
+        auto 模式启动失败（LiveCaptionsError）时回退本地流式 ASR；显式 live_captions 直接报错。
+        """
+        if self._stop.is_set():
+            return  # 线程还没轮到运行就已被 stop()：不要白启动一次实时字幕
+        reader = self._captions_reader
+        if reader is None:
+            reader = LiveCaptionsReader()
+            self._captions_reader = reader
+        try:
+            try:
+                baseline = reader.start()
+            except LiveCaptionsError as exc:
+                if not (self._captions_can_fallback and not self._stop.is_set()):
+                    raise
+                self.events.status(WLC_FALLBACK_STATUS.format(reason=exc))
+                # 先释放 WLC reader（恢复窗口；此时尚未进入读取循环，不会丢字幕）
+                try:
+                    reader.stop(restore=True)
+                except Exception:  # noqa: BLE001
+                    pass
+                self._asr_mode = "local"
+                self._captions_mode_active = False
+                self._start_local_backend()
+                if self._stop.is_set():
+                    self._stop_local_source_quietly()
+                    return
+                # 回退后要像本地模式一样有采集线程（start() 当时按 WLC 没建）
+                capture = threading.Thread(
+                    target=self._capture_loop, name="live-capture", daemon=True
+                )
+                self._threads.append(capture)
+                capture.start()
+                try:
+                    self._run_loop_body()
+                finally:
+                    if self._stop.is_set():
+                        self._stop_local_source_quietly()
+                return
+            if self._stop.is_set():
+                return
+            self._read_live_captions_loop(reader, baseline if isinstance(baseline, str) else "")
+        finally:
+            # reader.stop 只用 Win32 ctypes（不访问 UIA），可在识别线程收尾；
+            # stop() 里 join 之后也会再调一次（幂等），保证窗口恢复。
+            try:
+                reader.stop(restore=True)
+            except Exception:  # noqa: BLE001 - 恢复窗口失败不能掩盖识别异常
+                pass
+
+    def _read_live_captions_loop(self, reader, baseline: str) -> None:
+        """轮询实时字幕滚动全文 → LiveCaptionsStream 断句 → partial/final → 提交/翻译。"""
+        stream = LiveCaptionsStream(
+            stable_s=float(getattr(self, "WLC_STABLE_S", WLC_STABLE_S)),
+            idle_flush_s=float(getattr(self, "WLC_IDLE_FLUSH_S", WLC_IDLE_FLUSH_S)),
+        )
+        stream.reset(baseline)
+        base_norm = " ".join(baseline.split())
+        seg_id = 1
+        self._utt_items = []
+        last_full = ""
+        saw_text = False
+        hint_done = False
+        poll_s = max(0.005, float(getattr(self, "WLC_POLL_S", WLC_POLL_S)))
+        hint_s = float(getattr(self, "WLC_NO_TEXT_HINT_S", WLC_NO_TEXT_HINT_S))
+        stats_interval = max(
+            0.05, float(getattr(self, "WLC_STATS_INTERVAL_S", WLC_STATS_INTERVAL_S))
+        )
+        max_read_errors = max(1, int(getattr(self, "WLC_MAX_READ_ERRORS", WLC_MAX_READ_ERRORS)))
+        started_at = time.monotonic()
+        last_stats = started_at
+        read_errors = 0
+        # WLC 模式没有音频电平可算：启动时发一次 0，避免界面残留上一轮的电平条
+        self._emit_level(0.0)
+        try:
+            while not self._stop.is_set():
+                now = time.monotonic()
+                try:
+                    full = reader.read_text()
+                    read_errors = 0
+                except Exception as exc:  # noqa: BLE001 - 注入的 reader 可能抛；连续失败才放弃
+                    read_errors += 1
+                    if read_errors >= max_read_errors:
+                        raise LiveCaptionsError(f"读取 Windows 实时字幕失败：{exc}") from exc
+                    self._stop.wait(poll_s)
+                    continue
+                if not isinstance(full, str):
+                    full = ""
+                # 基线旧字幕不算"收到新文字"：旧字幕一直挂着但没新内容时仍要提示
+                if full.strip() and " ".join(full.split()) != base_norm:
+                    saw_text = True
+                if not hint_done and not saw_text and now - started_at >= hint_s:
+                    hint_done = True
+                    self.events.status(WLC_NO_TEXT_HINT_STATUS)
+                last_full = full
+                events = stream.update(full, now)
+                if events:
+                    seg_id, _ = self._handle_wlc_events(events, seg_id)
+                if now - last_stats >= stats_interval:
+                    last_stats = now
+                    self.events.stats(self.stats())
+                self._stop.wait(poll_s)
+            # 显式停止：把稳定窗口未满/空闲未收尾的最后一句强制收尾，尽量不丢尾句
+            try:
+                tail = stream.update(
+                    last_full,
+                    time.monotonic() + max(stream.stable_s, stream.idle_flush_s) + 0.1,
+                )
+                if tail:
+                    self._handle_wlc_events(tail, seg_id)
+            except Exception:  # noqa: BLE001 - 收尾失败不能拖垮停止流程
+                pass
+        finally:
+            self._level_to_zero()
 
     def _submit(self, seg_id: int, text: str) -> None:
         text = text.strip()
@@ -1048,7 +1337,13 @@ class LivePipeline:
                 continue
             self._stats.latencies.append(latency)
             self.events.translated(seg_id, text, dst, latency)
-            if self._speaker is not None and dst and not getattr(self.cfg, "s2st_model", ""):
+            if (
+                self._speaker is not None
+                and dst
+                and not getattr(self.cfg, "s2st_model", "")
+                and getattr(self, "_asr_mode", "local") != "live_captions"
+            ):
+                # WLC 模式忽略朗读（cfg.tts 不生效）：即便注入了 speaker 也不播报
                 try:
                     self._speaker.say(dst, self.cfg.tgt_lang)
                 except Exception:  # noqa: BLE001

@@ -830,9 +830,9 @@ QComboBox:focus, QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus {{
     padding-bottom: 3px;
 }}
 QComboBox:disabled, QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled {{
-    background: {t.elevated};
-    border: 1px solid {t.border};
-    color: {t.faint};
+    background: {rgba(t.text, 0.04)};
+    border: 1px solid {rgba(t.text, 0.08)};
+    color: {rgba(t.text, 0.38)};
 }}
 QComboBox QAbstractItemView {{ border: 1px solid {t.border}; }}
 QSpinBox::up-button:hover, QDoubleSpinBox::up-button:hover,
@@ -842,6 +842,8 @@ QSpinBox::down-button:hover, QDoubleSpinBox::down-button:hover {{
 QCheckBox::indicator {{ border: 2px solid {t.border}; background: {t.elevated}; }}
 QCheckBox::indicator:hover {{ border-color: {t.primary}; }}
 QCheckBox::indicator:checked {{ background: {t.primary}; border-color: {t.primary}; }}
+QCheckBox:disabled {{ color: {rgba(t.text, 0.38)}; }}
+QCheckBox::indicator:disabled {{ border-color: {rgba(t.text, 0.18)}; background: {rgba(t.text, 0.04)}; }}
 QSlider::groove:horizontal {{ background: {t.border}; }}
 
 /* ---------- 表格 / 列表 ---------- */

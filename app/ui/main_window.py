@@ -810,7 +810,7 @@ class MainWindow(QMainWindow):
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Window)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setMinimumSize(1020, 700)
-        self.resize(1180, 820)
+        self.resize(1180, 900)
 
         self.subtitle = SubtitleWindow()
         self.panel = ScreenPanel()
@@ -1345,7 +1345,7 @@ class MainWindow(QMainWindow):
     def _build_live_page(self) -> QWidget:
         page, lay = self._page_shell(
             "同声传译",
-            "系统声音或麦克风 → 流式识别 → 本地翻译 → 双语字幕；纯 CPU 推理，数据不出本机。",
+            "Windows 实时字幕 / 本地流式 ASR → 翻译 → 双语字幕；识别与翻译默认全在本机。",
             "LIVE CAPTION",
         )
 
@@ -1443,7 +1443,26 @@ class MainWindow(QMainWindow):
         self.cb_tgt_lang = _ComboBox(src_card)
         grid.addWidget(self.cb_tgt_lang, 3, 1, 1, 3)
 
-        grid.addWidget(_form_label("翻译引擎", src_card), 4, 0)
+        grid.addWidget(_form_label("语音识别", src_card), 4, 0)
+        self.cb_asr = _ComboBox(src_card)
+        self.cb_asr.addItem("自动（优先 Windows 实时字幕）", "auto")
+        self.cb_asr.addItem("Windows 实时字幕（推荐，Win11）", "live_captions")
+        self.cb_asr.addItem("本地流式 ASR（sherpa-onnx）", "local")
+        self.cb_asr.setToolTip(
+            "Windows 实时字幕是 Win11 自带的语音识别：准确率高、带标点和大小写，"
+            "需先在 Windows 里启用「实时字幕」并把语言设为与上方「源语言」一致。"
+            "它按实时字幕自己的设置收听（默认系统声音，可在实时字幕设置里勾选麦克风），"
+            "本页「音源 / 设备」、输入电平与语音朗读不生效。选「本地流式 ASR」则仍用 sherpa-onnx 与所选音源。"
+        )
+        self.cb_asr.currentIndexChanged.connect(self._on_asr_engine_changed)
+        grid.addWidget(self.cb_asr, 4, 1, 1, 3)
+        self.lbl_asr_note = QLabel("", src_card)
+        self.lbl_asr_note.setObjectName("Hint")
+        self.lbl_asr_note.setWordWrap(True)
+        self.lbl_asr_note.setVisible(False)
+        grid.addWidget(self.lbl_asr_note, 5, 0, 1, 4)
+
+        grid.addWidget(_form_label("翻译引擎", src_card), 6, 0)
         self.cb_live_mt = _ComboBox(src_card)
         self.cb_live_mt.addItem("高质量：NLLB-600M（本地推荐，约 0.3s/句）", "quality")
         self.cb_live_mt.addItem(
@@ -1456,7 +1475,7 @@ class MainWindow(QMainWindow):
             "在线·预览：B站 Index-Translate-35B-A3B（较慢，质量最高）", "bili-35b"
         )
         self.cb_live_mt.addItem("快速：Opus-MT（本地，省 CPU，片段译文较粗）", "fast")
-        grid.addWidget(self.cb_live_mt, 4, 1, 1, 3)
+        grid.addWidget(self.cb_live_mt, 6, 1, 1, 3)
 
         self.cb_tts = QCheckBox("语音朗读译文（TTS）", src_card)
         self.cb_tts.setToolTip("译文转成语音播放（MeloTTS，本地）")
@@ -1469,9 +1488,9 @@ class MainWindow(QMainWindow):
         check_row.addWidget(self.cb_tts)
         check_row.addWidget(self.cb_refine)
         check_row.addStretch(1)
-        grid.addLayout(check_row, 5, 0, 1, 4)
+        grid.addLayout(check_row, 7, 0, 1, 4)
 
-        grid.addWidget(_form_label("语音译文字", src_card), 6, 0)
+        grid.addWidget(_form_label("语音译文字", src_card), 8, 0)
         self.cb_speech = _ComboBox(src_card)
         self.cb_speech.addItem("本地流式：ASR + 本地翻译（默认，全离线）", "local")
         self.cb_speech.addItem("B站 S2TT-2B：语音直译字幕（在线，快）", "s2tt-2b")
@@ -1481,9 +1500,9 @@ class MainWindow(QMainWindow):
             "片段仍由本地 ASR/MT 实时显示。公开接口目前主要支持中文语音→英/日/西/韩等，"
             "英文→中文会自动回退本地整句精修。"
         )
-        grid.addWidget(self.cb_speech, 6, 1, 1, 3)
+        grid.addWidget(self.cb_speech, 8, 1, 1, 3)
 
-        grid.addWidget(_form_label("语音译语音", src_card), 7, 0)
+        grid.addWidget(_form_label("语音译语音", src_card), 9, 0)
         self.cb_s2st = _ComboBox(src_card)
         self.cb_s2st.addItem("关闭（字幕模式）", "")
         self.cb_s2st.addItem("B站 S2ST-2B：语音译语音（在线，实验）", "2b")
@@ -1492,7 +1511,7 @@ class MainWindow(QMainWindow):
             "句末上传整句音频，播放保留音色的目标语语音；公开接口目前主要支持中文语音"
             "→英/日/西/韩，其他方向会跳过。播放期间会暂停采集以避免回环。"
         )
-        grid.addWidget(self.cb_s2st, 7, 1, 1, 3)
+        grid.addWidget(self.cb_s2st, 9, 1, 1, 3)
         src_lay.addLayout(grid)
         src_lay.addStretch(1)
         top.addWidget(src_card, 3)
@@ -3264,6 +3283,7 @@ class MainWindow(QMainWindow):
         self.cb_tts.setChecked(bool(s.live.tts))
         self.cb_refine.setChecked(bool(getattr(s.live, "refine", True)))
         self._select_data(self.cb_speech, getattr(s.live, "speech_engine", "local"))
+        self._select_data(self.cb_asr, getattr(s.live, "asr_engine", "auto") or "auto")
         self._select_data(self.cb_s2st, getattr(s.live, "s2st_model", ""))
         if hasattr(self, "cb_live_punct"):
             self.cb_live_punct.setChecked(bool(getattr(s.live, "punctuation", True)))
@@ -3403,6 +3423,7 @@ class MainWindow(QMainWindow):
         self._update_metrics()
         self._update_nav_hint()
         self._update_hotkey_status()
+        self._apply_asr_engine_ui()
         self._apply_language_now()
 
     #: 兼容主程序可能使用的名字
@@ -3719,6 +3740,7 @@ class MainWindow(QMainWindow):
             refine=self.cb_refine.isChecked(),
             mt_mode=self.cb_live_mt.currentData() or self.settings.live_mt_mode,
             speech_engine=self.cb_speech.currentData() or "local",
+            asr_engine=self.cb_asr.currentData() or "auto",
             s2st_model=self.cb_s2st.currentData() or "",
             pause_on_silence=bool(getattr(self, "cb_live_silence", None) is None or self.cb_live_silence.isChecked()),
             punctuation=bool(getattr(self, "cb_live_punct", None) is None or self.cb_live_punct.isChecked()),
@@ -3811,11 +3833,13 @@ class MainWindow(QMainWindow):
         if bool(getattr(self.live, "is_running", False)):
             return
         cfg = self.current_live_config()
-        if cfg.source == "file" and not cfg.file_path:
+        # Windows 实时字幕模式由系统实时字幕接管音频：不校验本页音源/窗口/文件
+        uses_wlc = self._asr_wlc_planned()
+        if not uses_wlc and cfg.source == "file" and not cfg.file_path:
             self.live_status.setText(self._tr_dynamic("请先选择音频文件"))
             self.log("未选择音频文件")
             return
-        if cfg.source == "window" and not (cfg.audio_window_hwnd and cfg.audio_window_pid):
+        if not uses_wlc and cfg.source == "window" and not (cfg.audio_window_hwnd and cfg.audio_window_pid):
             self.live_status.setText(self._tr_dynamic("请先选择要抓取声音的窗口"))
             self.log("未选择窗口声音来源")
             return
@@ -3840,7 +3864,10 @@ class MainWindow(QMainWindow):
         self._set_dot_color(self._live_dot, theme.SUCCESS if running else theme.MUTED)
         # 音源/设备/引擎在运行中改不了；语言与精修可以即时生效
         self.cb_live_mt.setEnabled(not running)
-        self.cb_tts.setEnabled(not running and not self.cb_s2st.currentData())
+        self.cb_asr.setEnabled(not running)
+        self.cb_tts.setEnabled(
+            not running and not self.cb_s2st.currentData() and not self._asr_wlc_planned()
+        )
         self.cb_refine.setEnabled(True)
         self.cb_source.setEnabled(not running)
         self.cb_device.setEnabled(
@@ -3851,8 +3878,8 @@ class MainWindow(QMainWindow):
             self.btn_audio_window_refresh.setEnabled(not running)
         self.btn_file.setEnabled(not running)
         self.btn_refresh_dev.setEnabled(not running)
-        self.cb_speech.setEnabled(not running)
-        self.cb_s2st.setEnabled(not running)
+        self.cb_speech.setEnabled(not running and not self._asr_wlc_planned())
+        self.cb_s2st.setEnabled(not running and not self._asr_wlc_planned())
         if running:
             self._live_started_at = time.monotonic()
             self.live_status.setText(self._tr_dynamic("运行中"))
@@ -4465,10 +4492,82 @@ class MainWindow(QMainWindow):
             cb.setChecked(False)
             cb.blockSignals(False)
 
+    def _asr_wlc_planned(self) -> bool:
+        """按当前下拉与系统能力判断这一轮是否会走 Windows 实时字幕。"""
+        combo = getattr(self, "cb_asr", None)
+        if combo is None:
+            return False
+        choice = combo.currentData() or "auto"
+        if choice == "local":
+            return False
+        src = self.cb_source.currentData() if hasattr(self, "cb_source") else ""
+        if choice == "auto" and src == "file":
+            return False
+        try:
+            from app.engine.live_captions import live_captions_available
+
+            return bool(live_captions_available())
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _update_asr_note(self) -> None:
+        """语音识别下拉下方的提示：实时字幕需在 Windows 里先设好语言；文件/不支持时说明回退。"""
+        lbl = getattr(self, "lbl_asr_note", None)
+        if lbl is None:
+            return
+        combo = getattr(self, "cb_asr", None)
+        choice = (combo.currentData() if combo is not None else "auto") or "auto"
+        src = self.cb_source.currentData() if hasattr(self, "cb_source") else ""
+        if choice == "local":
+            lbl.setVisible(False)
+            lbl.setText("")
+            return
+        try:
+            from app.engine.live_captions import live_captions_available
+
+            avail = bool(live_captions_available())
+        except Exception:  # noqa: BLE001
+            avail = False
+        if src == "file":
+            if choice == "live_captions":
+                text = "Windows 实时字幕不能识别音频文件；请改选「本地流式 ASR」。"
+            else:
+                text = "音频文件使用本地流式 ASR（Windows 实时字幕只收听系统声音 / 麦克风）。"
+        elif not avail:
+            if choice == "live_captions":
+                text = "Windows 实时字幕不可用（需要 Windows 11 22H2 及以上）；请改选「本地流式 ASR」。"
+            else:
+                text = "Windows 实时字幕不可用（需要 Windows 11 22H2 及以上）；自动模式将使用本地流式 ASR。"
+        else:
+            text = (
+                "先在实时字幕设置里选与「源语言」一致的语言（Win+Ctrl+L）；音频由实时字幕决定（默认系统声音），"
+                "本页音源 / 设备、电平与朗读不生效。"
+            )
+        lbl.setText(self._tr_dynamic(text))
+        lbl.setToolTip(self.cb_asr.toolTip() if hasattr(self, "cb_asr") else "")
+        lbl.setVisible(True)
+
+    def _apply_asr_engine_ui(self) -> None:
+        """ASR 引擎切换后联动提示与相关控件的可用状态（实时字幕下 TTS/S2TT/S2ST 不生效）。"""
+        self._update_asr_note()
+        wlc = self._asr_wlc_planned()
+        running = bool(getattr(self, "_live_running", False))
+        if hasattr(self, "cb_tts"):
+            self.cb_tts.setEnabled(not running and not self.cb_s2st.currentData() and not wlc)
+        if hasattr(self, "cb_speech"):
+            self.cb_speech.setEnabled(not running and not wlc)
+        if hasattr(self, "cb_s2st"):
+            self.cb_s2st.setEnabled(not running and not wlc)
+
+    def _on_asr_engine_changed(self, *_args) -> None:
+        if getattr(self, "_applying_settings", False):
+            return
+        self._apply_asr_engine_ui()
+
     def _on_s2st_changed(self, *_args) -> None:
         """选了 S2ST 就停用本地 TTS，避免两路语音同时播放。"""
         s2st = bool(self.cb_s2st.currentData())
-        self.cb_tts.setEnabled(not s2st)
+        self.cb_tts.setEnabled(not s2st and not self._asr_wlc_planned())
         if s2st:
             self.cb_tts.setChecked(False)
         self.cb_tts.setToolTip(
@@ -4868,6 +4967,7 @@ class MainWindow(QMainWindow):
         s.live.tts = self.cb_tts.isChecked()
         s.live.refine = self.cb_refine.isChecked()
         s.live.speech_engine = self.cb_speech.currentData() or "local"
+        s.live.asr_engine = self.cb_asr.currentData() or "auto"
         s.live.s2st_model = self.cb_s2st.currentData() or ""
         s.live.punctuation = bool(getattr(self, "cb_live_punct", None) is None or self.cb_live_punct.isChecked())
         s.live.pause_on_silence = bool(
@@ -5159,6 +5259,8 @@ class MainWindow(QMainWindow):
         if is_window and hasattr(self, "cb_audio_window"):
             self._refresh_audio_windows()
         self._fill_devices()
+        if hasattr(self, "cb_asr"):
+            self._apply_asr_engine_ui()
 
     # ------------------------------------------------------ 窗口声音（按窗口抓取音频）
     def _selected_audio_window(self) -> tuple[int, int, str]:

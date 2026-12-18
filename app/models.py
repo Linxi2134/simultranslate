@@ -96,6 +96,7 @@ class LiveConfig:
     num_threads: int = 2
     mt_mode: str = "quality"  # quality | fast | bili(-2b/-9b/-35b)
     speech_engine: str = "local"  # local | s2tt-2b | s2tt-9b
+    asr_engine: str = "auto"  # auto | live_captions | local（auto: Win11 优先 Windows 实时字幕）
     s2st_model: str = ""          # "" | 2b | 9b
     pause_on_silence: bool = True  # 长时间静音时暂停识别（省 CPU），有声音自动恢复
     punctuation: bool = True       # 为流式识别的整句补标点（流式 ASR 本身不输出标点）

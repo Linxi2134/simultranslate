@@ -4,6 +4,28 @@
 每次推送递增版本号（修复 → 修订号，新功能 → 次版本号，不兼容变更 → 主版本号）；
 版本号以 `app/config.py` 中的 `VERSION` 为准，发布时与 Git 标签 `vX.Y.Z` 保持一致。
 
+## [1.12.0] - 2026-12-19
+
+### 语音识别大改：默认用 Windows 11 实时字幕（参考 LiveCaptions-Translator）
+
+用户反馈本地 sherpa-onnx 流式 ASR「几乎不可用」。本轮参考 [SakiRinn/LiveCaptions-Translator](https://github.com/SakiRinn/LiveCaptions-Translator) 的做法：不再只靠那个弱流式模型，而是让 Win11 自带的 **Windows 实时字幕（Live Captions）** 做语音识别，本项目读它的文字再交给自己的翻译引擎。
+
+- **新模块 `app/engine/live_captions.py`**：
+  - `LiveCaptionsReader`：查找（或启动）`LiveCaptions.exe` → UI Automation 读 `LiveCaptionsDesktopWindow` 里的 `CaptionsTextBlock`；启动后用 `SW_MINIMIZE + WS_EX_TOOLWINDOW` 隐藏实时字幕窗口（字幕仍继续更新，LiveCaptions-Translator 同款做法）；停止恢复窗口（原来就是最小化/隐藏的保持原状）；不杀进程、不额外联网。工作线程内 `InitializeUIAutomationInCurrentThread()`；`stop()` 仅 ctypes，可从其它线程调用。`live_captions_available()` 检查 Win11 22H2+、`LiveCaptions.exe`、`uiautomation` 依赖。
+  - `LiveCaptionsStream`（纯 Python、可注入时间）：把滚动全文快照切成 `partial` / 稳定完整句。处理：~500–700 字滚动缓冲裁头（开头残片按后缀丢弃，不翻半句）；**1.2 s 稳定窗口**再发 final（WLC 会晚到改标点/大小写/断句——例如 `… laptop the system runs.` 1.3 s 后改成 `… laptop. The system runs …`，实测稳定窗口后只发正确两句）；无标点半句静置 2.4 s 或超 220 字强制 flush；flush 后 WLC 补标点/续写只发新增后缀，不重复翻前缀；`reset(baseline)` 按顺序消耗旧字幕但**不会**把之后新说的相同句子永久压掉；中英文标点/换行/引号。
+- **`LivePipeline` 接入**：
+  - `LiveConfig` / `LiveSettings` 新增 `asr_engine`：`auto`（默认）| `live_captions` | `local`。`auto`：Win11 实时字幕可用、音源不是音频文件且未注入本地 ASR 时用 WLC，否则走原本地路径；`live_captions` 强制 WLC；`local` 原样。
+  - WLC 模式**不建音频源、不加载本地 ASR、不起采集线程、不加载 TTS**；只起 `live-asr`（读实时字幕）+ `live-mt` + `live-echo` 线程。翻译仍走原 `_submit` / `_finish_utterance` / `_mt_loop`，`refine` / 翻译引擎 / 字幕 / 会话历史 / 导出均照常。
+  - 该模式下语音朗读、B站语音直译（S2TT）、语音译语音（S2ST）不生效（无音频/避免回环），启动时会给出状态并在界面把相关控件置灰。WLC 会自带标点，`_apply_punctuation` 在 WLC 模式跳过。
+  - **auto 运行期回退**：`reader.start()` 抛 `LiveCaptionsError` 时，状态提示「Windows 实时字幕不可用，回退本地流式 ASR：…」，就地加载本地 ASR/音源并继续（显式 `live_captions` 不静默回退，直接报错）。
+  - 8 s 没读到任何新字幕 → 一次性提示检查实时字幕语言/是否在播放/是否已启用；停止时把未完成 partial 强制 flush 成 final（显式停止时该尾句的翻译与本地模式一样尽力而为）。
+  - 真实端到端（本机）：`LivePipeline(asr_engine="live_captions", src_lang=en)` + 播放 `assets/demo_en.wav` → WLC 识别 4 句（含大小写/标点）→ NLLB 翻 4 句成功、0 错误；从说完到出译文约 2 s（含 1.2 s 稳定窗口），翻译 0.38–0.81 s。
+- **同传页 UI**：新增「语音识别」下拉：`自动（优先 Windows 实时字幕）` / `Windows 实时字幕（推荐，Win11）` / `本地流式 ASR（sherpa-onnx）`；下方两行动态提示（详情在 tooltip）：实时字幕语言需与「源语言」一致（Win+Ctrl+L 可打开）、音频由实时字幕自己决定（默认系统声音）、本页音源/设备/电平/朗读不生效；不可用、音频文件、自动回退各有说明。WLC 计划时 TTS / 语音译文字 / 语音译语音控件置灰（选回本地即恢复）；同时加强浅/深色主题下 `QComboBox`/`QCheckBox` 禁用态对比（文字 alpha 0.38 + 更淡底色/边框），此前禁用几乎看不出。页面副标题更新为「Windows 实时字幕 / 本地流式 ASR → 翻译 → 双语字幕」；默认窗口 `1180×820 → 1180×900` 以容纳新增行 + 两行提示并保持「最近字幕」4 条与卡片底边在首屏完整可见（README 截图已重生成）。WLC 模式下不再因「未选窗口/文件」阻止开始（音频由实时字幕接管）。
+- **依赖 / 打包**：新增 `uiautomation>=2.0.29`（Apache-2.0，Windows only；仅依赖 comtypes）；`SimulTranslate.spec` `collect_all('uiautomation')`；README / THIRD_PARTY_NOTICES / requirements.lock 同步。
+- **测试**：`tests/test_live_captions.py` 25 项（真实录制 109 个 WLC 快照回放 + 稳定/修订/裁头/idle flush/基线/重复/中文/超长/异常输入；真实 reader 往返默认 skip、`SIMUL_TEST_WLC=1` 本机通过）；`tests/test_live_captions_pipeline.py` 10 项（WLC 路径、线程数、不加载 ASR/TTS、不 `say`、stop flush、无文字提示、模式矩阵、auto 回退本地、显式失败不回退等）；与 `test_live_silence`/`test_window_audio` 合并 106 项 OK。CI 的 numpy-only `test` job 增加这两个模块。
+
+> 说明：首次用实时字幕需在 Windows 里启用（`Win+Ctrl+L`）并按提示下载语言；**实时字幕的识别语言要在 Windows 实时字幕设置里改成与「源语言」一致**（程序不代改 Windows 设置）。它按自己的音频设置收听（默认系统声音，可在实时字幕设置里勾麦克风），不遵循本页的窗口声音/音频文件/设备；要只抓某窗口或用音频文件请把「语音识别」切到「本地流式 ASR」。Win10 / 没有实时字幕时「自动」回退本地 sherpa-onnx。
+
 ## [1.11.0] - 2026-12-18
 
 ### 覆盖原文的屏幕翻译：只渲染，鼠标仍点原窗口

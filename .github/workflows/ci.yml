@@ -61,6 +61,8 @@ jobs:
             'tests.test_ocr_lang',
             'tests.test_theme_palettes',
             'tests.test_window_audio',
+            'tests.test_live_captions',
+            'tests.test_live_captions_pipeline',
             'tests.test_i18n'
           )
           # 新测试可能晚于流水线合入：只跑当前仓库里实际存在的文件，避免硬编码列表误报

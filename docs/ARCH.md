@@ -33,6 +33,7 @@ app/engine/live_pipeline.py    同传流水线
 app/engine/screen_pipeline.py  屏幕翻译流水线
 app/engine/window_capture.py   窗口枚举 / 客户区矩形 / PrintWindow 抓图（纯 ctypes）
 app/engine/window_audio.py     窗口声音：proc-tap 进程回环 + pycaw 端点回退
+app/engine/live_captions.py    Windows 11 实时字幕（Live Captions）UIA 读取 + 滚动全文稳定断句
 app/engine/glossary.py         术语表解析与最长优先替换
 app/engine/punctuation.py      整句标点恢复（中/英，规则法）
 app/session_store.py           会话历史模型与原子 JSON 存储
@@ -40,7 +41,7 @@ app/exporters.py               SRT / TXT / Markdown / JSON 导出
 app/diagnostics.py             诊断信息收集与 zip 导出（用户名脱敏）
 app/single_instance.py         单实例（QSharedMemory + QLocalServer）
 app/whats_new.py               「更新后显示更新日志」状态（update_notes.json）与 CHANGELOG 提取
-app/i18n.py                    英文翻译（EN_MESSAGES 492 条 + 42 动态模板）、apply_language walker、system_language
+app/i18n.py                    英文翻译（EN_MESSAGES 510 条 + 42 动态模板）、apply_language walker、system_language
 app/main.py                    入口（日志轮转 / CLI / 单实例 / 首次向导调度）
 app/ui/main_window.py   主窗口
 app/ui/subtitle_window.py 同传字幕悬浮窗
@@ -96,6 +97,7 @@ class ScreenConfig: region:ScreenRegion|None=None; interval_s:float=1.2;
 ## v1.9.0 新增数据与配置
 - `LiveConfig` / `LiveSettings`：`audio_window_hwnd`、`audio_window_pid`、`audio_window_title`；`LiveConfig.source` 新增取值 `"window"`（`loopback | mic | file | window`）。
 - `AppSettings.update_channel: str = "stable"`（`stable | beta`）、`AppSettings.language: str = "system"`（`system | zh | en`，v1.10.0 起默认跟随系统，重启生效；旧配置 `zh`/`en` 保留）。
+- v1.12.0：`LiveConfig.asr_engine` / `LiveSettings.asr_engine: str = "auto"`（`auto | live_captions | local`；`ASR_ENGINES` 常量）。
 - `app.config.ALLOWED_THEMES`：`system/light/dark` + 9 套国风 + `contrast_light/contrast_dark` + 兼容旧 `blue/white`；`theme.THEMES` 才是真正调色板。
 - 更新日志状态：`%APPDATA%\SimulTranslate\update_notes.json`：`{schema:1, last_version, pending:{version, notes, published_at, source, recorded_at}}`（原子写；`pending` 为 null 表示无）。`app.whats_new.consume_whats_new(VERSION, first_run=启动时快照)` 返回 `{version, notes, title}` 或 None。
 - 主题：`theme.THEME_CHOICES` 14 项、`theme.HIGH_CONTRAST_KEYS = {"contrast_light","contrast_dark"}`；高对比度在基础 QSS 后追加实色描边层 `_high_contrast_qss`；传统色主按钮用 `grad_from→grad_to` 的极轻渐变；`Theme` 新增字段 `grad_from / grad_to / card`（旧主题取相同值，QSS 不变）。
@@ -326,6 +328,14 @@ write_diagnostics_zip(dest=None, *, log_lines=200) -> Path   # zip: diagnostics.
 - **MainWindow**：`OverlayWindow.visibilityChanged` → `_on_overlay_visibility_changed` 联动新增的 `btn_overlay_hide`（「隐藏覆盖层」：初始隐藏；屏幕翻译页状态行，`btn_panel` 右侧；覆盖层可见时才 `setVisible(True)/setEnabled(True)`，隐藏时再次隐藏——避免出现看不出禁用态的孤立按钮）；`hide_overlay()`：持续覆盖时 `_direct_stop_screen()`（同时清除 overlay），否则 `overlay.clear()`、`_overlay_pending=False`、`screen_status="覆盖层已隐藏"`。`_on_overlay_translate` 仍是重新生成入口；`_on_reader_overlay` 的覆盖层同样纯渲染。`btn_overlay` / `cb_screen_cover` / `cb_continuous` 的 tooltip 明确「纯渲染、鼠标穿透」。
 - **测试**：`tests/test_click_through.py` 10 项（`OverlayClickThroughTests` 5：始终 render-only/flags/mask/焦点、visibility 信号、QTest 右键/Esc 不再控制、Windows exstyle、真实鼠标点击穿透 + 焦点验证；`CoverPanelClickThroughTests` 3：cover 切换与恢复、exstyle、真实点击穿透；`MainWindowOverlayButtonTests` 2：隐藏按钮联动、cover 复选框 → render_only）。真实输入用 `SetCursorPos + mouse_event` 并在 finally 还原光标；offscreen（CI `ui-smoke` 设 `QT_QPA_PLATFORM=offscreen`）时 exstyle/真输入 4 项自动 skip，其余 6 项运行。`tests.test_click_through` 已加入 CI `ui-smoke`。
 
+### v1.12.0：Windows 11 实时字幕作为默认 ASR（参考 LiveCaptions-Translator）
+- **来源**：本地 sherpa-onnx 流式 Zipformer 中文识别差、无标点/大小写；改为默认优先 Win11 自带 Windows Live Captions。参考 SakiRinn/LiveCaptions-Translator：`LiveCaptions.exe` → `LiveCaptionsDesktopWindow` → UIA `CaptionsTextBlock`（`Name` 是滚动全文）；启动后用 `SW_MINIMIZE(6)` + `WS_EX_TOOLWINDOW(0x80)` 隐藏窗口，字幕继续更新；停止清除 TOOLWINDOW 并按启动前状态恢复。不杀进程；若原本已最小化/隐藏则保持。
+- **`app/engine/live_captions.py`**（新）：`LiveCaptionsError`、`live_captions_available()`（win32 + build≥22621 + `C:\Windows\System32\LiveCaptions.exe` + `importlib.util.find_spec("uiautomation")`）、`LiveCaptionsReader(start_timeout=15.0, poll_wait_s=0.12)`（`start() -> baseline_text` 启动/复用窗口、读基线、隐藏；`read_text() -> str` 递归 `GetChildren` 找 AutomationId=CaptionsTextBlock 的缓存控件，不阻塞；`stop(restore=True)` 只做 ctypes 恢复；`restore_window()`；`.started/.hwnd`；UIA 初始化 `auto.InitializeUIAutomationInCurrentThread()`，start/read 必须在同一线程）、`LiveCaptionsStream(stable_s=1.2, idle_flush_s=2.4, max_partial_chars=220)`（`reset(initial_text)` / `update(full_text, now) -> [("final", text),...,("partial", text)]`）。
+- **断句算法（纯 Python）**：`_normalize` 处理 `\r\n`、多空白、换行→空格、CJK 间去空格；`split_sentences` 按 `。！？…` 与带空白/中文后继的 `.!?` 切句（保留闭引号，避开 3.5 / 2.0 小数）。`LiveCaptionsStream`：`reset(baseline)` 把初始完整句按顺序列为 `_baseline`（逐句消耗；之后同样句子仍可发）；每轮把当前完整句与 baseline/`_emitted`/`_first_seen` 对齐（滚出缓冲的 emitted 会被清理）；**若当前第一句是最近 final / 当前 partial / 基线句子的严格后缀（≥8 字）→ 判为滚动裁头残片丢弃**；新完整句需连续 `stable_s=1.2s` 未变才 `("final", s)`；句子改写 / 断句变化 → 旧 pending key 消失、新 key 重新计时；`idle_flush`：partial 自上次变化起 ≥2.4s 或长度≥220 → `("final", partial)` 并记 `_idle_flushed`，之后 WLC 补标点或续写的完整句只发前缀之后的新增后缀（纯标点则吞掉），partial 显示也只显示后缀；`full_text` 空 → reset（同一句之后可再次发）；同一快照重复调用无事件。
+- **`LivePipeline`**：新增可选 `captions=None`（测试注入 fake reader）与类属性 `WLC_STABLE_S=1.2 / WLC_IDLE_FLUSH_S=2.4 / WLC_POLL_S=0.12 / WLC_NO_TEXT_HINT_S=8.0 / WLC_STATS_INTERVAL_S=1.0 / WLC_MAX_READ_ERRORS=8`。`_asr_engine_kind()` / `_resolve_asr_mode()`：local；live_captions；auto（`_asr is None` + `source!="file"` + `live_captions_available()` → live_captions，否则 local；任何显式注入 `self._asr` 视为本地）。`_setup()`：WLC 先 `_validate_live_captions()`（file→`WLC_FILE_ERROR`；显式 live_captions 且不可用→`WLC_UNAVAILABLE_ERROR`）→ 只加载 translator → `_announce_live_captions()`（`WLC_MODE_STATUS` + 忽略的能力提示 + `WLC_STARTED_STATUS`）→ 返回；本地路径抽取为 `_start_local_backend()`（保持原状态顺序）。`start()` 在 WLC 模式只建 `[live-asr, live-mt, live-echo]`、`_run_thread=live-asr`（`start()` 用线程列表快照遍历以支持回退时追加 capture 线程）。`_run_live_captions_body()` 在 worker 线程 `reader.start()` → `LiveCaptionsStream.reset(baseline)` → 每 0.12s `read_text`/`stream.update` → final：`partial("")` + `_submit(seg,text)` + `seg+=1`，一批有 final 后 `_finish_utterance()`；partial：`events.partial(seg,text)`；每 1s stats；8s 无新文字发一次 `WLC_NO_TEXT_HINT_STATUS`；连续读失败 8 次→`LiveCaptionsError`；stop 时 `stream.update(last, now+max(stable,idle)+0.1)` flush tail。WLC 模式 `_apply_punctuation` 跳过、`_mt_loop` 不 `speaker.say`、`_finish_utterance` 空音频（S2TT→本地 refine；S2ST 跳过）。`stop()` join 后 `reader.stop(restore=True)`（worker finally 也调，幂等）。auto 且 `reader.start()` 抛 `LiveCaptionsError` → `WLC_FALLBACK_STATUS`、reader.stop、`_asr_mode="local"`、worker 里 `_start_local_backend()` 并追加 capture 线程后 `_run_loop_body()`；显式 live_captions 不回退（`识别失败：…`）。
+- **UI（main_window）**：同传页「语音识别」下拉 `cb_asr`（auto / live_captions / local）插在「目标语言」与「翻译引擎」之间（后续行号 +2）；`lbl_asr_note` 动态提示（实时字幕语言/音频来源/不生效项；不可用/文件/自动回退各有文案；`_asr_wlc_planned` / `_update_asr_note` / `_apply_asr_engine_ui` / `_on_asr_engine_changed`）；WLC 计划时 `cb_tts` / `cb_speech` / `cb_s2st` 置灰（选回本地恢复），`cb_asr` 运行中禁用；`current_live_config` 带 `asr_engine`，`apply_settings`/`_save_settings` 读写；`_direct_start_live` 在 WLC 模式跳过文件/窗口音源校验。i18n `EN_MESSAGES` 492 → 510（新 UI 文案 + WLC 动态状态；`tr_dynamic` 增加 WLC 回退模板）。
+- **测试**：`tests/test_live_captions.py`（25，skip 1 真机）：split/真实 109 快照夹具 `tests/data/wlc_demo_snapshots.json`（stable=1.0/1.2/1.4 都只出 3 句正确译文，无重复/残片/假句）、稳定窗口、修订、滚动裁头、idle flush 前后缀、中文、基线、重复、超长、异常输入；`tests/test_live_captions_pipeline.py`（10）：WLC happy path（不加载 ASR/TTS、不起 capture、不 say、同线程 reader、3 线程）、stop flush、无文字提示、模式矩阵、auto+available/不可用/file、显式 file 错、显式不可用、显式启动失败不回退、auto 回退本地（capture 线程加入）、stats/level、punctuation 跳过。CI `test` job 增加这两个模块（纯 numpy 可跑；默认不启 WLC）。真实本机：worker 线程 reader start 1.4s、33 快照/16s、`SIMUL_TEST_WLC=1` roundtrip 0.19s；`LivePipeline` 真实播放 demo_en：4 句识别 + 4 句翻译、0 error。
+
 ### 首次使用向导（app/ui/first_run.py）
 ```python
 class FirstRunWizard(QDialog):
@@ -430,3 +440,5 @@ class FirstRunWizard(QDialog):
 70. **自签名与演示 GIF（v1.10.0）**：自签名证书 RSA3072/SHA256（`CN=Linxi2134 SimulTranslate (self-signed)`），PFX/口令在本机 `%LOCALAPPDATA%\SimulTranslate-signing\`（不入库），公钥 `.cer` 随 Release；`release.py::_find_signtool()` 搜 Windows Kits；已签 exe/setup.exe 并带 RFC3161 时间戳。`tools/make_demo_gif.py` 生成 `docs/img/demo_live.gif`（1280×600、21 帧、6.36s、683 KB），用真实 SubtitleWindow + 示例字幕。
 
 71. **覆盖原文纯渲染（v1.11.0）**：`OverlayWindow` 恒为 `WindowTransparentForInput | WindowDoesNotAcceptFocus`（`WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_LAYERED`），去掉 mask / 右键 / Esc / 抢焦点；`ScreenPanel.set_render_only()` 让「面板覆盖原文」同样鼠标穿透（退出 cover 恢复）；主窗口新增 `btn_overlay_hide` / `hide_overlay()` 与 `OverlayWindow.visibilityChanged` 联动；`tests/test_click_through.py` 10 项含真实鼠标穿透验证。
+
+72. **Windows 实时字幕默认 ASR（v1.12.0）**：`app/engine/live_captions.py`（`LiveCaptionsReader` UIA 读 CaptionsTextBlock / 隐藏恢复；`LiveCaptionsStream` 滚动全文稳定断句）→ `LivePipeline` `asr_engine auto/live_captions/local`（WLC 只起 asr/mt/echo 线程，不加载本地 ASR/TTS，auto 失败回退本地）→ 同传页 `cb_asr` 下拉 + 提示；新依赖 `uiautomation`（Apache-2.0，Windows only）；测试 `tests/test_live_captions.py` + `tests/test_live_captions_pipeline.py`。
