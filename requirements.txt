@@ -14,6 +14,10 @@ opencv-python>=4.8
 sentencepiece>=0.1.99
 # 可选：屏幕英文 OCR（Windows 自带 OCR，保留空格，速度快）
 winocr>=0.0.14 ; sys_platform == "win32"
+# 可选：按窗口抓取音频（WASAPI 进程回环；仅 Windows 10 20H1+）与回退定位播放设备
+proc-tap>=1.1.1 ; sys_platform == "win32"
+pycaw>=20240228 ; sys_platform == "win32"
+psutil>=5.9 ; sys_platform == "win32"
 # 可选：仅 tools/make_demo_audio.py（SAPI 演示音频）需要
 pyttsx3>=2.90 ; sys_platform == "win32"
 

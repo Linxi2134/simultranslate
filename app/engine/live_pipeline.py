@@ -32,13 +32,40 @@ LEVEL_EMIT_INTERVAL = 1.0 / 12.0  # 最多约 12 次/秒
 LEVEL_ATTACK = 0.7  # 快起：上升时新值的权重
 LEVEL_RELEASE = 0.18  # 慢落：回落时新值的权重
 
-# 静音自动暂停：连续 SILENCE_PAUSE_S 秒 RMS < SILENCE_RMS_THRESHOLD 后停止喂 ASR，
-# 声音达到 SILENCE_RESUME_RMS 后重置识别流并恢复（滞回阈值，避免在边界反复抖动）。
-SILENCE_RMS_THRESHOLD = 0.003  # ≈ -50.5 dBFS
-SILENCE_RESUME_RMS = 0.01  # ≈ -40 dBFS
+# 静音自动暂停：连续 SILENCE_PAUSE_S 秒 RMS < SILENCE_RMS_THRESHOLD 后停止喂 ASR。
+# 恢复条件（滞回，避免在阈值边界反复抖动）：
+#   * 每块 RMS 达到恢复阈值（= max(恢复下限, 静音阈值 × 滞回倍数)）；
+#   * 且连续 SILENCE_RESUME_BLOCKS 块都达到（单个爆音/点击不算），确认后重置识别流，
+#     并把候选块与本块一起补喂 ASR（恢复开头的声音不丢）；
+#   * 恢复后 SILENCE_REPAUSE_HOLD_S 秒内不累计静音、不暂停；之后需重新连续静音
+#     SILENCE_PAUSE_S 秒才会再次暂停。
+# 恢复下限取 0.004（≈ -48 dBFS）：旧值 0.01（-40 dBFS）对麦克风增益低 / 回放音量低的
+# 安静音源太高，暂停后永远达不到 → "识别不到语音"。本机实测（每 100ms 块 RMS）：
+#   * 无音频进程的 proc-tap 数字静音 = 0；麦克风底噪峰值约 0.001；
+#   * 安静人声约 0.006–0.008；默认 loopback 回放音乐约 0.0038–0.033；
+#   * 窗口直采（proc-tap）同一首音乐仅 0.0022–0.0069：安静段落整段 0.005 一次都达不到，
+#     故下限取 0.004（= 静音阈值的 1.33 倍）。
+# 下限只比静音阈值高一点，靠下面的连续多块确认 + 恢复保护期防抖，而不是靠高阈值。
+SILENCE_RMS_THRESHOLD = 0.003  # ≈ -50.5 dBFS：低于它才算静音
+SILENCE_RESUME_RMS = 0.004  # ≈ -48.0 dBFS：恢复阈值下限（必须 > 静音阈值）
+SILENCE_RESUME_RATIO = 1.33  # 恢复阈值 = max(下限, 静音阈值 × 本倍数)：阈值调高时仍保留滞回
+SILENCE_RESUME_BLOCKS = 2  # 暂停后需连续多少块达到恢复阈值才恢复（100ms/块 → 约 0.2s）
+SILENCE_REPAUSE_HOLD_S = 3.0  # 恢复后的保护期（秒）：期间不累计静音、不暂停
 SILENCE_PAUSE_S = 6.0
 SILENCE_PAUSED_STATUS = "静音中，已暂停识别（省 CPU）"
 SILENCE_RESUMED_STATUS = "检测到声音，恢复识别"
+
+# 启动后约 NO_SOUND_HINT_S 秒内始终没有任何达到静音阈值的声音（选错设备/窗口、静音、
+# 音量被调到 0 等）：发一次提示，不重复刷屏。文件音源（可能是正常静音片段）不提示。
+NO_SOUND_HINT_S = 8.0
+NO_SOUND_HINT_STATUS = (
+    "没有检测到声音：请确认正在播放音频，并在「设备」里选择正确的输出设备；"
+    "也可在音源里选择「窗口声音」并选中正在播放的窗口"
+)
+NO_SOUND_WINDOW_HINT_STATUS = (
+    "没有检测到声音：请确认所选窗口正在播放声音；"
+    "若该软件输出到别的扬声器，可重新选择窗口，或改用「系统声音」并选择对应设备"
+)
 
 
 def _rms_amplitude(block) -> float:
@@ -111,11 +138,20 @@ class _SilenceGate:
 
     ``feed(rms, now)`` 返回本块触发的动作：
       - ``"pause"``：连续静音达到 ``pause_s`` 秒（一次暂停只返回一次）；
-      - ``"resume"``：暂停后 RMS 达到 ``resume`` 阈值（一次恢复只返回一次）；
+      - ``"resume"``：暂停后连续 ``resume_blocks`` 块 RMS 达到 ``resume``（一次恢复只返回一次）；
       - ``None``：状态不变。
 
     未暂停时 RMS < threshold 才开始累计静音时长；一旦有声音（≥ threshold）就清零，
-    保证只有"连续"静音才会暂停。暂停后需要 RMS ≥ resume 才恢复（滞回）。
+    保证只有"连续"静音才会暂停。暂停后处于 [threshold, resume) 的弱声不会恢复。
+
+    滞回：``resume`` 是有效恢复阈值，由 ``configure`` 按
+    ``max(resume 下限, threshold × resume_ratio)`` 推导，始终高于静音阈值。
+
+    防抖：
+      * 恢复需连续 ``resume_blocks`` 块达到恢复阈值（默认 2 块，约 0.2s）；未确认前
+        ``loud_run`` 记录已连续达到阈值的块数，调用方可用它暂存候选块，确认后一并补喂；
+      * 恢复后 ``hold_s`` 秒内不累计静音、不暂停（``hold_until`` 记录截止时刻）；
+        保护期结束后需重新连续静音 ``pause_s`` 秒才会再次暂停。
     """
 
     def __init__(
@@ -123,31 +159,91 @@ class _SilenceGate:
         threshold: float = SILENCE_RMS_THRESHOLD,
         resume: float = SILENCE_RESUME_RMS,
         pause_s: float = SILENCE_PAUSE_S,
+        resume_blocks: int = SILENCE_RESUME_BLOCKS,
+        hold_s: float = SILENCE_REPAUSE_HOLD_S,
+        resume_ratio: float = SILENCE_RESUME_RATIO,
     ) -> None:
-        self.threshold = float(threshold)
-        self.resume = float(resume)
-        self.pause_s = float(pause_s)
+        self.threshold = 0.0
+        self.resume = 0.0
+        self.pause_s = 0.0
+        self.resume_blocks = 1
+        self.hold_s = 0.0
+        self.resume_ratio = 1.0
         self.paused = False
         self.silent_since: float | None = None
+        self.loud_run = 0  # 暂停后连续达到恢复阈值的块数（未确认恢复前）
+        self.hold_until: float | None = None  # 恢复保护期截止时刻（None = 无保护期）
+        self.configure(
+            threshold=threshold,
+            resume=resume,
+            pause_s=pause_s,
+            resume_blocks=resume_blocks,
+            hold_s=hold_s,
+            resume_ratio=resume_ratio,
+        )
+
+    def configure(
+        self,
+        *,
+        threshold: float | None = None,
+        resume: float | None = None,
+        pause_s: float | None = None,
+        resume_blocks: int | None = None,
+        hold_s: float | None = None,
+        resume_ratio: float | None = None,
+    ) -> None:
+        """更新可调参数（None = 保持当前值）；恢复阈值按滞回公式重新推导。"""
+        if threshold is not None:
+            self.threshold = max(0.0, float(threshold))
+        if resume is not None:
+            self._resume_floor = max(0.0, float(resume))
+        if pause_s is not None:
+            self.pause_s = max(0.0, float(pause_s))
+        if resume_blocks is not None:
+            self.resume_blocks = max(1, int(resume_blocks))
+        if hold_s is not None:
+            self.hold_s = max(0.0, float(hold_s))
+        if resume_ratio is not None:
+            self.resume_ratio = max(1.0, float(resume_ratio))
+        self.resume = round(max(self._resume_floor, self.threshold * self.resume_ratio), 6)
 
     def reset(self) -> None:
         self.paused = False
         self.silent_since = None
+        self.loud_run = 0
+        self.hold_until = None
 
     def feed(self, rms: float, now: float) -> str | None:
         rms = float(rms)
+        now = float(now)
+        if not math.isfinite(rms):
+            rms = 0.0
         if self.paused:
             if rms >= self.resume:
-                self.paused = False
-                self.silent_since = None
-                return "resume"
+                self.loud_run += 1
+                if self.loud_run >= self.resume_blocks:
+                    # 连续足够多块达到恢复阈值：恢复，并进入防抖保护期
+                    self.paused = False
+                    self.silent_since = None
+                    self.loud_run = 0
+                    self.hold_until = (now + self.hold_s) if self.hold_s > 0.0 else None
+                    return "resume"
+            else:
+                self.loud_run = 0  # 中间夹了弱块：连续计数清零
             return None
+        if self.hold_until is not None:
+            if now < self.hold_until:
+                # 恢复保护期：不累计静音，避免刚恢复又被判静音
+                self.silent_since = None
+                return None
+            self.hold_until = None
         if rms < self.threshold:
             if self.silent_since is None:
-                self.silent_since = float(now)
-            if float(now) - self.silent_since >= self.pause_s:
+                self.silent_since = now
+            if now - self.silent_since >= self.pause_s:
                 self.paused = True
                 self.silent_since = None
+                self.loud_run = 0
                 return "pause"
         else:
             self.silent_since = None
@@ -193,7 +289,11 @@ class LivePipeline:
     # 静音自动暂停的可调参数：测试/调参可用 setattr 覆盖实例或类属性
     SILENCE_RMS_THRESHOLD = SILENCE_RMS_THRESHOLD
     SILENCE_RESUME_RMS = SILENCE_RESUME_RMS
+    SILENCE_RESUME_RATIO = SILENCE_RESUME_RATIO
+    SILENCE_RESUME_BLOCKS = SILENCE_RESUME_BLOCKS
+    SILENCE_REPAUSE_HOLD_S = SILENCE_REPAUSE_HOLD_S
     SILENCE_PAUSE_S = SILENCE_PAUSE_S
+    NO_SOUND_HINT_S = NO_SOUND_HINT_S
 
     def __init__(
         self,
@@ -244,6 +344,9 @@ class LivePipeline:
             threshold=self.SILENCE_RMS_THRESHOLD,
             resume=self.SILENCE_RESUME_RMS,
             pause_s=self.SILENCE_PAUSE_S,
+            resume_blocks=self.SILENCE_RESUME_BLOCKS,
+            hold_s=self.SILENCE_REPAUSE_HOLD_S,
+            resume_ratio=self.SILENCE_RESUME_RATIO,
         )
 
     # ------------------------------------------------------------------ 生命周期
@@ -356,9 +459,29 @@ class LivePipeline:
 
     def _sync_silence_gate(self, gate: _SilenceGate) -> None:
         """每次判定前同步可调参数（允许运行中/测试里 setattr 调参）。"""
-        gate.threshold = float(getattr(self, "SILENCE_RMS_THRESHOLD", SILENCE_RMS_THRESHOLD))
-        gate.resume = float(getattr(self, "SILENCE_RESUME_RMS", SILENCE_RESUME_RMS))
-        gate.pause_s = float(getattr(self, "SILENCE_PAUSE_S", SILENCE_PAUSE_S))
+        gate.configure(
+            threshold=float(getattr(self, "SILENCE_RMS_THRESHOLD", SILENCE_RMS_THRESHOLD)),
+            resume=float(getattr(self, "SILENCE_RESUME_RMS", SILENCE_RESUME_RMS)),
+            pause_s=float(getattr(self, "SILENCE_PAUSE_S", SILENCE_PAUSE_S)),
+            resume_blocks=int(getattr(self, "SILENCE_RESUME_BLOCKS", SILENCE_RESUME_BLOCKS)),
+            hold_s=float(getattr(self, "SILENCE_REPAUSE_HOLD_S", SILENCE_REPAUSE_HOLD_S)),
+            resume_ratio=float(getattr(self, "SILENCE_RESUME_RATIO", SILENCE_RESUME_RATIO)),
+        )
+
+    # ------------------------------------------------------------------ 无声音提示
+    def _no_sound_hint_due(self, peak_rms: float, elapsed: float) -> bool:
+        """启动后持续没有达到静音阈值的声音、且已运行 NO_SOUND_HINT_S 秒：该提示一次。"""
+        if getattr(self.cfg, "source", "") == "file":
+            return False  # 文件音源可能是正常的静音片段/静音演示文件，不提示
+        threshold = float(getattr(self, "SILENCE_RMS_THRESHOLD", SILENCE_RMS_THRESHOLD))
+        min_s = float(getattr(self, "NO_SOUND_HINT_S", NO_SOUND_HINT_S))
+        return float(elapsed) >= min_s and float(peak_rms) < threshold
+
+    def _no_sound_hint_text(self) -> str:
+        """按当前音源类型选择提示文案（窗口音源提示重选窗口/换系统声音）。"""
+        if getattr(self.cfg, "source", "") == "window":
+            return NO_SOUND_WINDOW_HINT_STATUS
+        return NO_SOUND_HINT_STATUS
 
     # ------------------------------------------------------------------ 初始化
     def _setup(self) -> None:
@@ -431,7 +554,9 @@ class LivePipeline:
             self._utt_audio = []
             self._utt_audio_samples = 0
         self._source.start()
-        e.status("同传已开始")
+        # 窗口声音回退到扬声器时带上原因（保留"同传已开始"前缀，旧逻辑据此判断已开始）
+        note = str(getattr(self._source, "fallback_note", "") or "").strip()
+        e.status(f"同传已开始（{note}）" if note else "同传已开始")
 
     def _make_source(self):
         from app.engine import audio
@@ -439,6 +564,14 @@ class LivePipeline:
         cfg = self.cfg
         if cfg.source == "file":
             return audio.WavFileSource(cfg.file_path, realtime=True)
+        if cfg.source == "window":
+            # 窗口声音：优先按 HWND/PID 直采该进程；字段可能来自旧配置（缺失按 0 处理）
+            return audio.create_source(
+                "window",
+                audio_window_hwnd=getattr(cfg, "audio_window_hwnd", 0),
+                audio_window_pid=getattr(cfg, "audio_window_pid", 0),
+                audio_window_title=getattr(cfg, "audio_window_title", ""),
+            )
         dev = None
         if cfg.device_id:
             # 保存的设备可能已拔掉/改名：找不到（或枚举异常）就回退默认设备
@@ -555,8 +688,13 @@ class LivePipeline:
         self._utt_items = []
         last_stats = 0.0
         idle_since = time.monotonic()
+        # 启动后一直没有声音（选错设备/窗口、静音等）：约 NO_SOUND_HINT_S 秒后提示一次
+        hint_started = time.monotonic()
+        peak_rms = 0.0
+        hint_done = False
         gate = self._silence_gate
         gate.reset()
+        resume_pending: list[np.ndarray] = []  # 恢复确认前暂存的候选块（确认后先补喂它们）
         while not self._stop.is_set():
             if self._resync_needed:  # 朗读开始/结束：断句并重置识别流
                 self._resync_needed = False
@@ -569,14 +707,17 @@ class LivePipeline:
                 seg.reset()
                 last_text = ""
                 self.events.partial(seg_id, "")
-                if not gate.paused:
+                resume_pending.clear()
+                if gate.paused:
+                    gate.loud_run = 0  # 朗读打断：候选恢复块作废，之后重新累计
+                else:
                     gate.silent_since = None  # 朗读期间采集被丢弃，静音计时不跨朗读
             try:
                 chunk = self._audio_q.get(timeout=0.15)
             except queue.Empty:
                 if self._stop.is_set():
                     break  # 显式停止：交给下面统一的收尾
-                chunk = False  # 超时：仍推进稳定性切分
+                chunk = False  # 超时：仍推进稳定性切分、无声音提示
             if chunk is None:  # 音频结束
                 rest = seg.flush(time.monotonic())
                 if rest:
@@ -587,21 +728,28 @@ class LivePipeline:
             audio_chunk = isinstance(chunk, np.ndarray) and chunk.size > 0
             action: str | None = None
             if audio_chunk:
+                rms_now = _rms_amplitude(chunk)
+                peak_rms = max(peak_rms, rms_now)
                 if getattr(self.cfg, "pause_on_silence", True):
                     self._sync_silence_gate(gate)
-                    action = gate.feed(_rms_amplitude(chunk), now)
+                    action = gate.feed(rms_now, now)
                 else:
                     # 运行中关闭了"静音自动暂停"：清计时并立刻恢复喂音频（仍先断开旧半句）
                     gate.silent_since = None
                     if gate.paused:
                         gate.reset()
+                        resume_pending.clear()
                         stream.reset()
                         seg.reset()
                         last_text = ""
                         self.events.partial(seg_id, "")
                         self.events.status("已关闭静音自动暂停，恢复识别")
+            if not hint_done and self._no_sound_hint_due(peak_rms, now - hint_started):
+                hint_done = True
+                self.events.status(self._no_sound_hint_text())
             if action == "pause":
                 # 暂停前先把已解出的半句收尾；此后采集/队列照常运转，但不再喂 ASR。
+                resume_pending.clear()
                 rest = seg.flush(now)
                 if rest:
                     self._submit(seg_id, rest)
@@ -618,19 +766,30 @@ class LivePipeline:
                 continue
             if action == "resume":
                 # 暂停期间没有音频进 ASR；恢复前重置，避免跨静音间隔拼出半句。
+                # 已确认的候选块（含本块）在下面和后续块一起补喂，恢复开头的声音不丢。
                 stream.reset()
                 seg.reset()
                 last_text = ""
                 self.events.partial(seg_id, "")
                 self.events.status(SILENCE_RESUMED_STATUS)
             if gate.paused:
-                # 暂停中（本块仍静音或未达恢复阈值）：只排空队列、推进统计，不喂 ASR、不解码。
+                # 暂停中（本块仍静音或未达恢复阈值 / 恢复未确认）：只排空队列、推进统计，不喂 ASR。
+                # 达到恢复阈值但还没凑够连续块数的先暂存；其余块丢弃并清掉暂存。
+                if audio_chunk:
+                    if gate.loud_run > 0:
+                        resume_pending.append(chunk)
+                    else:
+                        resume_pending.clear()
                 if now - last_stats >= 1.0:
                     last_stats = now
                     self.events.stats(self.stats())
                 continue
             if audio_chunk:
                 t0 = time.perf_counter()
+                if resume_pending:
+                    for buffered in resume_pending:
+                        stream.accept(buffered)
+                    resume_pending.clear()
                 stream.accept(chunk)
                 text = stream.decode()
                 self._asr_seconds += time.perf_counter() - t0

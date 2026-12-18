@@ -31,12 +31,15 @@ app/engine/screen.py    截图/区域
 app/engine/live_pipeline.py    同传流水线
 app/engine/screen_pipeline.py  屏幕翻译流水线
 app/engine/window_capture.py   窗口枚举 / 客户区矩形 / PrintWindow 抓图（纯 ctypes）
+app/engine/window_audio.py     窗口声音：proc-tap 进程回环 + pycaw 端点回退
 app/engine/glossary.py         术语表解析与最长优先替换
 app/engine/punctuation.py      整句标点恢复（中/英，规则法）
 app/session_store.py           会话历史模型与原子 JSON 存储
 app/exporters.py               SRT / TXT / Markdown / JSON 导出
 app/diagnostics.py             诊断信息收集与 zip 导出（用户名脱敏）
 app/single_instance.py         单实例（QSharedMemory + QLocalServer）
+app/whats_new.py               「更新后显示更新日志」状态（update_notes.json）与 CHANGELOG 提取
+app/i18n.py                    静态界面英文翻译（EN_MESSAGES，451 条）+ apply_language 控件 walker
 app/main.py                    入口（日志轮转 / CLI / 单实例 / 首次向导调度）
 app/ui/main_window.py   主窗口
 app/ui/subtitle_window.py 同传字幕悬浮窗
@@ -49,10 +52,14 @@ app/ui/theme.py         Fluent 设计令牌 + 全局 QSS
 app/ui/win_effects.py   DWM 原生窗口效果（圆角 / 深色标题栏 / Mica）
 app/ui/drag.py          空白处拖动窗口（QScrollArea 会吞按下事件）
 app/ui/first_run.py     首次使用向导（3 步 QDialog）
+app/ui/splash.py        启动加载动画（自绘 QSplashScreen，绕过 1s 阻塞）
 app/ui/model_downloader.py 模型下载的 Qt 线程封装
 app/engine/model_download.py 模型下载/解压/校验（带进度与断点续传）
 tools/fetch_models.py   模型下载
 tools/release.py        构建 → 正斜杠 zip → sha256 → gh release（--skip-build/--no-publish/--dry-run）
+tools/build_installer.py  Inno Setup 构建 setup.exe（可选代码签名）
+tools/make_icon.py      生成国风双气泡图标 assets/app.ico / app.png
+installer/SimulTranslate.iss  安装脚本（每用户目录、可选桌面图标、卸载项）
 tests/                  各模块自测
 docs/                   架构与性能报告
 ```
@@ -82,6 +89,13 @@ class ScreenConfig: region:ScreenRegion|None=None; interval_s:float=1.2;
 - `ScreenConfig.window_hwnd: int = 0`、`window_title: str = ""`、`ocr_lang: str = "auto"`（auto / off / 已安装的 Windows OCR 标签）。
 - `AppSettings`：`region_presets: list[dict]`（`{name, region:{...}}`）、`glossary_path`、`glossary_enabled`、`history_enabled`、`history_keep`（0..200，0=不自动清理）、`first_run_done`、`reduce_motion`、`hotkey_banner_dismissed`。
 - 历史目录：`app.config.CONFIG_DIR / "history"`（`%APPDATA%\SimulTranslate\history`），一 session 一个 `<id>.json`（`schema` / `id` / `mode` / `started_at` / `ended_at` / `entries`）。
+
+## v1.9.0 新增数据与配置
+- `LiveConfig` / `LiveSettings`：`audio_window_hwnd`、`audio_window_pid`、`audio_window_title`；`LiveConfig.source` 新增取值 `"window"`（`loopback | mic | file | window`）。
+- `AppSettings.update_channel: str = "stable"`（`stable | beta`）、`AppSettings.language: str = "zh"`（`zh | en`，重启生效）。
+- `app.config.ALLOWED_THEMES`：`system/light/dark` + 9 套国风 + `contrast_light/contrast_dark` + 兼容旧 `blue/white`；`theme.THEMES` 才是真正调色板。
+- 更新日志状态：`%APPDATA%\SimulTranslate\update_notes.json`：`{schema:1, last_version, pending:{version, notes, published_at, source, recorded_at}}`（原子写；`pending` 为 null 表示无）。`app.whats_new.consume_whats_new(VERSION, first_run=启动时快照)` 返回 `{version, notes, title}` 或 None。
+- 主题：`theme.THEME_CHOICES` 14 项、`theme.HIGH_CONTRAST_KEYS = {"contrast_light","contrast_dark"}`；高对比度在基础 QSS 后追加实色描边层 `_high_contrast_qss`；传统色主按钮用 `grad_from→grad_to` 的极轻渐变；`Theme` 新增字段 `grad_from / grad_to / card`（旧主题取相同值，QSS 不变）。
 
 ## 引擎接口
 
@@ -184,6 +198,22 @@ def installed_ocr_languages() -> list[str]
 - PrintWindow(PW_RENDERFULLCONTENT) 抓客户区 → 黑图检测 → `GetWindowDC/BitBlt(CAPTUREBLT)` 屏幕回退；线程局部 `_last_capture_source()` 区分，只有屏幕回退才按 `exclude_rects` 涂黑（PrintWindow 图不会被浮窗遮挡影响）。
 - `ScreenPipeline` 在 `cfg.window_hwnd != 0` 时每轮 `window_rect` + `capture_window`，不调用 UI grabber；窗口最小化/关闭/抓图失败 → 发中文 `status` 并返回 `[]`（不报 error、循环继续）；客户区变化时通过可选事件 `events.region(region)` 通知。
 
+### 窗口声音（app/engine/window_audio.py，v1.9.0）
+```python
+class WindowAudioSource(AudioSource):
+    def __init__(self, hwnd: int = 0, pid: int = 0, title: str = "", block_ms: int = 100, allow_fallback: bool = True)
+    # 属性：capture_mode ∈ {"process","endpoint","loopback",""}；fallback_note（中文）；target_pid/target_name
+def window_pid(hwnd: int) -> int
+def process_name(pid: int) -> str
+def locate_process_endpoint(pid: int, process_name: str = "", *, _sessions=None) -> str | None
+def proctap_available() -> bool
+```
+- 采集链：`proc-tap`（WASAPI 进程回环，Win10 20H1+）→ `pycaw` 列出活跃音频会话（State==1，先精确 pid 再同名进程），取 `Identifier.split("|")[0]`（与 soundcard speaker id 相同）→ 用 `LoopbackSource(device=该扬声器)`；再不行回退默认 `LoopbackSource`。`capture_mode` 标明实际路径，启动状态会带 `fallback_note`。
+- 数据流：proc-tap 回调给 48 kHz / 2ch / float32 的 10 ms 块（`callback(pcm, num_frames)`，`num_frames` 实测为 -1，不要依赖它）→ 有界队列 → 采集线程按字节长度算帧数 → 立体声取均值 → 48k→16k 用 3 抽头盒式平均（抗混叠）→ 按 `block_ms` 凑整块 `_push`。若 proc-tap 返回非原生格式且缺 scipy 会构造失败 → 自动走回退链。
+- `audio.create_source("window", audio_window_hwnd=…, audio_window_pid=…, audio_window_title=…)`；`LivePipeline._make_source` 在 `cfg.source == "window"` 时使用（`getattr` 缺字段安全）；`LiveConfig.audio_window_*` 由 UI 写入。
+- 静音门控（v1.9.0 调参）：`SILENCE_RMS_THRESHOLD=0.003` 不变，`SILENCE_RESUME_RMS=0.004`（≈-48 dBFS）、`SILENCE_RESUME_RATIO=1.33`（有效恢复阈值 `max(下限, 阈值×1.33)`）、`SILENCE_RESUME_BLOCKS=2`（连续 2 块确认）、`SILENCE_REPAUSE_HOLD_S=3.0`（恢复后保护期）；`_SilenceGate` 用 `loud_run` / `resume_pending` 暂存候选块，确认恢复时先 `stream.reset()` 再补喂候选块与本块，单块爆音不恢复。`pause_on_silence=False` 行为不变。
+- 无声音提示：`NO_SOUND_HINT_S=8.0`；运行 ≥8s 且峰值 RMS 始终 < 静音阈值 → 发一次 `NO_SOUND_HINT_STATUS`（系统/麦克风）或 `NO_SOUND_WINDOW_HINT_STATUS`（窗口），`file` 音源永不提示；与暂停开关无关。
+
 ### 术语表（app/engine/glossary.py）
 ```python
 def load_glossary(path) -> list[tuple]            # TSV/CSV/JSON；条目可为 (src,tgt) 或 (src,tgt,"zh,en")
@@ -269,6 +299,16 @@ tail_log(path=None, max_lines=200) -> str
 write_diagnostics_zip(dest=None, *, log_lines=200) -> Path   # zip: diagnostics.txt + diagnostics.json + app.log.tail.txt
 ```
 - 路径中的用户名段（`Users\<name>`）遮蔽为 `***`；不收集字幕 / 录音 / 设备 ID / 密钥 / config.json 全文；`app.log.tail.txt` 保留原始日志尾部（分享前请过目）。`MainWindow._export_diagnostics()` 调用无参 `write_diagnostics_zip()` 并提示路径。
+
+### 更新日志 / 更新通道 / 启动画面 / 英文界面 / 图标（v1.9.0）
+- **更新通道**：`check_for_update(..., channel="stable"|"beta")`（未知值回退 stable）；stable 跳过 `draft` 与 `prerelease`，beta 跳过 draft 并同时接受预发布与正式版，按 `version_key` 语义版本排序（`beta.1<beta.2<beta.10<rc.1<正式`）。API 改为 `/releases?per_page=20`（仍兼容旧的 `/releases/latest` 单对象）；缓存记录 `{checked_at, channel, release}`，通道不同不命中。`UpdateManager.check(manual, channel=…)` 透传。
+- **更新日志（app/whats_new.py）**：`record_pending_release(version, notes, published_at="", source="release")`（下载更新时由主窗口调用）、`consume_whats_new(current_version, *, first_run=False)`（启动时调用）。规则：pending.version == 当前 → 返回 pending notes 并清 pending；否则 last_version 非空且不同 → 取随包 CHANGELOG 当前小节；无 last_version 且 `first_run=False` → 视为老用户升级，同样回退 CHANGELOG；全新安装 `first_run=True` → 不弹只记版本。`first_run` 必须用启动时快照 `MainWindow._first_run_at_start`（向导会把 first_run_done 置 True）。`main._schedule_whats_new` 在窗口显示后 1800ms 调 `win.maybe_show_whats_new()`；首次向导关闭后也会再调；向导可见时延后。
+- **更新包复用**：`download_asset(..., reuse_verified=True)` 在 `dest` 已存在且全部期望 SHA-256 一致时跳过整包下载；`install_update(..., download_cache_dir=…)` 把 zip 缓存到 `%TEMP%\SimulTranslate-update-cache`（`UpdateManager._install_worker` 已传），清理其它版本旧包。无二进制差分。
+- **启动画面（app/ui/splash.py）**：`SplashScreen(app_name, version, *, logo=None)`，`start()` / `set_status(text)` / `set_progress(0..1|None)` / `finish_with(window)` / `finish()`，自绘 440×248 圆角卡片 + 声波 + 不定进度条，随 `theme.theme()` 实时取色，`event(Show)` 绕过 `QSplashScreen` 自带 1s 阻塞。`main()` 在 `Application(...)` 之前创建并 `start()`，并先 `theme.apply(app, AppSettings.load().theme)`；`obj.win.show()` 后 `splash.finish_with(obj.win)`；`--offscreen` 不创建。
+- **英文界面（app/i18n.py）**：`LANGUAGES=[("zh","中文"),("en","English")]`、`tr(text, lang)`、`apply_language(root, lang) -> int`（遍历 QWidget：QLabel/按钮 text、placeholder、tooltip、accessibleName、windowTitle、QComboBox 选项（blockSignals）、表头、Tab、GroupBox、SpinBox 前后缀、QMenu actions、多行 QLabel 按行匹配；逐控件容错、幂等、zh 为 no-op）。`EN_MESSAGES` 451 条；运行时在 `MainWindow._build_ui` 末尾、`__init__` 完成模型状态刷新之后、`apply_settings` 末尾各调用一次 `_apply_language_now()`；向导创建后对其调用 `apply_language(wiz, lang)`；托盘菜单创建后同样调用。动态状态/模型 chip/日志/消息框未覆盖（实验性）。
+- **新图标**：`tools/make_icon.py` 生成 `assets/app.png`（512）与 `assets/app.ico`（16/20/24/32/40/48/64/128/256；≤24 用纯色底简化版，其余完整双气泡）；标题栏 `_logo` 用 `app.png` 26px  pixmap，托盘用 `QIcon(app.ico)`（失败回退自绘）；`SimulTranslate.spec` 的 `icon=` 引用新 ico。`--preview` 可生成候选预览到 `%TEMP%`。
+- **安装程序**：`installer/SimulTranslate.iss`（Inno Setup，`AppId` 固定，`PrivilegesRequired=lowest`，`DefaultDirName={autopf}\SimulTranslate` 即每用户，`OutputBaseFilename=SimulTranslate-v{#MyAppVersion}-setup`，可选桌面图标，卸载项）；`tools/build_installer.py` 读 `VERSION` 并调用 `ISCC /DMyAppVersion=…`，输出到 `dist/` 并写 `.sha256`，找不到 ISCC 时提示安装 / `--iscc`。
+- **代码签名**：`tools/release.py::sign_if_configured(path)`：`SIMUL_SIGN_PFX` + `SIMUL_SIGN_PASSWORD`（可选 `SIMUL_SIGNTOOL` / `SIMUL_SIGN_TS`）→ `signtool sign /fd SHA256 /tr … /td SHA256 /f … /p …`；`release.py` 在打包 zip 前签 `dist/SimulTranslate/SimulTranslate.exe`，`build_installer.py` 在生成 setup 后调用同一函数签 setup.exe；未配置时跳过（官方产物未签名）。
 
 ### 首次使用向导（app/ui/first_run.py）
 ```python
@@ -363,3 +403,9 @@ class FirstRunWizard(QDialog):
 60. **区域预设**：屏幕页 combo + 「保存当前」「删除」；预设存 `AppSettings.region_presets`（`{name, region}`），选择即 `set_region(auto_start=True)` 并清窗口模式；保存/删除即写配置。
 61. **OcrEngine 语言**：`windows_lang` 支持 auto/off/已安装标签；`_windows_any_text(lang)` 对非英文标签放开任意文本，[`_windows_covers_rapid`] 保留字母覆盖规则；`model_cache.get_ocr` 按语言换单例（关旧引擎再建）。UI「OCR 语言」下拉由 `installed_ocr_languages()` 动态填充（本机为 en-US / ja / zh-Hans-CN），下次 `start()` 生效。
 62. **单实例/日志/诊断/首次向导/工程**：见上文「运行时、诊断与发布（v1.8.0）」；`--diagnostics`、`--offscreen` 与 `SIMULTRANS_ALLOW_MULTI` 的行为均在其中。
+
+63. **窗口声音（v1.9.0）**：`WindowAudioSource` 以 `proc-tap` 的 WASAPI 进程回环为主，失败回退 `pycaw` 端点 → 默认 loopback；`LivePipeline._make_source` 处理 `cfg.source == "window"`；`create_source` 关键字扩展 `audio_window_hwnd/pid/title`；启动状态在 `fallback_note` 非空时追加说明。
+64. **静音门控修复（v1.9.0）**：恢复阈值 0.004 + 相对阈值 1.33、连续 2 块确认、恢复后 3s 保护期、候选块补喂；`NO_SOUND_HINT_S=8.0` 无声音提示（窗口/系统两版文案）。实测安静音乐每 100ms 块 RMS 0.0022–0.0044，旧阈值 0.01 永远不恢复；新阈值 0.004 可恢复。
+65. **主题（v1.9.0）**：14 项 `THEME_CHOICES`（system/light/dark + shiliu/ziluolan/dongfang/zhuqing/ehuang/indigo/dai/yaqing/songhua + contrast_light/contrast_dark）；`theme.apply` 白名单改为任意 `THEMES` 成员；`HIGH_CONTRAST_KEYS`；`_high_contrast_qss` 实色描边覆盖；`Theme.grad_from/grad_to/card` 字段；`ALLOWED_THEMES` 同步。`docs/theme-gallery.md` 记录配色与对比度；`tests/test_theme_palettes.py` 19 项。
+66. **更新后显示日志 / 通道（v1.9.0）**：`app/whats_new.py`、`check_for_update(channel=)`、`version_key` 预发布排序、缓存带 channel、`download_asset(reuse_verified=)`、`install_update(download_cache_dir=)`；`MainWindow.maybe_show_whats_new()`（`QTextBrowser.setMarkdown` 显示 `_show_update_notes`）、`_start_update_install` 记录 pending、`settings.update_channel` 下拉、`_show_changelog` 看随包 CHANGELOG（已加入 spec datas）。`tests/test_update.py` 52 项。
+67. **Splash / 图标 / 语言 / 安装器（v1.9.0）**：见上文对应小节；`app/main.py` 启动顺序改为 QApplication → 预套主题 → Splash → 单实例/Application → win.show → finish_with；`--offscreen` 不显示 Splash、不调度更新日志；图标/标题栏/托盘用新资产。

@@ -58,7 +58,10 @@ jobs:
             'tests.test_live_silence',
             'tests.test_single_instance',
             'tests.test_diagnostics',
-            'tests.test_ocr_lang'
+            'tests.test_ocr_lang',
+            'tests.test_theme_palettes',
+            'tests.test_window_audio',
+            'tests.test_i18n'
           )
           # 新测试可能晚于流水线合入：只跑当前仓库里实际存在的文件，避免硬编码列表误报
           $existing = $modules | Where-Object {
@@ -87,6 +90,11 @@ jobs:
         shell: pwsh
         run: |
           python tests/smoke_ui.py --no-hotkeys --offscreen --shots "${{ runner.temp }}/shots"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run Qt-only unit tests (first-run wizard / splash / i18n)
+        shell: pwsh
+        run: |
+          python -m unittest tests.test_first_run tests.test_splash tests.test_i18n
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Run first-run wizard tests (Qt only)
         shell: pwsh
@@ -118,6 +126,12 @@ jobs:
           python -m pip install -r requirements.txt -r requirements-build.txt
       - name: Build and package (no publish)
         run: python tools/release.py --no-publish
+      - name: Build Inno Setup installer
+        shell: pwsh
+        run: |
+          choco install innosetup --no-progress -y
+          python tools/build_installer.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Upload zip artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -125,4 +139,6 @@ jobs:
           path: |
             dist/SimulTranslate-v*-win64.zip
             dist/SimulTranslate-v*-win64.zip.sha256
+            dist/SimulTranslate-v*-setup.exe
+            dist/SimulTranslate-v*-setup.exe.sha256
           if-no-files-found: error

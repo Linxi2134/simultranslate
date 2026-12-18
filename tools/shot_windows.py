@@ -39,7 +39,7 @@ PARAS = [
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--theme", default="light", choices=["system", "light", "dark"])
+    ap.add_argument("--theme", default="light", help="theme.THEME_CHOICES 里的任一主题 id（system/light/dark/国风/高对比度）")
     ap.add_argument("--out", default="docs/shots")
     args = ap.parse_args()
 

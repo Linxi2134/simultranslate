@@ -13,7 +13,17 @@ from pathlib import Path
 
 APP_NAME = "SimulTranslate"
 APP_NAME_CN = "同传小译"
-VERSION = "1.8.0"
+VERSION = "1.9.0"
+
+#: 允许的界面主题 id（真正调色板在 app.ui.theme；这里只做配置校验，避免导入 Qt）
+ALLOWED_THEMES = frozenset({
+    "system", "light", "dark", "blue", "white",
+    # 国风配色（v1.8.x）
+    "shiliu", "ziluolan", "dongfang", "zhuqing", "ehuang", "indigo",
+    "dai", "yaqing", "songhua",
+    # 高对比度
+    "contrast_light", "contrast_dark",
+})
 
 ASR_MODEL_NAME = "sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20"
 MT_MODEL_NAME = "nllb-200-distilled-600M-ct2-int8"
@@ -95,7 +105,7 @@ AUDIO_SAMPLE_RATE = 16000
 
 @dataclass
 class LiveSettings:
-    source: str = "loopback"  # loopback | mic | file
+    source: str = "loopback"  # loopback | mic | file | window
     device_id: str = ""
     file_path: str = ""
     src_lang: str = "auto"
@@ -106,6 +116,9 @@ class LiveSettings:
     s2st_model: str = ""          # "" | 2b | 9b（语音译语音）
     pause_on_silence: bool = True   # 静音自动暂停识别（省 CPU），有声音自动恢复
     punctuation: bool = True        # 为整句字幕补标点
+    audio_window_hwnd: int = 0      # 窗口声音：要捕捉声音的窗口
+    audio_window_pid: int = 0
+    audio_window_title: str = ""
 
 
 @dataclass
@@ -155,7 +168,7 @@ class AppSettings:
     hotkeys: HotkeySettings = field(default_factory=HotkeySettings)
     live_mt_mode: str = "quality"   # quality | fast | bili(-2b/-9b/-35b)
     screen_mt_mode: str = "quality"  # quality | fast | bili(-2b/-9b/-35b)
-    theme: str = "system"           # system | light | dark（旧值 blue/white 自动迁移）
+    theme: str = "system"           # system | light | dark | 国风配色 | 高对比度（见 ALLOWED_THEMES）
     models_dir: str = ""            # 自定义模型目录；空 = 默认 %LOCALAPPDATA%\\SimulTranslate\\models
     download_threads: int = 6       # 多线下载并发连接数（1 = 单线）
     auto_update: bool = True        # 启动时检查 GitHub Releases（仅 EXE）
@@ -171,6 +184,8 @@ class AppSettings:
     first_run_done: bool = False    # 首次运行向导是否已完成（或用户选择跳过）
     reduce_motion: bool = False     # 减少界面动画
     hotkey_banner_dismissed: bool = False  # 用户已关掉启动时的热键冲突提醒条
+    update_channel: str = "stable"  # stable | beta（beta 会收到预发布版本）
+    language: str = "zh"            # zh | en（界面语言，重启后生效）
 
     def save(self, path: Path | None = None) -> None:
         p = path or CONFIG_PATH
@@ -201,7 +216,7 @@ class AppSettings:
                 if k in valid and v is not None:
                     setattr(sub, k, v)
         cfg.last_region = data.get("last_region")
-        if data.get("theme") in ("system", "dark", "light", "blue", "white"):
+        if data.get("theme") in ALLOWED_THEMES:
             cfg.theme = data["theme"]
         if isinstance(data.get("auto_update"), bool):
             cfg.auto_update = data["auto_update"]
@@ -234,6 +249,10 @@ class AppSettings:
             cfg.reduce_motion = data["reduce_motion"]
         if isinstance(data.get("hotkey_banner_dismissed"), bool):
             cfg.hotkey_banner_dismissed = data["hotkey_banner_dismissed"]
+        if data.get("update_channel") in ("stable", "beta"):
+            cfg.update_channel = data["update_channel"]
+        if data.get("language") in ("zh", "en"):
+            cfg.language = data["language"]
         for key, attr in (("live_mt_mode", "live_mt_mode"), ("screen_mt_mode", "screen_mt_mode")):
             if data.get(key) in MT_MODES:
                 setattr(cfg, attr, data[key])

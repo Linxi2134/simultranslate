@@ -66,6 +66,7 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QTableWidget,
     QTableWidgetItem,
+    QTextBrowser,
     QToolTip,
     QVBoxLayout,
     QWidget,
@@ -102,7 +103,12 @@ FALLBACK_LANGS: list[tuple[str, str]] = [
     ("ru", "Русский"),
 ]
 
-SOURCE_LABELS = [("loopback", "系统声音"), ("mic", "麦克风"), ("file", "音频文件")]
+SOURCE_LABELS = [
+    ("loopback", "系统声音"),
+    ("mic", "麦克风"),
+    ("window", "窗口声音"),
+    ("file", "音频文件"),
+]
 POSITION_LABELS = [("bottom", "底部"), ("center", "居中"), ("top", "顶部"), ("custom", "自定义（拖动）")]
 MODEL_LABELS = [("asr", "ASR"), ("mt_fast", "快译"), ("mt", "MT"), ("ocr", "OCR"), ("tts", "TTS")]
 
@@ -767,6 +773,9 @@ class MainWindow(QMainWindow):
 
         super().__init__(parent)
         self.settings = settings
+        # 启动时的「是否首次运行」快照：向导完成后 first_run_done 会置 True，
+        # 但更新日志的 first_run 判断必须用启动时的值，否则新装用户也会看到「已更新到 …」。
+        self._first_run_at_start = not bool(getattr(settings, "first_run_done", False))
         self.live = live_controller
         self.screen = screen_controller
         self.auto_drive = True
@@ -869,6 +878,8 @@ class MainWindow(QMainWindow):
 
         self.log(f"{APP_NAME_CN} {VERSION} 界面就绪")
         self._theme_ready = True
+        # 语言要在语言/设备下拉与模型状态 chip 都填好之后再套一次（_build_ui 末尾那次覆盖不全）
+        self._apply_language_now()
 
     # ==================================================================
     # 构建 UI
@@ -1065,6 +1076,24 @@ class MainWindow(QMainWindow):
         self._nav_buttons[0].setChecked(True)
         self.stack.setCurrentIndex(0)
         self._refresh_nav_icons()
+        self._apply_language_now()
+
+    def _apply_language_now(self, root: QWidget | None = None) -> int:
+        """把静态界面文字翻成当前语言（目前只有 zh / en；默认 zh 为无操作）。"""
+        try:
+            from app.i18n import apply_language, normalize_language
+
+            lang = normalize_language(getattr(self.settings, "language", "zh"))
+            if lang == "zh":
+                return 0
+            target = root if root is not None else self
+            count = apply_language(target, lang)
+            if root is None:
+                self.log(f"界面语言：English（已翻译 {count} 处静态文本）")
+            return count
+        except Exception as exc:  # noqa: BLE001 - 翻译失败保持中文原样
+            log.debug("应用界面语言失败: %s", exc)
+            return 0
 
     # ------------------------------------------------------------ 标题栏
     def _build_titlebar(self) -> _TitleBar:
@@ -1079,6 +1108,21 @@ class MainWindow(QMainWindow):
         self._logo.setObjectName("LogoMark")
         self._logo.setFixedSize(26, 26)
         self._logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        try:
+            base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[2]))
+            logo_pm = QPixmap(str(base / "assets" / "app.png"))
+            if not logo_pm.isNull():
+                self._logo.setPixmap(
+                    logo_pm.scaled(
+                        26, 26,
+                        Qt.AspectRatioMode.KeepAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+                )
+                self._logo.setText("")
+                self._logo.setStyleSheet("background: transparent; border-radius: 6px;")
+        except Exception:  # noqa: BLE001 - 没有图标资产时退回文字 Logo
+            self._logo.setText("译")
         tb.addWidget(self._logo, 0, vcenter)
         tb.addSpacing(2)
 
@@ -1118,7 +1162,7 @@ class MainWindow(QMainWindow):
 
         self._btn_theme = _WinBtn("theme", self.titlebar)
         self._btn_theme.setObjectName("IconBtn")
-        self._btn_theme.setToolTip("外观：跟随系统 / 浅色 / 深色")
+        self._btn_theme.setToolTip("外观：跟随系统 / 浅色 / 深色 / 国风配色 / 高对比度")
         self._btn_theme.setAccessibleName("切换外观主题")
         self._btn_theme.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_theme.clicked.connect(self._show_theme_menu)
@@ -1323,8 +1367,18 @@ class MainWindow(QMainWindow):
         source_row.addWidget(self.btn_file, 0)
         grid.addLayout(source_row, 0, 1, 1, 3)
 
-        grid.addWidget(_form_label("设备", src_card), 1, 0)
-        self.cb_device = _ComboBox(src_card)
+        self.lbl_device = _form_label("设备", src_card)
+        grid.addWidget(self.lbl_device, 1, 0)
+        # 「设备」行与「音频窗口」行共用同一个格子，按音源显示其中一行
+        self._device_box = QWidget(src_card)
+        device_box_lay = QVBoxLayout(self._device_box)
+        device_box_lay.setContentsMargins(0, 0, 0, 0)
+        device_box_lay.setSpacing(0)
+        self._device_row = QWidget(self._device_box)
+        dev_row = QHBoxLayout(self._device_row)
+        dev_row.setContentsMargins(0, 0, 0, 0)
+        dev_row.setSpacing(8)
+        self.cb_device = _ComboBox(self._device_row)
         self.cb_device.setMinimumWidth(150)
         self.cb_device.setToolTip("采集设备；完整名称见下拉列表")
         # 下拉框的可视宽度不跟着最长的设备名走（否则整张卡片被撑宽），放不下就省略
@@ -1332,17 +1386,40 @@ class MainWindow(QMainWindow):
             QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
         )
         self.cb_device.setMinimumContentsLength(10)
-        self.btn_refresh_dev = QPushButton("刷新", src_card)
+        self.btn_refresh_dev = QPushButton("刷新", self._device_row)
         self.btn_refresh_dev.setObjectName("GhostBtn")
         self.btn_refresh_dev.setFixedWidth(64)
         self.btn_refresh_dev.clicked.connect(lambda: self._fill_devices(force=True))
         # 下拉框占满整行（设备名很长），刷新按钮贴在最右：右缘与下面几行对齐
-        dev_row = QHBoxLayout()
-        dev_row.setContentsMargins(0, 0, 0, 0)
-        dev_row.setSpacing(8)
         dev_row.addWidget(self.cb_device, 1)
         dev_row.addWidget(self.btn_refresh_dev, 0)
-        grid.addLayout(dev_row, 1, 1, 1, 3)
+        device_box_lay.addWidget(self._device_row)
+        # ---- 窗口声音：抓取指定窗口所在进程的声音（WASAPI 进程回环）----
+        self._audio_window_row = QWidget(self._device_box)
+        aw_row = QHBoxLayout(self._audio_window_row)
+        aw_row.setContentsMargins(0, 0, 0, 0)
+        aw_row.setSpacing(8)
+        self.cb_audio_window = _ComboBox(self._audio_window_row)
+        self.cb_audio_window.setToolTip(
+            "选择要抓取声音的窗口：只捕获该窗口所在进程播放的声音（浏览器/播放器/会议软件）；"
+            "若系统不支持进程回环，自动回退到该窗口所在的播放设备"
+        )
+        self.cb_audio_window.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.cb_audio_window.setMinimumContentsLength(8)
+        self.cb_audio_window.currentIndexChanged.connect(self._on_audio_window_selected)
+        self.btn_audio_window_refresh = QPushButton("刷新", self._audio_window_row)
+        self.btn_audio_window_refresh.setObjectName("GhostBtn")
+        self.btn_audio_window_refresh.setFixedWidth(64)
+        self.btn_audio_window_refresh.setToolTip("重新列出有标题的窗口")
+        self.btn_audio_window_refresh.clicked.connect(lambda: self._refresh_audio_windows())
+        aw_row.addWidget(self.cb_audio_window, 1)
+        aw_row.addWidget(self.btn_audio_window_refresh, 0)
+        device_box_lay.addWidget(self._audio_window_row)
+        self._audio_window_row.setVisible(False)
+        self._audio_win_pids: dict[int, tuple[int, str]] = {}
+        grid.addWidget(self._device_box, 1, 1, 1, 3)
 
         # 源/目标语言各占一行：挤在同一行时第二个标签会落在控件列中间，
         # 两个下拉宽度也不一样（198 / 116），整张卡片的右缘对不齐
@@ -2069,6 +2146,21 @@ class MainWindow(QMainWindow):
         self.cb_reduce_motion = QCheckBox("减少界面动画（字幕窗直接显隐，不做淡出）", appear_card)
         self.cb_reduce_motion.setToolTip("对动画敏感或远程桌面场景可开启；不影响功能")
         a_grid.addWidget(self.cb_reduce_motion, 1, 0, 1, 4)
+        a_grid.addWidget(_form_label("界面语言", appear_card), 2, 0)
+        self.cb_language = _ComboBox(appear_card)
+        try:
+            from app.i18n import LANGUAGES
+
+            for code, label in LANGUAGES:
+                self.cb_language.addItem(label, code)
+        except Exception:  # noqa: BLE001
+            self.cb_language.addItem("中文", "zh")
+            self.cb_language.addItem("English", "en")
+        self.cb_language.setToolTip(
+            "切换后重启程序生效。English 覆盖主窗口 / 首次使用向导的静态界面；"
+            "动态状态、日志与部分弹窗提示仍为中文（实验性）"
+        )
+        a_grid.addWidget(self.cb_language, 2, 1, 1, 3)
         appear_lay.addLayout(a_grid)
         lay.addWidget(appear_card)
 
@@ -2310,6 +2402,27 @@ class MainWindow(QMainWindow):
         )
         upd_row.addWidget(self.btn_release_page)
         upd_lay.addLayout(upd_row)
+
+        chan_row = QHBoxLayout()
+        chan_row.setSpacing(8)
+        chan_lbl = QLabel("更新通道", upd_card)
+        chan_lbl.setObjectName("Muted")
+        chan_row.addWidget(chan_lbl)
+        self.cb_update_channel = _ComboBox(upd_card)
+        self.cb_update_channel.addItem("稳定版（推荐）", "stable")
+        self.cb_update_channel.addItem("测试版（含预发布）", "beta")
+        self.cb_update_channel.setToolTip(
+            "稳定版只提示正式版本；测试版会同时收到 GitHub 上的预发布版本，可能不稳定"
+        )
+        self.cb_update_channel.setFixedWidth(190)
+        chan_row.addWidget(self.cb_update_channel)
+        chan_row.addStretch(1)
+        btn_changelog = QPushButton("查看更新日志", upd_card)
+        btn_changelog.setObjectName("LinkBtn")
+        btn_changelog.setToolTip("查看随程序附带的 CHANGELOG.md")
+        btn_changelog.clicked.connect(self._show_changelog)
+        chan_row.addWidget(btn_changelog)
+        upd_lay.addLayout(chan_row)
 
         upd_sub = QHBoxLayout()
         self.cb_auto_update = QCheckBox("启动时自动检查更新", upd_card)
@@ -2814,7 +2927,7 @@ class MainWindow(QMainWindow):
             return
         updater = getattr(self, "updater", None)
         if updater is not None and hasattr(self, "update_status"):
-            updater.check(manual=False)
+            updater.check(manual=False, channel=str(getattr(self.settings, "update_channel", "stable") or "stable"))
 
     def _check_update(self) -> None:
         updater = getattr(self, "updater", None)
@@ -2824,7 +2937,7 @@ class MainWindow(QMainWindow):
             return
         self.btn_check_update.setEnabled(False)
         self.update_status.setText("正在检查更新…")
-        updater.check(manual=True)
+        updater.check(manual=True, channel=str(getattr(self.settings, "update_channel", "stable") or "stable"))
         QTimer.singleShot(1500, lambda: self.btn_check_update.setEnabled(True))
 
     def _on_update_status(self, message: str) -> None:
@@ -2919,6 +3032,17 @@ class MainWindow(QMainWindow):
         dlg.setValue(0)
         self._update_progress = dlg
         self.btn_check_update.setEnabled(False)
+        try:
+            # 记下这次更新的版本与说明：重启后显示「更新内容」。
+            from app.whats_new import record_pending_release
+
+            record_pending_release(
+                str(getattr(info, "version", "") or ""),
+                str(getattr(info, "notes", "") or ""),
+                published_at=str(getattr(info, "published_at", "") or ""),
+            )
+        except Exception:  # noqa: BLE001 - 记录失败不影响更新
+            pass
         self.updater.install(info)
 
     def _on_update_progress(self, value: int) -> None:
@@ -3109,6 +3233,10 @@ class MainWindow(QMainWindow):
             self.btn_file.setText(Path(s.live.file_path).name)
             self.btn_file.setToolTip(s.live.file_path)
         self._on_source_changed()
+        if hasattr(self, "cb_audio_window"):
+            self._refresh_audio_windows(
+                select_hwnd=int(getattr(s.live, "audio_window_hwnd", 0) or 0)
+            )
 
         # 屏幕
         self.sb_interval.setValue(float(s.screen.interval_s))
@@ -3157,6 +3285,16 @@ class MainWindow(QMainWindow):
             self.cb_auto_install.setChecked(bool(getattr(s, "auto_install_update", False)))
             self.cb_auto_install.blockSignals(False)
             self.cb_auto_install.setEnabled(is_frozen())
+        if hasattr(self, "cb_update_channel"):
+            self.cb_update_channel.blockSignals(True)
+            self._select_data(
+                self.cb_update_channel, getattr(s, "update_channel", "stable") or "stable"
+            )
+            self.cb_update_channel.blockSignals(False)
+        if hasattr(self, "cb_language"):
+            self.cb_language.blockSignals(True)
+            self._select_data(self.cb_language, getattr(s, "language", "zh") or "zh")
+            self.cb_language.blockSignals(False)
 
         # 字幕
         sub = s.subtitle
@@ -3223,6 +3361,7 @@ class MainWindow(QMainWindow):
         self._update_metrics()
         self._update_nav_hint()
         self._update_hotkey_status()
+        self._apply_language_now()
 
     #: 兼容主程序可能使用的名字
     def reload_settings(self) -> None:
@@ -3525,6 +3664,7 @@ class MainWindow(QMainWindow):
         combo.blockSignals(False)
 
     def current_live_config(self) -> LiveConfig:
+        aw_hwnd, aw_pid, aw_title = self._audio_window_info()
         return LiveConfig(
             source=self.cb_source.currentData() or "loopback",
             device_id=self.cb_device.currentData() or "",
@@ -3538,6 +3678,9 @@ class MainWindow(QMainWindow):
             s2st_model=self.cb_s2st.currentData() or "",
             pause_on_silence=bool(getattr(self, "cb_live_silence", None) is None or self.cb_live_silence.isChecked()),
             punctuation=bool(getattr(self, "cb_live_punct", None) is None or self.cb_live_punct.isChecked()),
+            audio_window_hwnd=aw_hwnd,
+            audio_window_pid=aw_pid,
+            audio_window_title=aw_title,
         )
 
     def current_screen_config(self) -> ScreenConfig:
@@ -3628,6 +3771,10 @@ class MainWindow(QMainWindow):
             self.live_status.setText("请先选择音频文件")
             self.log("未选择音频文件")
             return
+        if cfg.source == "window" and not (cfg.audio_window_hwnd and cfg.audio_window_pid):
+            self.live_status.setText("请先选择要抓取声音的窗口")
+            self.log("未选择窗口声音来源")
+            return
         self.live.start(cfg)
         self._set_live_ui(True)
 
@@ -3652,7 +3799,12 @@ class MainWindow(QMainWindow):
         self.cb_tts.setEnabled(not running and not self.cb_s2st.currentData())
         self.cb_refine.setEnabled(True)
         self.cb_source.setEnabled(not running)
-        self.cb_device.setEnabled(not running and self.cb_source.currentData() != "file")
+        self.cb_device.setEnabled(
+            not running and self.cb_source.currentData() not in ("file", "window")
+        )
+        if hasattr(self, "cb_audio_window"):
+            self.cb_audio_window.setEnabled(not running)
+            self.btn_audio_window_refresh.setEnabled(not running)
         self.btn_file.setEnabled(not running)
         self.btn_refresh_dev.setEnabled(not running)
         self.cb_speech.setEnabled(not running)
@@ -4398,6 +4550,79 @@ class MainWindow(QMainWindow):
         lay.addLayout(row)
         dlg.exec()
 
+    def _show_changelog(self) -> None:
+        """显示随程序附带的完整更新日志（CHANGELOG.md）。"""
+        base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[2]))
+        text = ""
+        for cand in (base / "CHANGELOG.md", Path(__file__).resolve().parents[2] / "CHANGELOG.md"):
+            try:
+                if cand.is_file():
+                    text = cand.read_text(encoding="utf-8")
+                    break
+            except Exception:  # noqa: BLE001
+                continue
+        dlg = QDialog(self)
+        dlg.setWindowTitle("更新日志")
+        dlg.resize(780, 600)
+        lay = QVBoxLayout(dlg)
+        view = QTextBrowser(dlg)
+        view.setOpenExternalLinks(True)
+        view.setMarkdown(text or "未找到 CHANGELOG.md；请到发布页查看更新说明。")
+        lay.addWidget(view, 1)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        btn = QPushButton("关闭", dlg)
+        btn.setObjectName("PrimaryBtn")
+        btn.clicked.connect(dlg.accept)
+        row.addWidget(btn)
+        lay.addLayout(row)
+        dlg.exec()
+
+    # ------------------------------------------------------ 更新后显示更新内容
+    def _show_update_notes(self, payload: dict) -> None:
+        version = str(payload.get("version", "") or "")
+        notes = str(payload.get("notes", "") or "").strip()
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"更新内容 · v{version}")
+        dlg.resize(720, 560)
+        dlg.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+        lay = QVBoxLayout(dlg)
+        title = QLabel(f"已更新到 v{version}，本次更新内容如下：", dlg)
+        title.setObjectName("CardTitle")
+        title.setWordWrap(True)
+        lay.addWidget(title)
+        view = QTextBrowser(dlg)
+        view.setOpenExternalLinks(True)
+        view.setMarkdown(notes or "（此版本没有附带的更新说明）")
+        lay.addWidget(view, 1)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        btn = QPushButton("继续使用", dlg)
+        btn.setObjectName("PrimaryBtn")
+        btn.clicked.connect(dlg.accept)
+        row.addWidget(btn)
+        lay.addLayout(row)
+        dlg.exec()
+
+    def maybe_show_whats_new(self) -> None:
+        """启动时调用：刚更新过（或上次版本不同）就显示本次更新日志，只显示一次。"""
+        try:
+            wiz = getattr(self, "_first_run_wizard", None)
+            if wiz is not None and wiz.isVisible():
+                return  # 首次向导关闭后会再次调用
+            from app.whats_new import consume_whats_new
+
+            first_run = bool(
+                getattr(self, "_first_run_at_start", not bool(getattr(self.settings, "first_run_done", True)))
+            )
+            payload = consume_whats_new(VERSION, first_run=first_run)
+        except Exception as exc:  # noqa: BLE001 - 更新日志失败不影响启动
+            log.debug("读取更新日志失败: %s", exc)
+            return
+        if payload:
+            self.log(f"更新日志：v{payload.get('version', '')}")
+            self._show_update_notes(payload)
+
     def _export_diagnostics(self) -> None:
         """导出诊断包（版本 / 模型状态 / 显卡 / 日志尾部），用于反馈问题。"""
         try:
@@ -4461,6 +4686,7 @@ class MainWindow(QMainWindow):
             from app.ui.first_run import FirstRunWizard
 
             wiz = FirstRunWizard(self, model_status(), self._hotkey_lines_for_wizard())
+            self._apply_language_now(wiz)
         except Exception as exc:  # noqa: BLE001 - 向导模块缺失不影响使用
             log.debug("首次使用向导不可用: %s", exc)
             return
@@ -4479,6 +4705,7 @@ class MainWindow(QMainWindow):
             self.settings.save()
         except Exception:  # noqa: BLE001
             pass
+        QTimer.singleShot(800, self.maybe_show_whats_new)
 
     def _on_first_run_open_models(self, wizard) -> None:
         self.settings.first_run_done = True
@@ -4492,6 +4719,7 @@ class MainWindow(QMainWindow):
             pass
         self._switch_page(2)
         self.log("首次使用向导：已打开模型页")
+        QTimer.singleShot(800, self.maybe_show_whats_new)
 
     def _on_first_run_start_live(self, wizard) -> None:
         self.settings.first_run_done = True
@@ -4505,6 +4733,7 @@ class MainWindow(QMainWindow):
             pass
         self._switch_page(0)
         QTimer.singleShot(0, self.toggle_live)
+        QTimer.singleShot(1200, self.maybe_show_whats_new)
 
     def _reopen_first_run(self) -> None:
         self.settings.first_run_done = False
@@ -4574,6 +4803,10 @@ class MainWindow(QMainWindow):
         s.live.pause_on_silence = bool(
             getattr(self, "cb_live_silence", None) is None or self.cb_live_silence.isChecked()
         )
+        aw_hwnd, aw_pid, aw_title = self._selected_audio_window()
+        s.live.audio_window_hwnd = aw_hwnd
+        s.live.audio_window_pid = aw_pid
+        s.live.audio_window_title = aw_title
         s.live.file_path = getattr(self, "_audio_file", "") or s.live.file_path
 
         s.screen.interval_s = float(self.sb_interval.value())
@@ -4602,6 +4835,12 @@ class MainWindow(QMainWindow):
         s.ui_preset = self.cb_ui_preset.currentData() or "standard"
         s.auto_update = bool(self.cb_auto_update.isChecked())
         s.auto_install_update = bool(self.cb_auto_install.isChecked())
+        s.update_channel = (
+            self.cb_update_channel.currentData() if hasattr(self, "cb_update_channel") else None
+        ) or "stable"
+        old_language = str(getattr(s, "language", "zh") or "zh")
+        if hasattr(self, "cb_language"):
+            s.language = self.cb_language.currentData() or "zh"
         s.theme = (
             self.cb_theme.currentData() if getattr(self, "cb_theme", None) else None
         ) or s.theme
@@ -4634,6 +4873,9 @@ class MainWindow(QMainWindow):
             self.settings_hint.setText(f"保存失败：{exc}")
             self.log(f"配置保存失败：{exc}")
         self.apply_settings()
+        if str(getattr(s, "language", "zh") or "zh") != old_language:
+            self.settings_hint.setText("配置已保存；界面语言将在重启程序后生效")
+            self.log(f"界面语言已改为 {s.language}，重启程序后生效")
         if self.hotkeys is not None:
             try:
                 self.hotkeys.reload(self.hotkey_mapping())
@@ -4721,9 +4963,10 @@ class MainWindow(QMainWindow):
             self._set_theme(str(key))
 
     def _set_theme(self, key: str) -> None:
-        """切换界面主题：system / light / dark（兼容旧的 blue / white 键）。"""
+        """切换界面主题：system / light / dark / 国风配色 / 高对比度（兼容旧的 blue / white 键）。"""
         key = {"blue": "dark", "white": "light"}.get(key, key)
-        if key not in ("system", "light", "dark"):
+        valid = {k for k, _label in theme.THEME_CHOICES}
+        if key not in valid:
             key = theme.DEFAULT_THEME
         resolved = theme.resolve_name(key)
         changed = resolved != theme.theme_name() or key != theme.theme_choice()
@@ -4835,8 +5078,155 @@ class MainWindow(QMainWindow):
     def _on_source_changed(self, *args) -> None:
         source = self.cb_source.currentData()
         self.btn_file.setVisible(source == "file")
-        self.cb_device.setEnabled(source != "file")
+        is_window = source == "window"
+        self.cb_device.setEnabled(source not in ("file", "window"))
+        if hasattr(self, "_device_row"):
+            self._device_row.setVisible(not is_window)
+            self._audio_window_row.setVisible(is_window)
+            self.lbl_device.setText("音频窗口" if is_window else "设备")
+        if is_window and hasattr(self, "cb_audio_window"):
+            self._refresh_audio_windows()
         self._fill_devices()
+
+    # ------------------------------------------------------ 窗口声音（按窗口抓取音频）
+    def _selected_audio_window(self) -> tuple[int, int, str]:
+        """当前下拉选中的窗口 → (hwnd, pid, title)；不管当前音源是什么。"""
+        combo = getattr(self, "cb_audio_window", None)
+        if combo is None:
+            return (
+                int(getattr(self.settings.live, "audio_window_hwnd", 0) or 0),
+                int(getattr(self.settings.live, "audio_window_pid", 0) or 0),
+                str(getattr(self.settings.live, "audio_window_title", "") or ""),
+            )
+        try:
+            hwnd = int(combo.currentData() or 0)
+        except (TypeError, ValueError):
+            hwnd = 0
+        if not hwnd:
+            return 0, 0, ""
+        pids = getattr(self, "_audio_win_pids", {}) or {}
+        pid, title = pids.get(
+            hwnd,
+            (
+                int(getattr(self.settings.live, "audio_window_pid", 0) or 0),
+                str(getattr(self.settings.live, "audio_window_title", "") or combo.currentText()),
+            ),
+        )
+        if not title:
+            title = combo.currentText()
+        return hwnd, int(pid or 0), str(title)
+
+    def _audio_window_info(self) -> tuple[int, int, str]:
+        """当前音源是「窗口声音」时返回 (hwnd, pid, title)，否则 (0, 0, "")。"""
+        if self.cb_source.currentData() != "window":
+            return 0, 0, ""
+        return self._selected_audio_window()
+
+    def _refresh_audio_windows(self, select_hwnd: int | None = None) -> None:
+        """重新枚举可抓取声音的窗口；保留/恢复上次选择，窗口消失时清空选择。"""
+        combo = getattr(self, "cb_audio_window", None)
+        if combo is None:
+            return
+        wins: list = []
+        try:
+            from app.engine.window_capture import list_windows
+
+            wins = list(list_windows(exclude_pids={os.getpid()}))
+        except Exception as exc:  # noqa: BLE001 - 枚举失败时只保留占位项
+            log.debug("枚举音频窗口失败: %s", exc)
+            wins = []
+        if select_hwnd is None:
+            select_hwnd = int(combo.currentData() or 0) or int(
+                getattr(self.settings.live, "audio_window_hwnd", 0) or 0
+            )
+        remembered = int(getattr(self.settings.live, "audio_window_hwnd", 0) or 0)
+        pids: dict[int, tuple[int, str]] = {}
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItem("选择要抓取声音的窗口…", 0)
+        for w in wins:
+            try:
+                hwnd = int(getattr(w, "hwnd", 0) or 0)
+                pid = int(getattr(w, "pid", 0) or 0)
+                title = str(getattr(w, "title", "") or "").strip()
+                proc = str(getattr(w, "process", "") or "").strip()
+            except Exception:  # noqa: BLE001
+                continue
+            if not hwnd or not pid or not title:
+                continue
+            label = f"{title}（{proc}）" if proc else title
+            combo.addItem(label[:80], hwnd)
+            pids[hwnd] = (pid, title)
+        self._audio_win_pids = pids
+        idx = combo.findData(int(select_hwnd or 0)) if select_hwnd else -1
+        if select_hwnd and idx < 0:
+            combo.setCurrentIndex(0)
+            self.settings.live.audio_window_hwnd = 0
+            self.settings.live.audio_window_pid = 0
+            self.settings.live.audio_window_title = ""
+            if remembered:
+                self.log("之前选择的窗口声音来源已关闭，请重新选择窗口")
+        else:
+            combo.setCurrentIndex(idx if idx >= 0 else 0)
+            if combo.currentData():
+                pid, title = pids.get(int(combo.currentData()), (0, combo.currentText()))
+                self.settings.live.audio_window_hwnd = int(combo.currentData())
+                self.settings.live.audio_window_pid = int(pid or 0)
+                self.settings.live.audio_window_title = str(title)
+        combo.blockSignals(False)
+        self._sync_audio_window_tooltip()
+
+    def _on_audio_window_selected(self, _index: int = 0) -> None:
+        if self._applying_settings or not hasattr(self, "cb_audio_window"):
+            return
+        combo = self.cb_audio_window
+        try:
+            hwnd = int(combo.currentData() or 0)
+        except (TypeError, ValueError):
+            hwnd = 0
+        if hwnd:
+            alive = True
+            try:
+                from app.engine.window_capture import is_window
+
+                alive = bool(is_window(hwnd))
+            except Exception:  # noqa: BLE001
+                alive = True
+            if not alive:
+                combo.blockSignals(True)
+                combo.setCurrentIndex(0)
+                combo.blockSignals(False)
+                self.settings.live.audio_window_hwnd = 0
+                self.settings.live.audio_window_pid = 0
+                self.settings.live.audio_window_title = ""
+                self.log("所选窗口已关闭，请重新选择窗口声音来源")
+                self._sync_audio_window_tooltip()
+                return
+            pid, title = (getattr(self, "_audio_win_pids", {}) or {}).get(
+                hwnd, (0, str(combo.currentText()))
+            )
+            self.settings.live.audio_window_hwnd = hwnd
+            self.settings.live.audio_window_pid = int(pid or 0)
+            self.settings.live.audio_window_title = str(title)
+            self.log(f"窗口声音：{title}")
+        else:
+            self.settings.live.audio_window_hwnd = 0
+            self.settings.live.audio_window_pid = 0
+            self.settings.live.audio_window_title = ""
+        self._sync_audio_window_tooltip()
+
+    def _sync_audio_window_tooltip(self) -> None:
+        combo = getattr(self, "cb_audio_window", None)
+        if combo is None:
+            return
+        base = (
+            "选择要抓取声音的窗口：只捕获该窗口所在进程播放的声音（浏览器/播放器/会议软件）；"
+            "若系统不支持进程回环，自动回退到该窗口所在的播放设备"
+        )
+        if combo.currentData():
+            combo.setToolTip(f"{combo.currentText()}\n{base}")
+        else:
+            combo.setToolTip(base)
 
     def _choose_audio_file(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -4852,7 +5242,7 @@ class MainWindow(QMainWindow):
         source = self.cb_source.currentData() or "loopback"
         current = select_id or (self.cb_device.currentData() or "")
         devices: list = []
-        if source != "file":
+        if source not in ("file", "window"):
             devices = self._load_devices()
         self.cb_device.blockSignals(True)
         self.cb_device.clear()
@@ -5089,21 +5479,33 @@ class MainWindow(QMainWindow):
 
             if not QSystemTrayIcon.isSystemTrayAvailable():
                 return
-            pm = QPixmap(32, 32)
-            pm.fill(Qt.GlobalColor.transparent)
-            painter = QPainter(pm)
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            painter.setBrush(QColor(theme.PRIMARY))
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawRoundedRect(0, 0, 32, 32, 8, 8)
-            painter.setPen(QColor("#0b1220"))
-            f = QFont(theme.font_family())
-            f.setPixelSize(19)
-            f.setBold(True)
-            painter.setFont(f)
-            painter.drawText(pm.rect(), Qt.AlignmentFlag.AlignCenter, "译")
-            painter.end()
-            tray = QSystemTrayIcon(QIcon(pm), self)
+            tray_icon: QIcon | None = None
+            try:
+                base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[2]))
+                ico_path = base / "assets" / "app.ico"
+                if ico_path.exists():
+                    maybe = QIcon(str(ico_path))
+                    if not maybe.isNull():
+                        tray_icon = maybe
+            except Exception:  # noqa: BLE001 - 图标读取失败时用自绘兜底
+                tray_icon = None
+            if tray_icon is None:
+                pm = QPixmap(32, 32)
+                pm.fill(Qt.GlobalColor.transparent)
+                painter = QPainter(pm)
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                painter.setBrush(QColor(theme.PRIMARY))
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.drawRoundedRect(0, 0, 32, 32, 8, 8)
+                painter.setPen(QColor("#0b1220"))
+                f = QFont(theme.font_family())
+                f.setPixelSize(19)
+                f.setBold(True)
+                painter.setFont(f)
+                painter.drawText(pm.rect(), Qt.AlignmentFlag.AlignCenter, "译")
+                painter.end()
+                tray_icon = QIcon(pm)
+            tray = QSystemTrayIcon(tray_icon, self)
             from PySide6.QtWidgets import QMenu
 
             menu = QMenu(self)
@@ -5115,6 +5517,7 @@ class MainWindow(QMainWindow):
             menu.addAction("屏幕翻译一次", self.screen_once)
             menu.addSeparator()
             menu.addAction("退出", self._quit_app)
+            self._apply_language_now(menu)
             tray.setContextMenu(menu)
             tray.setToolTip(APP_NAME_CN)
             tray.activated.connect(

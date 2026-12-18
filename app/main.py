@@ -151,6 +151,26 @@ def _schedule_first_run(win) -> None:
         log.exception("首次运行向导调度失败")
 
 
+def _schedule_whats_new(win) -> None:
+    """窗口显示后延迟检查「更新后显示更新日志」；是否显示由 app.whats_new 决定。"""
+    callback = getattr(win, "maybe_show_whats_new", None)
+    if not callable(callback):
+        return
+
+    def _invoke() -> None:
+        try:
+            callback()
+        except Exception:  # noqa: BLE001 - 更新日志异常不影响主流程
+            log.exception("更新日志显示失败")
+
+    try:
+        from PySide6.QtCore import QTimer
+
+        QTimer.singleShot(1800, _invoke)
+    except Exception:  # noqa: BLE001
+        log.exception("更新日志调度失败")
+
+
 def _show_window_from_other_instance(win) -> None:
     """另一个实例请求唤起时显示主窗口（优先 on_external_show，其次从托盘恢复）。"""
     if win is None:
@@ -373,6 +393,44 @@ def main(argv: list[str] | None = None) -> int:
                 pass
             return 0
 
+    # ---- 启动加载动画（Splash）-------------------------------------------
+    # 在创建主窗口（读配置/建控件/导入引擎）之前先显示，窗口 shown 后淡出关闭。
+    # --offscreen 不显示；任何失败都只记日志，不阻塞启动。
+    splash = None
+    if not args.offscreen:
+        try:
+            # 先按用户保存的主题套一次，深色/国风用户第一帧看到的就是正确配色；
+            # Application 里再 apply 一次无副作用。
+            from app.ui import theme as _theme
+
+            _theme.apply(app, AppSettings.load().theme)
+        except Exception:  # noqa: BLE001
+            log.exception("启动画面主题预加载失败")
+        try:
+            from app.ui.splash import SplashScreen
+
+            logo = None
+            try:
+                from pathlib import Path
+                from PySide6.QtGui import QIcon
+
+                icon_path = (
+                    Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[1]))
+                    / "assets" / "app.ico"
+                )
+                if icon_path.exists():
+                    logo = QIcon(str(icon_path))
+            except Exception:  # noqa: BLE001
+                logo = None
+            splash = SplashScreen(APP_NAME_CN, VERSION, logo=logo)
+            splash.set_status("正在加载界面与模型…")
+            splash.set_progress(None)
+            splash.start()
+            app.processEvents()
+        except Exception:  # noqa: BLE001
+            log.exception("启动画面创建失败，继续正常启动")
+            splash = None
+
     obj = Application(app, args)
 
     if instance is not None:
@@ -398,6 +456,15 @@ def main(argv: list[str] | None = None) -> int:
         return app.exec()
 
     obj.win.show()
+    if splash is not None:
+        try:
+            splash.finish_with(obj.win)
+        except Exception:  # noqa: BLE001
+            log.exception("关闭启动画面失败")
+            try:
+                splash.finish()
+            except Exception:  # noqa: BLE001
+                pass
     # 窗口显示后再用真实 HWND 注册全局热键（覆盖 bind_hotkeys 中的临时注册）
     try:
         obj.hotkeys.register(int(obj.win.winId()))
@@ -417,6 +484,7 @@ def main(argv: list[str] | None = None) -> int:
         obj.win.hide()
     # 首次运行向导：窗口显示后延迟调度（offscreen 已在上方提前返回，不弹任何对话框）
     _schedule_first_run(obj.win)
+    _schedule_whats_new(obj.win)
     return app.exec()
 
 

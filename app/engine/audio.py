@@ -1,4 +1,4 @@
-"""音频采集：系统声音（WASAPI loopback）/ 麦克风 / WAV 文件。
+"""音频采集：系统声音（WASAPI loopback）/ 麦克风 / WAV 文件 / 窗口声音。
 
 契约（docs/ARCH.md）::
 
@@ -10,6 +10,9 @@
     class LoopbackSource(AudioSource): __init__(device=None, block_ms: int = 100)
     class MicSource(AudioSource):      __init__(device=None, block_ms: int = 100)
     class WavFileSource(AudioSource):  __init__(path: str, realtime: bool = True, block_ms: int = 100)
+    class WindowAudioSource(AudioSource):  # 见 window_audio.py；按窗口/进程抓声音
+        __init__(hwnd: int = 0, pid: int = 0, title: str = "", block_ms: int = 100,
+                 allow_fallback: bool = True)
 
 实现要点：
 - 后台采集线程 + ``queue.Queue`` 缓冲，``read()`` 非阻塞（超时返回 None；
@@ -51,6 +54,7 @@ __all__ = [
     "LoopbackSource",
     "MicSource",
     "WavFileSource",
+    "WindowAudioSource",  # noqa: F822 - 由模块级 __getattr__ 懒导出（避免与 window_audio 循环导入）
 ]
 
 
@@ -564,13 +568,34 @@ def create_source(
     device_id: str = "",
     file_path: str = "",
     block_ms: int = 100,
+    *,
+    audio_window_hwnd: int = 0,
+    audio_window_pid: int = 0,
+    audio_window_title: str = "",
+    allow_fallback: bool = True,
 ) -> AudioSource:
-    """按 LiveConfig.source 造音源：loopback | mic | file。"""
+    """按 LiveConfig.source 造音源：loopback | mic | file | window。
+
+    ``window`` 的附加参数均为关键字参数（旧调用方只传前四个位置参数，不受影响）：
+    ``audio_window_hwnd`` / ``audio_window_pid`` 指定要抓声音的窗口或进程，
+    ``audio_window_title`` 仅用于日志，``allow_fallback=False`` 时禁止回退到扬声器。
+    """
     kind = (source or "loopback").lower()
     if kind == "file":
         if not file_path:
             raise RuntimeError("file 音源需要提供 file_path")
         return WavFileSource(file_path, realtime=True, block_ms=block_ms)
+    if kind == "window":
+        # 懒导入：audio ↔ window_audio 不形成模块级循环依赖
+        from app.engine.window_audio import WindowAudioSource
+
+        return WindowAudioSource(
+            hwnd=audio_window_hwnd,
+            pid=audio_window_pid,
+            title=audio_window_title,
+            block_ms=block_ms,
+            allow_fallback=allow_fallback,
+        )
     # 只按对应类型找设备；保存的 id 失效时传 None，让构造器回退默认设备
     device = find_device(device_id, include_loopback=(kind != "mic")) if device_id else None
     if kind == "mic":
@@ -578,6 +603,20 @@ def create_source(
     if kind == "loopback":
         return LoopbackSource(device=device, block_ms=block_ms)
     raise RuntimeError(f"未知音源类型: {source}")
+
+
+def __getattr__(name: str):
+    """懒导出 ``WindowAudioSource``：真正访问时才导入 window_audio。
+
+    这样 ``audio.WindowAudioSource`` / ``from app.engine.audio import WindowAudioSource``
+    与旧代码兼容，同时避免 audio ↔ window_audio 的模块级循环导入，且 numpy-only 环境
+    不会因导入 audio 而多加载任何东西。
+    """
+    if name == "WindowAudioSource":
+        from app.engine.window_audio import WindowAudioSource
+
+        return WindowAudioSource
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def collect(src: AudioSource, seconds: float, timeout: float = 0.2) -> np.ndarray:

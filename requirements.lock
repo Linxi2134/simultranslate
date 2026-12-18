@@ -8,6 +8,8 @@
 # requirements.txt 中的版本范围才是需要维护的声明。
 
 altgraph==0.17.5
+
+altgraph==0.17.5
 anyio==4.16.0
 cffi==2.1.1
 click==8.5.1
@@ -33,6 +35,9 @@ packaging==26.3
 pefile==2024.8.26
 pillow==13.0.0
 protobuf==7.36.2
+psutil==7.2.2
+proc-tap==1.1.1
+pycaw==20260927
 pyclipper==1.4.0
 pycparser==3.12
 pyinstaller==6.22.3

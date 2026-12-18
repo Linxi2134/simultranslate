@@ -55,8 +55,8 @@ def _parse_args() -> argparse.Namespace:
     ap.add_argument(
         "--theme",
         default="system",
-        choices=["system", "light", "dark"],
-        help="截图使用的主题",
+        help="截图使用的主题：system / light / dark，或 theme.THEME_CHOICES 里的任一主题 id"
+        "（如 shiliu、ziluolan、dongfang、contrast_light、contrast_dark 等）",
     )
     ap.add_argument(
         "--docs",

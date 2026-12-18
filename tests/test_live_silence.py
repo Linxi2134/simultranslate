@@ -13,6 +13,7 @@ import queue
 import sys
 import threading
 import time
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -41,6 +42,10 @@ except Exception:  # noqa: BLE001
 
 SILENCE = np.zeros(1600, dtype=np.float32)  # 100ms @16k，RMS=0
 LOUD = np.full(1600, 0.2, dtype=np.float32)  # RMS=0.2 ≈ -14 dBFS，远高于恢复阈值
+# 低增益人声/小音量回放：RMS 0.006–0.008 ≈ -44.4 ~ -41.9 dBFS（旧恢复阈值 0.01 达不到）
+QUIET_A = np.full(1600, 0.006, dtype=np.float32)
+QUIET_B = np.full(1600, 0.007, dtype=np.float32)
+QUIET_C = np.full(1600, 0.008, dtype=np.float32)
 
 
 # ------------------------------------------------------------------ 测试替身
@@ -86,6 +91,29 @@ class LevelEvents(Events):
 
     def level(self, value) -> None:
         self.levels.append(float(value))
+
+
+class FakeClock:
+    """可手动推进的假单调时钟；用来替换 live_pipeline 里的 time.monotonic。"""
+
+    def __init__(self, start: float | None = None) -> None:
+        self.t = time.monotonic() if start is None else float(start)
+
+    def __call__(self) -> float:
+        return self.t
+
+
+class TimedEvents(Events):
+    """额外记录每条 status 发出时的假时钟读数（验证无声音提示出现的时机）。"""
+
+    def __init__(self, clock: FakeClock) -> None:
+        super().__init__()
+        self.clock = clock
+        self.status_times: list[tuple[str, float]] = []
+
+    def status(self, message) -> None:
+        super().status(message)
+        self.status_times.append((str(message), float(self.clock.t)))
 
 
 class FakeStream:
@@ -211,6 +239,32 @@ class BlockingSilenceQueue:
 
     def put_nowait(self, item) -> None:
         self._q.put_nowait(item)
+
+
+class ClockedQueue:
+    """按 (item, dt) 依次返回的假 _audio_q；dt 只推进假时钟，不真实 sleep。"""
+
+    def __init__(self, items, clock: FakeClock) -> None:
+        self.items = list(items)
+        self.clock = clock
+
+    def get(self, timeout=None):
+        item, dt = self.items.pop(0)
+        self.clock.t += float(dt)
+        return item
+
+    def put_nowait(self, item) -> None:
+        self.items.append((item, 0.0))
+
+
+def run_with_clock(pipe: LivePipeline, items, clock: FakeClock | None = None) -> FakeClock:
+    """用假时钟同步跑一遍 _run_loop_body：items = [(chunk, dt), ...]，dt 累加到假时钟。"""
+    clock = clock if clock is not None else FakeClock()
+    pipe._audio_q = ClockedQueue(items, clock)
+    fake_time = types.SimpleNamespace(monotonic=clock, perf_counter=time.perf_counter)
+    with mock.patch.object(LP, "time", fake_time):
+        pipe._run_loop_body()
+    return clock
 
 
 def make_pipeline(events=None, **cfg_overrides) -> LivePipeline:
@@ -357,7 +411,7 @@ class CaptureLevelTest(unittest.TestCase):
 # ------------------------------------------------------------------ 静音门控纯逻辑
 class SilenceGateTest(unittest.TestCase):
     def test_requires_sustained_continuous_silence(self) -> None:
-        gate = _SilenceGate(threshold=0.003, resume=0.01, pause_s=6.0)
+        gate = _SilenceGate(threshold=0.003, resume=0.005, pause_s=6.0)
         self.assertIsNone(gate.feed(0.0, 0.0))
         self.assertIsNone(gate.feed(0.0, 5.99))
         self.assertIsNone(gate.feed(0.02, 6.5))  # 中途有声音：静音计时清零
@@ -366,59 +420,153 @@ class SilenceGateTest(unittest.TestCase):
         self.assertEqual(gate.feed(0.0, 13.0), "pause")
         self.assertTrue(gate.paused)
 
-    def test_pause_fires_once_then_resume_with_hysteresis(self) -> None:
-        gate = _SilenceGate(threshold=0.003, resume=0.01, pause_s=6.0)
+    def test_pause_fires_once_then_resume_needs_consecutive_loud_blocks(self) -> None:
+        gate = _SilenceGate(
+            threshold=0.003, resume=0.01, pause_s=6.0, resume_blocks=2, hold_s=0.0
+        )
         gate.feed(0.0, 0.0)
         self.assertEqual(gate.feed(0.0, 6.0), "pause")
         for t in (6.1, 7.0, 100.0):
             self.assertIsNone(gate.feed(0.0, t))
-        self.assertIsNone(gate.feed(0.005, 101.0))  # 高于静音阈值但不到恢复阈值：仍暂停
+        # 高于静音阈值但低于恢复阈值：仍暂停（滞回）
+        self.assertIsNone(gate.feed(0.005, 101.0))
         self.assertTrue(gate.paused)
-        self.assertEqual(gate.feed(0.01, 102.0), "resume")  # 达到恢复阈值即恢复
+        self.assertIsNone(gate.feed(0.009, 101.1))
+        self.assertTrue(gate.paused)
+        # 单块达到恢复阈值不算（挡住一次爆音/点击），必须连续 2 块
+        self.assertIsNone(gate.feed(0.01, 101.2))
+        self.assertEqual(gate.loud_run, 1)
+        self.assertTrue(gate.paused)
+        self.assertIsNone(gate.feed(0.002, 101.3))  # 中间夹弱块：连续计数清零
+        self.assertEqual(gate.loud_run, 0)
+        self.assertTrue(gate.paused)
+        self.assertIsNone(gate.feed(0.01, 101.4))
+        self.assertEqual(gate.loud_run, 1)
+        self.assertEqual(gate.feed(0.01, 101.5), "resume")  # 连续第 2 块才恢复
         self.assertFalse(gate.paused)
+        self.assertEqual(gate.loud_run, 0)
         self.assertIsNone(gate.feed(0.2, 103.0))  # 只报一次 resume
         # 恢复后重新累计：再次静音 6 秒才会再次 pause
         self.assertIsNone(gate.feed(0.0, 104.0))
         self.assertIsNone(gate.feed(0.0, 109.99))
         self.assertEqual(gate.feed(0.0, 110.0), "pause")
 
+    def test_defaults_lower_resume_level_for_quiet_speech(self) -> None:
+        """默认恢复阈值降到 0.004（≈-48 dBFS）：RMS 0.006–0.008 的安静语音能恢复。"""
+        self.assertGreater(LP.SILENCE_RESUME_RMS, LP.SILENCE_RMS_THRESHOLD)  # 保留滞回
+        self.assertLessEqual(LP.SILENCE_RESUME_RMS, 0.006)  # 低增益人声必须能达到
+        self.assertIn(LP.SILENCE_RESUME_BLOCKS, (2, 3))
+        gate = _SilenceGate()
+        self.assertAlmostEqual(gate.threshold, 0.003)
+        self.assertAlmostEqual(gate.resume, 0.004)
+        self.assertEqual(gate.resume_blocks, LP.SILENCE_RESUME_BLOCKS)
+        gate.feed(0.0, 0.0)
+        self.assertEqual(gate.feed(0.0, 6.0), "pause")
+        # 只有 0.0035（高于静音阈值、低于恢复阈值）：再久也不恢复
+        for i in range(10):
+            self.assertIsNone(gate.feed(0.0035, 7.0 + i * 0.1))
+        self.assertTrue(gate.paused)
+        # 安静语音 0.006–0.007：连续两块即恢复
+        self.assertIsNone(gate.feed(0.006, 8.0))
+        self.assertEqual(gate.loud_run, 1)
+        self.assertEqual(gate.feed(0.007, 8.1), "resume")
+        self.assertFalse(gate.paused)
+        self.assertEqual(gate.loud_run, 0)
+
+    def test_resume_threshold_has_relative_floor(self) -> None:
+        """恢复阈值 = max(下限, 静音阈值 × 1.33)：阈值调高时自动抬高，不会和静音阈值贴死。"""
+        gate = _SilenceGate(
+            threshold=0.01, resume=0.005, pause_s=1.0, resume_blocks=2, hold_s=0.0
+        )
+        self.assertAlmostEqual(gate.resume, 0.0133)
+        gate.feed(0.0, 0.0)
+        self.assertEqual(gate.feed(0.0, 1.0), "pause")
+        for t in (2.0, 2.1, 2.2):
+            self.assertIsNone(gate.feed(0.012, t))  # 高于静音阈值、低于相对恢复阈值 0.0133：仍暂停
+        self.assertTrue(gate.paused)
+        self.assertIsNone(gate.feed(0.014, 3.0))
+        self.assertEqual(gate.feed(0.014, 3.1), "resume")
+        self.assertFalse(gate.paused)
+        # 阈值调低时恢复阈值保留下限 0.004
+        low = _SilenceGate(threshold=0.001, resume=0.004, pause_s=1.0)
+        self.assertAlmostEqual(low.resume, 0.004)
+
     def test_threshold_is_strictly_below(self) -> None:
-        gate = _SilenceGate(threshold=0.003, resume=0.01, pause_s=1.0)
+        gate = _SilenceGate(threshold=0.003, resume=0.005, pause_s=1.0)
         gate.feed(0.0, 0.0)
         # 恰好等于阈值算"有声"：清零静音计时
         self.assertIsNone(gate.feed(0.003, 0.8))
         self.assertIsNone(gate.feed(0.0, 1.0))
         self.assertEqual(gate.feed(0.0, 2.0), "pause")
 
-    def test_reset_clears_state(self) -> None:
-        gate = _SilenceGate(pause_s=1.0)
+    def test_holdoff_after_resume_prevents_ping_pong(self) -> None:
+        """恢复后有保护期：期间持续静音也不暂停；保护期结束还需重新连续静音 pause_s 秒。"""
+        gate = _SilenceGate(
+            threshold=0.003, resume=0.005, pause_s=1.0, resume_blocks=2, hold_s=3.0
+        )
         gate.feed(0.0, 0.0)
-        gate.feed(0.0, 1.0)
+        self.assertEqual(gate.feed(0.0, 1.0), "pause")
+        self.assertIsNone(gate.feed(0.006, 2.0))  # 候选 1
+        self.assertEqual(gate.feed(0.006, 2.5), "resume")  # 候选 2 → 恢复，保护到 5.5
+        self.assertAlmostEqual(gate.hold_until, 5.5)
+        # 保护期内持续静音（时长已超过 pause_s=1s）也不暂停、不累计
+        for t in (2.6, 3.0, 4.0, 5.0, 5.49):
+            self.assertIsNone(gate.feed(0.0, t))
+            self.assertFalse(gate.paused)
+            self.assertIsNone(gate.silent_since)
+        # 保护期结束后重新累计：再连续静音 1s 才再次暂停
+        self.assertIsNone(gate.feed(0.0, 5.5))
+        self.assertIsNone(gate.feed(0.0, 6.0))  # 只静音了 0.5s：还不够
+        self.assertFalse(gate.paused)
+        self.assertEqual(gate.feed(0.0, 6.5), "pause")
         self.assertTrue(gate.paused)
+
+    def test_configure_and_reset(self) -> None:
+        gate = _SilenceGate(
+            threshold=0.003, resume=0.005, pause_s=1.0, resume_blocks=2, hold_s=1.0
+        )
+        gate.feed(0.0, 0.0)
+        self.assertEqual(gate.feed(0.0, 1.0), "pause")
+        self.assertIsNone(gate.feed(0.006, 1.5))
+        self.assertEqual(gate.loud_run, 1)
+        self.assertEqual(gate.feed(0.006, 1.6), "resume")  # 连续第 2 块 → 恢复并进入保护期
+        self.assertFalse(gate.paused)
+        self.assertIsNotNone(gate.hold_until)
+        # 运行中调参（configure）：恢复阈值随静音阈值联动
+        gate.configure(threshold=0.01, resume=0.005, pause_s=1.0, resume_blocks=2, hold_s=0.0)
+        self.assertAlmostEqual(gate.resume, 0.0133)
         gate.reset()
         self.assertFalse(gate.paused)
         self.assertIsNone(gate.silent_since)
-        self.assertIsNone(gate.feed(0.0, 500.0))  # 新一轮需要重新累计 1 秒
+        self.assertEqual(gate.loud_run, 0)
+        self.assertIsNone(gate.hold_until)
+        # reset 后重新累计：1 秒静音才暂停，且按新的恢复阈值 0.0133 判定
+        self.assertIsNone(gate.feed(0.0, 500.0))
         self.assertEqual(gate.feed(0.0, 501.0), "pause")
-
+        self.assertIsNone(gate.feed(0.012, 502.0))
+        self.assertTrue(gate.paused)
+        self.assertIsNone(gate.feed(0.014, 503.0))
+        self.assertEqual(gate.feed(0.014, 503.1), "resume")
+        self.assertFalse(gate.paused)
 
 # ------------------------------------------------------------------ 静音门控接进 ASR 循环
 class SilenceRunLoopTest(unittest.TestCase):
-    def test_silence_pauses_once_then_loud_block_resumes_and_resets(self) -> None:
+    def test_silence_pauses_once_then_loud_blocks_resume_and_reset(self) -> None:
         events = Events()
         pipe = make_pipeline(events, pause_on_silence=True)
         pipe.SILENCE_PAUSE_S = 0.03  # 实例级调参：缩短等待，测试不必真等 6 秒
-        pipe._audio_q = PacedQueue(
+        run_with_clock(
+            pipe,
             [
                 (SILENCE, 0.0),
                 (SILENCE, 0.02),
-                (SILENCE, 0.02),
-                (SILENCE, 0.0),  # 暂停生效后应被丢弃
-                (LOUD, 0.0),  # 恢复阈值以上：重新喂 ASR
+                (SILENCE, 0.02),  # 连续静音达到 0.04s ≥ 0.03：本块触发暂停（不喂）
+                (SILENCE, 0.01),  # 暂停生效后应被丢弃
+                (LOUD, 0.01),  # 达到恢复阈值第 1 块：候选，暂存不喂
+                (LOUD, 0.01),  # 连续第 2 块：确认恢复；两块一起补喂
                 (None, 0.0),
-            ]
+            ],
         )
-        pipe._run_loop_body()
         self.assertEqual(events.errors, [])
         self.assertEqual(events.statuses.count(LP.SILENCE_PAUSED_STATUS), 1)
         self.assertEqual(events.statuses.count(LP.SILENCE_RESUMED_STATUS), 1)
@@ -427,12 +575,147 @@ class SilenceRunLoopTest(unittest.TestCase):
             events.statuses.index(LP.SILENCE_RESUMED_STATUS),
         )
         stream = pipe._asr.streams[0]
-        loud_accepted = [c for c in stream.accepted if float(np.max(np.abs(c))) > 0.05]
-        self.assertEqual(len(loud_accepted), 1, "恢复后的声音块应且只应喂给 ASR 一次")
-        self.assertLessEqual(len(stream.accepted), 3, "暂停后不应再把静音块喂给 ASR")
+        # 暂停前的 2 块静音正常喂入；暂停后的静音被丢弃；恢复确认的 2 块 LOUD 都补喂
+        self.assertEqual(len(stream.accepted), 4, "暂停期间只应补喂确认恢复的两块声音")
+        for got in stream.accepted[:2]:
+            self.assertTrue(np.allclose(got, SILENCE), "暂停生效前的前两块静音应正常喂入")
+        for got in stream.accepted[2:]:
+            self.assertTrue(np.allclose(got, LOUD), "恢复确认后应把候选块与本块都喂给 ASR，不丢开头")
         self.assertGreaterEqual(stream.resets, 2, "暂停收尾与恢复前都应重置识别流")
         self.assertGreaterEqual(pipe._segmenter.resets, 2)
         self.assertFalse(pipe._silence_gate.paused)
+
+    def test_low_level_speech_resumes_after_pause_without_losing_leading_blocks(self) -> None:
+        """RMS 0.006–0.008 的低增益人声（旧恢复阈值 0.01 达不到）暂停后能恢复，候选块不丢。"""
+        events = Events()
+        pipe = make_pipeline(events, pause_on_silence=True)
+        pipe.SILENCE_PAUSE_S = 0.03
+        run_with_clock(
+            pipe,
+            [
+                (SILENCE, 0.0),
+                (SILENCE, 0.02),
+                (SILENCE, 0.02),  # 连续静音 0.04s ≥ 0.03：暂停
+                (QUIET_A, 0.01),  # 0.006 ≥ 默认恢复阈值 0.004：候选第 1 块，暂存不喂
+                (QUIET_B, 0.01),  # 0.007：连续第 2 块 → 确认恢复，两块一起补喂
+                (QUIET_C, 0.01),  # 0.008：恢复后的安静语音正常喂
+                (None, 0.0),
+            ],
+        )
+        self.assertEqual(events.errors, [])
+        self.assertEqual(events.statuses.count(LP.SILENCE_PAUSED_STATUS), 1)
+        self.assertEqual(events.statuses.count(LP.SILENCE_RESUMED_STATUS), 1)
+        self.assertLess(
+            events.statuses.index(LP.SILENCE_PAUSED_STATUS),
+            events.statuses.index(LP.SILENCE_RESUMED_STATUS),
+        )
+        stream = pipe._asr.streams[0]
+        # 2 块暂停前静音 + 恢复确认的候选 QUIET_A/QUIET_B + 恢复后的 QUIET_C = 5
+        self.assertEqual(len(stream.accepted), 5, "恢复确认块与恢复后的安静语音都应喂给 ASR")
+        for got in stream.accepted[:2]:
+            self.assertTrue(np.allclose(got, SILENCE))
+        for got, want in zip(stream.accepted[2:], (QUIET_A, QUIET_B, QUIET_C)):
+            self.assertTrue(np.allclose(got, want), "恢复开头不能丢块/错序")
+        self.assertGreaterEqual(stream.resets, 2, "暂停收尾与恢复前都应重置识别流")
+        self.assertFalse(pipe._silence_gate.paused)
+
+    def test_isolated_blip_does_not_resume_or_feed_asr(self) -> None:
+        """暂停后单个爆音/点击（达到恢复阈值但下一块即回落）不恢复、不喂 ASR。"""
+        events = Events()
+        pipe = make_pipeline(events, pause_on_silence=True)
+        pipe.SILENCE_PAUSE_S = 0.03
+        blip = np.full(1600, 0.2, dtype=np.float32)
+        run_with_clock(
+            pipe,
+            [
+                (SILENCE, 0.0),
+                (SILENCE, 0.02),
+                (SILENCE, 0.02),  # 暂停
+                (blip, 0.01),  # 候选第 1 块
+                (SILENCE, 0.01),  # 随即回落：候选作废
+                (None, 0.0),
+            ],
+        )
+        self.assertEqual(events.errors, [])
+        self.assertEqual(events.statuses.count(LP.SILENCE_PAUSED_STATUS), 1)
+        self.assertEqual(events.statuses.count(LP.SILENCE_RESUMED_STATUS), 0, "单个爆音不应恢复识别")
+        stream = pipe._asr.streams[0]
+        self.assertEqual(len(stream.accepted), 2, "只有暂停前的前两块静音被喂入")
+        self.assertTrue(all(np.allclose(c, SILENCE) for c in stream.accepted))
+        self.assertFalse(
+            any(float(np.max(np.abs(c))) > 0.05 for c in stream.accepted),
+            "暂停期间的候选爆音不应喂给 ASR",
+        )
+        self.assertTrue(pipe._silence_gate.paused)
+        self.assertEqual(pipe._silence_gate.loud_run, 0)
+
+    def test_single_blip_is_dropped_then_quiet_speech_resumes_normally(self) -> None:
+        """一次爆音作废后，后续真正连续的安静语音仍能正常确认恢复，且只喂入确认的块。"""
+        events = Events()
+        pipe = make_pipeline(events, pause_on_silence=True)
+        pipe.SILENCE_PAUSE_S = 0.03
+        blip = np.full(1600, 0.2, dtype=np.float32)
+        run_with_clock(
+            pipe,
+            [
+                (SILENCE, 0.0),
+                (SILENCE, 0.02),
+                (SILENCE, 0.02),  # 暂停
+                (blip, 0.01),
+                (SILENCE, 0.01),  # 爆音作废
+                (QUIET_A, 0.01),
+                (QUIET_A, 0.01),  # 安静语音连续两块 → 恢复
+                (None, 0.0),
+            ],
+        )
+        self.assertEqual(events.errors, [])
+        self.assertEqual(events.statuses.count(LP.SILENCE_PAUSED_STATUS), 1)
+        self.assertEqual(events.statuses.count(LP.SILENCE_RESUMED_STATUS), 1)
+        stream = pipe._asr.streams[0]
+        # 2 块暂停前静音 + 确认恢复的两块安静语音；爆音与暂停中的静音都不喂
+        self.assertEqual(len(stream.accepted), 4)
+        self.assertTrue(all(np.allclose(c, SILENCE) for c in stream.accepted[:2]))
+        for got in stream.accepted[2:]:
+            self.assertTrue(np.allclose(got, QUIET_A), "只应喂入确认恢复的两块安静语音")
+        self.assertFalse(pipe._silence_gate.paused)
+
+    def test_no_ping_pong_between_pause_and_resume_around_threshold(self) -> None:
+        """恢复保护期内持续静音不再暂停；保护期结束后仍需重新连续静音 pause_s 秒才再暂停。"""
+        events = Events()
+        pipe = make_pipeline(events, pause_on_silence=True)
+        pipe.SILENCE_PAUSE_S = 0.05
+        pipe.SILENCE_REPAUSE_HOLD_S = 0.45  # 缩短保护期便于测试（与 0.1s 步长错开，避免浮点边界）
+        items: list[tuple] = [
+            (SILENCE, 0.0),
+            (SILENCE, 0.03),
+            (SILENCE, 0.03),  # 连续静音 0.06s ≥ 0.05：第 1 次暂停（t≈0.06）
+            (SILENCE, 0.01),  # 暂停中丢弃
+            (QUIET_A, 0.01),  # 候选 1（随后被静音打断，作废）
+            (SILENCE, 0.01),
+            (QUIET_A, 0.01),  # 候选 1
+            (QUIET_A, 0.01),  # 候选 2 → 恢复（两块都补喂），t≈0.11，保护期到 ≈0.56
+        ]
+        # t≈0.21~0.61 连续静音：前 4 块在保护期内不暂停；第 5 块（t≈0.61 > 0.56）起重新累计静音
+        items += [(SILENCE, 0.1)] * 5
+        # 重新累计后 +0.03s 还不够（仍喂 ASR）；再 +0.03s 累计 0.06s ≥ 0.05 → 第 2 次暂停
+        items += [(SILENCE, 0.03), (SILENCE, 0.03), (None, 0.0)]
+        run_with_clock(pipe, items)
+        self.assertEqual(events.errors, [])
+        pause_at = [i for i, s in enumerate(events.statuses) if s == LP.SILENCE_PAUSED_STATUS]
+        resume_at = [i for i, s in enumerate(events.statuses) if s == LP.SILENCE_RESUMED_STATUS]
+        self.assertEqual(len(pause_at), 2, f"应在两轮持续静音后各暂停一次: {events.statuses}")
+        self.assertEqual(len(resume_at), 1)
+        self.assertLess(pause_at[0], resume_at[0])
+        self.assertLess(resume_at[0], pause_at[1])
+        stream = pipe._asr.streams[0]
+        # 接受块：暂停前的 2 块静音 + 恢复确认的 2 块 quiet + 保护期内 5 块静音
+        # + 保护期刚结束开始累计的 1 块静音 = 10 块；再次暂停的那一块不喂。
+        self.assertEqual(len(stream.accepted), 10, "保护期内及再次暂停前的静音块仍应正常喂给 ASR")
+        self.assertTrue(all(np.allclose(c, SILENCE) for c in stream.accepted[:2]))
+        self.assertTrue(np.allclose(stream.accepted[2], QUIET_A))
+        self.assertTrue(np.allclose(stream.accepted[3], QUIET_A))
+        self.assertTrue(all(np.allclose(c, SILENCE) for c in stream.accepted[4:]))
+        self.assertTrue(pipe._silence_gate.paused)
 
     def test_pause_on_silence_false_keeps_old_behavior(self) -> None:
         events = Events()
@@ -477,6 +760,84 @@ class SilenceRunLoopTest(unittest.TestCase):
         self.assertFalse(pipe.running)
         self.assertEqual(pipe._threads, [])
         self.assertTrue(pipe._stop.is_set())
+
+
+# ------------------------------------------------------------------ 长时间无声音提示
+class NoSoundHintTest(unittest.TestCase):
+    def test_loopback_digital_silence_hints_once_after_about_8s(self) -> None:
+        clock = FakeClock()
+        events = TimedEvents(clock)
+        pipe = make_pipeline(events, pause_on_silence=True)
+        pipe.cfg.source = "loopback"  # make_pipeline 默认是 file（不提示）
+        t_start = clock.t
+        run_with_clock(pipe, [(SILENCE, 0.1)] * 120 + [(None, 0.0)], clock)
+        hint_times = [t for msg, t in events.status_times if msg == LP.NO_SOUND_HINT_STATUS]
+        self.assertEqual(len(hint_times), 1, f"数字静音 12 秒应且只应提示一次: {events.statuses}")
+        elapsed = hint_times[0] - t_start
+        self.assertGreaterEqual(elapsed, 8.0, f"提示过早: {elapsed:.2f}s")
+        self.assertLessEqual(elapsed, 8.2, f"提示太晚: {elapsed:.2f}s")
+        self.assertIn("没有检测到声音", LP.NO_SOUND_HINT_STATUS)
+        self.assertIn("设备", LP.NO_SOUND_HINT_STATUS)
+        self.assertIn("窗口声音", LP.NO_SOUND_HINT_STATUS)
+        # 6 秒暂停逻辑照旧，且暂停状态先于 8 秒无声音提示
+        self.assertEqual(events.statuses.count(LP.SILENCE_PAUSED_STATUS), 1)
+        self.assertLess(
+            events.statuses.index(LP.SILENCE_PAUSED_STATUS),
+            events.statuses.index(LP.NO_SOUND_HINT_STATUS),
+        )
+
+    def test_window_source_gets_window_specific_hint_once(self) -> None:
+        events = Events()
+        pipe = make_pipeline(events, pause_on_silence=True)
+        pipe.cfg.source = "window"
+        run_with_clock(pipe, [(SILENCE, 0.1)] * 150 + [(None, 0.0)])
+        self.assertEqual(events.statuses.count(LP.NO_SOUND_WINDOW_HINT_STATUS), 1)
+        self.assertNotIn(LP.NO_SOUND_HINT_STATUS, events.statuses)
+        self.assertIn("没有检测到声音", LP.NO_SOUND_WINDOW_HINT_STATUS)
+        self.assertIn("窗口", LP.NO_SOUND_WINDOW_HINT_STATUS)
+        self.assertEqual(events.statuses.count(LP.SILENCE_PAUSED_STATUS), 1)
+
+    def test_no_hint_for_file_source_even_if_completely_silent(self) -> None:
+        events = Events()
+        pipe = make_pipeline(events, pause_on_silence=True)  # source="file"
+        run_with_clock(pipe, [(SILENCE, 0.1)] * 120 + [(None, 0.0)])
+        self.assertEqual(events.errors, [])
+        self.assertFalse(
+            any("没有检测到声音" in s for s in events.statuses),
+            f"文件音源（可能是正常静音片段/静音演示 wav）不应提示无声音: {events.statuses}",
+        )
+        # 文件音源的静音暂停仍照旧
+        self.assertEqual(events.statuses.count(LP.SILENCE_PAUSED_STATUS), 1)
+
+    def test_no_hint_when_any_sound_appeared_inside_first_8s(self) -> None:
+        events = Events()
+        pipe = make_pipeline(events, pause_on_silence=True)
+        pipe.cfg.source = "loopback"
+        # 7.1s 处出现过一块明显声音（哪怕随后又长期静音），就不算"一直没有声音"
+        items = [(SILENCE, 0.1)] * 70 + [(LOUD, 0.1)] + [(SILENCE, 0.1)] * 60 + [(None, 0.0)]
+        run_with_clock(pipe, items)
+        self.assertFalse(any("没有检测到声音" in s for s in events.statuses), events.statuses)
+        self.assertEqual(events.statuses.count(LP.NO_SOUND_HINT_STATUS), 0)
+
+    def test_quiet_but_real_audio_does_not_trigger_hint(self) -> None:
+        """高于静音阈值的弱声（0.004）不算"没有声音"：不提示，也不触发暂停。"""
+        events = Events()
+        pipe = make_pipeline(events, pause_on_silence=True)
+        pipe.cfg.source = "window"
+        quiet = np.full(1600, 0.004, dtype=np.float32)  # 高于静音阈值 0.003
+        run_with_clock(pipe, [(quiet, 0.1)] * 110 + [(None, 0.0)])
+        self.assertFalse(any("没有检测到声音" in s for s in events.statuses), events.statuses)
+        self.assertEqual(events.statuses.count(LP.SILENCE_PAUSED_STATUS), 0)
+        self.assertEqual(len(pipe._asr.streams[0].accepted), 110)
+
+    def test_hint_still_fires_when_pause_on_silence_disabled(self) -> None:
+        events = Events()
+        pipe = make_pipeline(events, pause_on_silence=False)
+        pipe.cfg.source = "loopback"
+        run_with_clock(pipe, [(SILENCE, 0.1)] * 100 + [(None, 0.0)])
+        self.assertEqual(events.statuses.count(LP.NO_SOUND_HINT_STATUS), 1)
+        self.assertEqual(events.statuses.count(LP.SILENCE_PAUSED_STATUS), 0)
+        self.assertEqual(len(pipe._asr.streams[0].accepted), 100, "关闭暂停时静音块照旧全部喂给 ASR")
 
 
 # ------------------------------------------------------------------ 断句补标点

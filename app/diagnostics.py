@@ -26,6 +26,7 @@ import platform
 import re
 import shutil
 import sys
+import importlib.util
 import tempfile
 import zipfile
 from datetime import datetime
@@ -153,6 +154,22 @@ def _gpu_summary() -> str:
     return str(gpu.summary() or "")
 
 
+def _audio_capture_summary() -> dict:
+    """窗口声音 / 系统声音相关依赖是否可用（打包后用来确认原生扩展已收进 exe）。"""
+    out: dict[str, bool] = {}
+    for key, module in (
+        ("proctap", "proctap"),
+        ("pycaw", "pycaw"),
+        ("psutil", "psutil"),
+        ("soundcard", "soundcard"),
+    ):
+        try:
+            out[key] = importlib.util.find_spec(module) is not None
+        except Exception:  # noqa: BLE001
+            out[key] = False
+    return out
+
+
 def _disk_usage_for_models() -> tuple[int, int] | None:
     """返回模型目录所在磁盘的 (可用字节, 总字节)；目录尚不存在时向上找已存在父目录。"""
     probe = Path(str(app_config.MODELS_DIR))
@@ -206,6 +223,7 @@ def collect_diagnostics() -> dict:
 
         # GPU 摘要（gpu.detect 内部已逐项兜底，这里再包一层防止导入/探测异常）
         data["gpu"] = str(_safe(_gpu_summary, "") or "")
+        data["audio_capture"] = _safe(_audio_capture_summary, {})
 
         # 模型目录所在磁盘剩余空间
         disk = _safe(_disk_usage_for_models, None)

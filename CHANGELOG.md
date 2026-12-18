@@ -4,6 +4,27 @@
 每次推送递增版本号（修复 → 修订号，新功能 → 次版本号，不兼容变更 → 主版本号）；
 版本号以 `app/config.py` 中的 `VERSION` 为准，发布时与 Git 标签 `vX.Y.Z` 保持一致。
 
+## [1.9.0] - 2026-12-18
+
+补齐上一版未做的项目，并解决「语音翻译有时候不生效（识别不到语音）」。
+
+### 新增功能
+- **窗口声音（按窗口抓取音频）**：同传页「音源」新增「窗口声音」，在「音频窗口」下拉里选一个打开的窗口（标题 + 进程，可刷新）。用 Windows WASAPI 进程回环（`proc-tap`）只捕获该窗口所在进程播放的声音；进程回环不可用时自动回退到该进程正在使用的扬声器端点（`pycaw` 会话→端点映射），再回退默认扬声器；启动状态会写明回退原因。窗口列表、已选窗口关闭后的提示、配置持久化与「设备」行按音源切换均已完成。
+- **识别不到语音的修复与提示**：静音自动暂停的恢复阈值从 0.01（≈-40 dBFS）降到 0.004（≈-48 dBFS，带相对阈值），并要求连续 2 块确认；恢复后 3 秒保护期防乒乓；确认恢复时把候选声音块补喂 ASR，不丢句首。新增 8 秒无声音提示（区分系统声音 / 窗口声音），提示检查播放设备或改用窗口声音；`pause_on_silence=False` 时也会提示。此前安静的语音或低音量回环在暂停后再也无法恢复，是「有时识别不到语音」的主要原因。
+- **国风配色 + 高对比度主题（共 14 套可选）**：沿用图中建议的石榴裙/明月珰、雪青/紫罗兰、浅云/东方既白，另加竹青·新绿、鹅黄·春晓、靛青·月白、黛色·墨紫、鸦青·琥珀、松花·墨绿，以及 **高对比度·亮 / 高对比度·暗**。全部通过 WCAG 对比度校验（正文 ≥12.9:1；高对比度正文 21:1、on-primary ≥10:1、muted ≥10.4:1、边框 ≥3:1），高对比度有实色描边加强层；设置页下拉与标题栏主题菜单自动列出全部 14 项，`docs/theme-gallery.md` 为配色索引。
+- **更新后显示更新日志**：启动时发现版本变化（自动更新记录的待展示说明，或上次运行版本与当前不同）弹出「更新内容 · vX」对话框（`QTextBrowser` 渲染 Markdown）；同一版本只显示一次；全新安装首轮不弹；状态存 `%APPDATA%\SimulTranslate\update_notes.json`（原子写、坏文件容忍）；设置页「查看更新日志」可看随包的 `CHANGELOG.md`（已打入 EXE）。
+- **更新通道**：设置页「更新通道」稳定版 / 测试版（beta）。stable 只收正式版；beta 同时收预发布版并按语义版本排序（`beta.1 < beta.2 < beta.10 < rc.1 < 正式`）；缓存按通道隔离，未知值回退 stable。另加 **已校验完整包复用**：重试同一版本且 SHA-256 一致时不再重复下载 195 MB 整包（是缓存复用，不是二进制差分）。
+- **启动加载动画**：启动先显示自绘 Splash（主题色圆角卡片、新 App 图标、标题与版本胶囊、呼吸声波、不定进度光条、状态行），主窗口显示后约 180 ms 淡出；规避了 `QSplashScreen` 自带 1 秒阻塞；启动前先套用户保存的主题（深色/国风用户第一帧即正确配色）；`--offscreen` 不显示。
+- **新应用图标**：靛青→青绿渐变 + 双对话气泡（深靛青气泡白 A、月白气泡「译」）；16/20/24 px 使用纯色底简化版、32–256 px 使用完整双气泡，共 9 个尺寸 ICO + 512 px PNG；标题栏 Logo 与托盘图标改用新图标，`tools/make_icon.py` 可重建。
+- **英文界面（实验性）**：设置页新增「界面语言」中文 / English（重启生效）。主窗口、首次使用向导、主题菜单、托盘等静态文案共 451 条英文翻译（含 14 个主题名、3 步向导、热键动作）；动态状态、模型状态、日志与部分消息框仍为中文（README 已注明）。
+- **安装器**：新增 `installer/SimulTranslate.iss` 与 `tools/build_installer.py`，产出 `SimulTranslate-vX.Y.Z-setup.exe`（默认每用户目录 `%LOCALAPPDATA%\Programs\SimulTranslate`，可选桌面快捷方式，带卸载项；不包含模型），同 Release 上传并附 `.sha256`；CI 手动打包 job 也会构建安装包。
+- **代码签名支持**：`tools/release.py` / `tools/build_installer.py` 在提供 `SIMUL_SIGN_PFX`、`SIMUL_SIGN_PASSWORD`（可选 `SIMUL_SIGNTOOL`、`SIMUL_SIGN_TS`）时调用 `signtool` 做 Authenticode 签名；未配置证书时跳过并提示。**官方构建目前未签名**（没有受信任证书）。
+
+### 工程 / 文档
+- CI：numpy-only 测试新增 `test_theme_palettes`、`test_window_audio`、`test_i18n`；`ui-smoke` 增加 `test_first_run` / `test_splash` / `test_i18n`；手动打包 job 增加 Inno Setup 安装器构建与产物上传。
+- `requirements.txt` 增加 `proc-tap`、`pycaw`、`psutil`（均仅 Windows）；`SimulTranslate.spec` 收集 proc-tap 原生扩展与 pycaw/comtypes/psutil，并把 `CHANGELOG.md` 打入包。
+- 文档：README / ARCH / CONTRIBUTING / SECURITY 更新，新增 `docs/theme-gallery.md`；README 截图按新图标与新设置项重新生成。
+
 ## [1.8.0] - 2026-12-18
 
 功能版本：新增窗口捕捉、术语表、整句补标点、会话历史与导出、首次使用向导、单实例 / 日志轮转 / 诊断导出，并补齐发布工程。

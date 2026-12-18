@@ -86,7 +86,7 @@ class ScreenRegion:
 
 @dataclass
 class LiveConfig:
-    source: str = "loopback"  # loopback | mic | file
+    source: str = "loopback"  # loopback | mic | file | window（捕捉指定窗口进程的声音）
     device_id: str = ""
     file_path: str = ""
     src_lang: str = "auto"
@@ -99,6 +99,9 @@ class LiveConfig:
     s2st_model: str = ""          # "" | 2b | 9b
     pause_on_silence: bool = True  # 长时间静音时暂停识别（省 CPU），有声音自动恢复
     punctuation: bool = True       # 为流式识别的整句补标点（流式 ASR 本身不输出标点）
+    audio_window_hwnd: int = 0      # source="window" 时要捕捉声音的窗口
+    audio_window_pid: int = 0       # 该窗口的进程 ID（WASAPI 进程回环按 PID 捕获）
+    audio_window_title: str = ""    # 仅用于界面显示与日志
 
 
 @dataclass

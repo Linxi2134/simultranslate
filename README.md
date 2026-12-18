@@ -19,7 +19,8 @@ GitHub: <https://github.com/Linxi2134/simultranslate>
 - 局部一致性增量切分：连续讲话每 1.5~2.5 秒提交一段并立即翻译
 - **五种翻译引擎可切换**：默认 NLLB-600M（片段约 0.3s/句，全离线）；低配机器可选 Opus-MT（40~70ms/句，省 CPU）；也可选 **B站 Index-Translate 在线接口**——2B（快）/ 9B（均衡）/ 35B-A3B（预览），中文表达与整句质量更好，需联网
 - **句末整句精修**：边说边出片段字幕，停顿后自动用完整句子重译并替换，明显减少「半句直译」错误；可在同传页关闭
-- **输入电平条 + 静音自动暂停**：同传页实时显示采集电平（-60 dBFS ~ 0 dBFS）；连续静音约 6 秒自动暂停识别以省 CPU，检测到声音自动恢复并重新断句；可在设置页关闭
+- **输入电平条 + 静音自动暂停**：同传页实时显示采集电平（-60 dBFS ~ 0 dBFS）；连续静音约 6 秒自动暂停识别以省 CPU，检测到声音自动恢复并重新断句；恢复阈值约 -48 dBFS 连续 2 块确认（低音量 / 安静语音也能恢复），恢复后 3 秒内不重复暂停；可在设置页关闭。运行 8 秒仍没有任何声音时会提示检查播放设备（系统声音）或所选窗口（窗口声音）
+- **窗口声音（按窗口抓取音频）**：同传页「音源」可选「窗口声音」，在下拉里挑一个窗口（标题 + 进程，可刷新）→ 用 WASAPI 进程回环只抓该窗口所在进程的声音（浏览器 / 播放器 / 会议软件）；不支持进程回环时自动回退到该软件正在播放的扬声器端点，再回退默认扬声器，状态栏会写明回退原因。比「系统声音」更不容易抓错设备，也避免把其它软件的声音混进来；旧的「系统声音 / 麦克风 / 音频文件」保持可用
 - **整句自动补标点**：流式识别本身不输出标点，最终整句会自动补上逗号 / 句号 / 问号，英文句首自动大写；片段字幕保持原样，已有标点不会重复；可在设置页关闭
 - 屏幕底部悬浮**双语字幕**：原文灰色、译文高亮；点击穿透、始终置顶、空闲淡出
 - 可选 **语音朗读**（MeloTTS 中英混读）
@@ -58,6 +59,11 @@ GitHub: <https://github.com/Linxi2134/simultranslate>
 - **托盘菜单**：开始/停止同传、开始/停止屏幕翻译、屏幕翻译一次、显示/隐藏字幕与悬浮面板、显示主窗口、退出
 - **减少界面动画**：设置页可关闭字幕窗空闲淡出动画，字幕到点直接隐藏（远程桌面 / 对动效敏感时使用）
 - **键盘可达性**：Tab 焦点环（按钮 / 输入控件可见）、标题栏自绘按钮与输入电平条提供可访问名称
+- **更新后显示更新日志**：更新并重启后首次启动弹出「更新内容 · vX」对话框（Markdown 排版）；同一版本只显示一次；设置页「查看更新日志」随时可看；全新安装首轮不弹
+- **更新通道**：设置页可选「稳定版（推荐）/ 测试版（含预发布）」；stable 只提示正式版，beta 也接受预发布版（语义版本排序）
+- **启动加载动画**：启动时先显示主题色 Splash（图标、版本、呼吸声波、不定进度条与状态行），主窗口就绪后淡出；`--offscreen` 不显示
+- **英文界面（实验性）**：设置页「界面语言」中文 / English（重启生效）；主窗口、首次向导、主题菜单、托盘等静态文案 451 条已英文翻译；动态状态 / 日志 / 部分弹窗仍为中文
+- **安装程序**：Release 提供 `SimulTranslate-vX.Y.Z-setup.exe`（Inno Setup，每用户安装、可选桌面快捷方式、带卸载项，不含模型）；也可继续用绿色 zip
 - 主窗口：模型准备状态、运行时长、已翻译句数、平均延迟、RTF、字幕表、日志、GPU 状态
 - **界面**：Windows 11 Fluent 风格，Segoe UI Variable 字体、4px 栅格、浅色/深色/跟随系统三档；标题栏、导航、卡片、表格、复选框全部重做，主窗口、字幕窗、屏幕面板、阅读窗、覆盖层、框选遮罩共用一套设计语言
 - **本地模型准备状态**：底部「模型 x/5」总览 + ASR/MT/快译/OCR/TTS 胶囊（已下载/加载中/就绪/缺失/在线）；设置页可看详情、重新检测、后台预热
@@ -81,13 +87,15 @@ GitHub: <https://github.com/Linxi2134/simultranslate>
 - **布局**：统一 4px 栅格，标签列固定宽度，一屏只有一个主按钮；去掉卡片套卡片的边框，改用底色分层
 - **原生**：Win11 圆角窗口 + 深色标题栏（DWM），标题栏自带最小化/最大化/关闭
 
-主题三档：**跟随系统 / 浅色 / 深色**。标题栏右侧「◐」按钮或「设置 → 外观 → 界面主题」下拉即点即换，所有窗口一起换肤。
+主题共 **14 档**：**跟随系统 / 浅色 / 深色**，9 套国风配色（石榴裙·暖纸、雪青·紫罗兰、浅云·东方既白、竹青·新绿、鹅黄·春晓、靛青·月白、黛色·墨紫、鸦青·琥珀、松花·墨绿），以及 **高对比度·亮 / 高对比度·暗**。标题栏右侧「◐」按钮或「设置 → 外观 → 界面主题」下拉即点即换，所有窗口一起换肤；配色来源与对比度见 [docs/theme-gallery.md](docs/theme-gallery.md)。
 
 | 主题 | 适用场景 |
 |---|---|
 | 跟随系统（默认） | 跟随 Windows 的应用主题，白天夜晚自动一致 |
 | 浅色 | 白天办公、明亮环境，和系统设置页同一套观感 |
 | 深色 | 夜间、全屏看视频/会议，不刺眼 |
+| 国风配色 | 喜欢传统色（石榴红、雪青紫、竹青绿…）的暖纸/墨色界面；9 套可选 |
+| 高对比度 | 强光、低视力或远程桌面：纯白/纯黑底、实线描边、正文对比 21:1 |
 
 ![浅色主题](docs/img/theme_light.png)
 
@@ -202,12 +210,13 @@ python -m venv .venv
 
 ### 直接运行 EXE（不需要 Python）
 
-1. 从 [Releases](https://github.com/Linxi2134/simultranslate/releases) 下载 `SimulTranslate-v1.8.0-win64.zip`（发布页附同名 `.sha256`，可自行校验）
-2. 解压到任意目录，双击 `SimulTranslate.exe`
+1. 从 [Releases](https://github.com/Linxi2134/simultranslate/releases) 下载 `SimulTranslate-v1.9.0-win64.zip`（发布页附同名 `.sha256`，可自行校验），或下载 `SimulTranslate-v1.9.0-setup.exe` 安装程序
+2. 绿色包解压到任意目录，双击 `SimulTranslate.exe`；安装程序则按向导完成（默认装到 `%LOCALAPPDATA%\Programs\SimulTranslate`，可创建桌面快捷方式），开始菜单/桌面图标使用新图标
 3. 首次运行若没有模型，会自动提示；打开侧栏「模型」页点「下载全部缺失」即可（也可先运行 `下载模型.bat`，或执行 `tools\fetch_models.py --all`）
 
 EXE 只打包程序与 OCR 模型，不包含 1.1GB 翻译/识别模型（模型放在 `%LOCALAPPDATA%\SimulTranslate\models`，可复用）。
 自行打包：双击 `打包EXE.bat`，产物在 `dist\SimulTranslate\`。
+制作安装包：先打包 EXE，再运行 `.venv\Scripts\python.exe -X utf8 tools\build_installer.py`（需安装 Inno Setup；默认自动查找 `%LOCALAPPDATA%\Programs\Inno\ISCC.exe`），产物为 `dist\SimulTranslate-vX.Y.Z-setup.exe`。
 
 ### 自动更新（EXE 版）
 
@@ -219,6 +228,10 @@ EXE 只打包程序与 OCR 模型，不包含 1.1GB 翻译/识别模型（模型
 - 勾选「发现新版本后自动下载并安装」后不再弹窗确认，启动时静默完成下载、替换与重启
 - 只替换程序文件；模型（`%LOCALAPPDATA%`）与配置（`%APPDATA%`）保留
 - 从 GitHub Releases 读取版本，结果缓存 6 小时；源码运行模式只提示并打开发布页，不会替换开发目录
+- **更新后显示更新日志**：下载更新时记录版本与 Release 说明；重启到新版本后首次启动显示「更新内容」；没有记录时回退到随包的 `CHANGELOG.md` 小节
+- **更新通道**：「设置 → 关于与更新 → 更新通道」可选稳定版 / 测试版；测试版也接受 GitHub 预发布版本
+- **整包缓存复用**：同一版本且 SHA-256 校验一致的已下载更新包保留在 `%TEMP%\SimulTranslate-update-cache`，重试时不再重下整包（不是二进制差分）
+- **代码签名**：发布脚本支持 `SIMUL_SIGN_PFX` / `SIMUL_SIGN_PASSWORD`（+ 可选 `SIMUL_SIGNTOOL`/`SIMUL_SIGN_TS`）环境变量调用 `signtool` 签名；**当前官方构建未签名**（没有受信任证书），请以 Release 资产与 `.sha256` 为准
 - 只支持打包后的 onedir EXE；请尽量把程序放在用户可写目录（如 `D:\Apps\SimulTranslate`），不要放 `Program Files`
 
 ![自动更新](docs/img/settings_update.png)
@@ -268,7 +281,7 @@ EXE 只打包程序与 OCR 模型，不包含 1.1GB 翻译/识别模型（模型
 ## 使用
 
 ### 实时同传
-1. 「同传」页选择音源：**系统声音**（默认）或 **麦克风**
+1. 「同传」页选择音源：**系统声音**（默认）、**麦克风**、**窗口声音**或 **音频文件**
 2. 选择源语言（`自动检测` 可判中英）与目标语言
 3. 翻译引擎默认「高质量：NLLB」；CPU 较弱可选「快速：Opus-MT」（延迟 -0.25s）；网络稳定且想要更好的中文表达可选「在线·快 / 均衡 / 预览」三档 B站 Index-Translate（需联网）
 4. 点「开始同传」或按 `Ctrl+Alt+L`；底部出现双语字幕
@@ -277,6 +290,15 @@ EXE 只打包程序与 OCR 模型，不包含 1.1GB 翻译/识别模型（模型
 7. 字幕位置、宽度、字号会保存到配置
 
 > loopback 会采集系统全部声音（含音乐、提示音）。正式会议建议关闭其它音频源；启用朗读时程序会在朗读期间暂停采集，避免回环。
+
+#### 窗口声音（只抓某个软件的声音）
+
+1. 音源选「窗口声音」，下方「设备」位置会变成「音频窗口」下拉（标题 + 进程），点「刷新」可重新枚举
+2. 选一个窗口（如浏览器 / 播放器 / 会议软件）→ 点「开始同传」；程序用 WASAPI 进程回环只抓这个窗口所在进程的音频
+3. 如果该软件/系统不支持进程回环，会自动回退：先找该进程正在使用的扬声器（`pycaw` 音频会话 → 端点），再回退默认扬声器；状态栏「同传已开始（…）」会写出回退原因
+4. 运行中不能改音源/窗口；停止后重新选择。运行 8 秒没听到任何声音时，状态栏会提示检查窗口是否在播放 / 是否输出到了别的扬声器
+
+> 回退到扬声器端点时，会同时带上同一扬声器上其它软件的声音（系统只能按设备混音）。要尽量隔离，优先让进程回环生效（Win10 20H1+）。「系统声音」仍可在「设备」里手动选非默认输出设备。
 
 ### 屏幕翻译
 1. 按 `Ctrl+Alt+S` 或点「框选区域」，拖住字幕/文档区域松开，自动开始翻译
@@ -395,9 +417,12 @@ app/
   exporters.py            SRT / TXT / Markdown / JSON 导出
   single_instance.py      单实例（QSharedMemory + QLocalServer）
   diagnostics.py          诊断信息收集与 zip 导出（路径脱敏）
+  whats_new.py            「更新后显示更新日志」状态与 CHANGELOG 提取
+  i18n.py                 静态界面英文翻译（451 条）与控件文字 walker
   engine/
     asr.py                流式识别（端点 0.7s 可调）
-    audio.py              采集（loopback / 麦克风 / wav）
+    audio.py              采集（loopback / 麦克风 / wav / 窗口声音）
+    window_audio.py       按窗口/进程抓音频（proc-tap 进程回环 + pycaw 端点回退）
     segmenter.py          增量切分（局部一致性）
     mt.py                 NLLB-600M 高质量翻译
     mt_fast.py            Opus-MT 快速翻译
@@ -416,15 +441,19 @@ app/
   controllers/            Qt 控制器
   ui/                     主窗口、字幕窗、屏幕面板、框选、热键、主题（theme.py）
   ui/first_run.py         首次使用向导（3 步）
+  ui/splash.py            启动加载动画（自绘 QSplashScreen）
+installer/SimulTranslate.iss  Inno Setup 安装脚本（每用户安装）
 tools/
   fetch_models.py         模型下载 / 校验（--all / --fast）
   fetch_fast_mt.py        只下载 Opus-MT
   make_demo_audio.py      生成演示音频
   demo_screen_window.py   屏幕翻译演示窗口
   release.py              打包 → 正斜杠 zip → sha256 → 可选发布 GitHub Release
+  build_installer.py      用 Inno Setup 生成 setup.exe（可选代码签名）
+  make_icon.py            生成 assets/app.ico / app.png（国风双气泡图标）
   play_wav.py / capture_demo.py
 tests/                    模块自测、端到端、性能基准、UI 冒烟（unittest）
-docs/                     架构、性能、模型踩坑、截图、术语表示例
+docs/                     架构、性能、模型踩坑、截图、术语表示例、主题画廊（theme-gallery.md）
 CHANGELOG.md              版本变更记录
 SECURITY.md               安全问题报告方式
 pyproject.toml            ruff 静态检查配置
@@ -435,16 +464,20 @@ pyproject.toml            ruff 静态检查配置
 - Opus-MT 更直译，专有名词/习语不如 NLLB；需要更高质量时切「高质量」引擎。
 - 流式 ASR 不输出标点，字幕按短语切分；默认开启「句末整句精修」，最终译文以整句重译为准，片段译文可能短暂不完整
 - 关闭「句末整句精修」可降低 CPU 占用，但片段直译错误会保留。
-- OCR 对极小字号/艺术字仍有误差；Windows OCR 仅用于纯英文区域。
+- OCR 对极小字号/艺术字仍有误差；自动模式下 Windows OCR 只用于纯英文区域（显式选择其他 OCR 语言时例外）。
 - 术语表是纯子串替换（无词边界），`AI` 也会命中 `OPENAI` 这类更长单词；需要整词精确替换时请把术语写全。
 - 标点恢复是规则法（基于连接词 / 疑问语气词等），可能对部分间接疑问句或口语语气词判断不准；它只补缺失的逗号与句末标点，不改写已有标点。
-- 首次使用向导与「减少界面动画」仅对主程序界面生效；界面文案目前仅中文，英文界面尚未提供。
+- 英文界面为**实验性**：只覆盖主窗口 / 首次向导 / 主题菜单 / 托盘的静态文案；动态状态、模型状态 chip、日志、更新进度与部分消息框仍是中文。
+- 更新只复用「已校验的完整安装包」，**没有**二进制差分 / 增量补丁；每次仍是整包下载（命中缓存可省流量）。
+- 官方构建**未做代码签名**（没有受信任证书），Windows SmartScreen 可能提示未知发布者；可用 Release 附带的 `.sha256` 自行校验。
+- 窗口声音走 WASAPI 进程回环（Win10 20H1+）：个别受保护 / 独占音频的软件可能只抓到静音，此时会自动回退到该软件的播放设备或默认扬声器（状态会提示）；回退到设备时可能混入同设备的其他软件声音。
 - 窗口捕捉依赖 PrintWindow / 屏幕回退，个别独占全屏或受保护窗口可能抓不到（会给出提示，可改用框选区域）。
 - 朗读 RTF≈0.4，长段朗读会滞后于字幕。
 - 全局热键可能被其它软件占用（设置页可改键）。
 - B站在线引擎依赖网络与第三方接口，可能限流或变更；离线场景请用 NLLB/Opus。
 - B站语音译文字/语音译语音公开接口目前以中文语音源为主，英文源会回退本地；单句越长返回越慢。
 - 自动更新只支持发布版 EXE；源码/绿色版目录需可写，Program Files 下需管理员权限。
+- 安装程序默认每用户安装，不写 Program Files、不需要管理员权限；卸载在「设置 → 应用」或开始菜单里。
 - 模型目录需保持 ASCII 路径（默认已是）。
 
 ## 开发自测
@@ -469,11 +502,15 @@ pyproject.toml            ruff 静态检查配置
 .venv\Scripts\python.exe -X utf8 -m unittest tests.test_glossary tests.test_punctuation
 .venv\Scripts\python.exe -X utf8 -m unittest tests.test_session_store tests.test_single_instance tests.test_diagnostics
 .venv\Scripts\python.exe -X utf8 -m unittest tests.test_ocr_lang tests.test_first_run
+.venv\Scripts\python.exe -X utf8 -m unittest tests.test_window_audio tests.test_theme_palettes tests.test_i18n
+.venv\Scripts\python.exe -X utf8 -m unittest tests.test_splash tests.test_update   :: 启动画面 / 更新通道 / 更新日志
 .venv\Scripts\ruff.exe check app tools tests                    :: 静态检查（ruff）
 .venv\Scripts\python.exe -X utf8 tools\release.py --help        :: 发布脚本
+.venv\Scripts\python.exe -X utf8 tools\build_installer.py        :: Inno Setup 安装包（先有 dist\SimulTranslate）
+.venv\Scripts\python.exe -X utf8 tests\smoke_ui.py --no-hotkeys --theme shiliu   :: 新主题截图（任意主题 id）
 .venv\Scripts\python.exe -X utf8 tests\bench.py             :: 性能基准
 ```
-CI（GitHub Actions，Windows）分三个 job：ruff 静态检查、纯 numpy 单元测试、离屏 UI 冒烟；详见 `.github/workflows/ci.yml`。变更记录见 [CHANGELOG.md](CHANGELOG.md)，安全问题请按 [SECURITY.md](SECURITY.md) 私下报告。
+CI（GitHub Actions，Windows）分三个常驻 job：ruff 静态检查、纯 numpy 单元测试、离屏 UI 冒烟；`workflow_dispatch` 时额外打包 EXE + 安装包（不发布）。详见 `.github/workflows/ci.yml`。变更记录见 [CHANGELOG.md](CHANGELOG.md)，安全问题请按 [SECURITY.md](SECURITY.md) 私下报告。
 
 ## 贡献
 欢迎 Issue / PR，开发与提交约定见 [CONTRIBUTING.md](CONTRIBUTING.md)。

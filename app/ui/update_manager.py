@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import threading
+import tempfile
+from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal
 
@@ -29,15 +31,18 @@ class UpdateManager(QObject):
         with self._lock:
             return self._busy
 
-    def check(self, manual: bool = False) -> bool:
-        """开始检查；已有任务在跑时返回 False。"""
+    def check(self, manual: bool = False, channel: str = "stable") -> bool:
+        """按指定更新通道检查（stable / beta）；已有任务在跑时返回 False。"""
         with self._lock:
             if self._busy:
                 return False
             self._busy = True
             self.manual = manual
+            self.channel = channel or "stable"
         self.status.emit("正在检查更新…")
-        threading.Thread(target=self._check_worker, name="update-check", daemon=True).start()
+        threading.Thread(
+            target=self._check_worker, args=(self.channel,), name="update-check", daemon=True
+        ).start()
         return True
 
     def install(self, info: ReleaseInfo) -> bool:
@@ -56,9 +61,13 @@ class UpdateManager(QObject):
             self._busy = False
 
     # ------------------------------------------------------------------
-    def _check_worker(self) -> None:
+    def _check_worker(self, channel: str = "stable") -> None:
         try:
-            info = check_for_update(use_cache=not self.manual)
+            try:
+                info = check_for_update(use_cache=not self.manual, channel=channel)
+            except TypeError:
+                # 旧版 app.update 不认识 channel：退回默认行为
+                info = check_for_update(use_cache=not self.manual)
         except Exception as exc:  # noqa: BLE001 - 网络错误统一报给 UI
             self._reset()
             self.failed.emit(f"检查更新失败：{exc}")
@@ -73,11 +82,21 @@ class UpdateManager(QObject):
 
     def _install_worker(self, info: ReleaseInfo) -> None:
         try:
-            batch = install_update(
-                info,
-                progress=self.progress.emit,
-                relaunch=True,
-            )
+            cache_dir = Path(tempfile.gettempdir()) / "SimulTranslate-update-cache"
+            try:
+                # 已校验的完整包复用：同一版本 + SHA-256 一致时不必重下 195MB（不是二进制差分）
+                batch = install_update(
+                    info,
+                    progress=self.progress.emit,
+                    relaunch=True,
+                    download_cache_dir=cache_dir,
+                )
+            except TypeError:
+                batch = install_update(
+                    info,
+                    progress=self.progress.emit,
+                    relaunch=True,
+                )
         except Exception as exc:  # noqa: BLE001
             self._reset()
             self.failed.emit(f"更新失败：{exc}")

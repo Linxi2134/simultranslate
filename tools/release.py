@@ -104,6 +104,42 @@ def iter_zip_entries(build_dir: Path):
 # --------------------------------------------------------------------------
 # 构建 / 打包 / 校验文件
 # --------------------------------------------------------------------------
+def sign_if_configured(path: Path) -> bool:
+    """可选的代码签名（Authenticode）。
+
+    需要环境变量：``SIMUL_SIGN_PFX``（.pfx 证书路径）、``SIMUL_SIGN_PASSWORD``（证书密码，
+    可为空）；可选 ``SIMUL_SIGNTOOL``（signtool.exe 路径，默认从 PATH 找）与
+    ``SIMUL_SIGN_TS``（时间戳 URL，默认 DigiCert）。未配置 ``SIMUL_SIGN_PFX`` 时只打印
+    提示并返回 False（官方构建目前没有代码签名证书，产物未签名）。
+    """
+    pfx = os.environ.get("SIMUL_SIGN_PFX", "").strip()
+    if not pfx:
+        log("[sign] 未配置代码签名证书（SIMUL_SIGN_PFX），跳过签名（产物未签名）")
+        return False
+    if not Path(pfx).is_file():
+        raise ReleaseError(f"代码签名证书不存在：{pfx}")
+    signtool = os.environ.get("SIMUL_SIGNTOOL", "").strip() or shutil.which("signtool.exe") or shutil.which("signtool")
+    if not signtool:
+        raise ReleaseError("已配置 SIMUL_SIGN_PFX，但找不到 signtool.exe（请安装 Windows SDK 或设置 SIMUL_SIGNTOOL）")
+    if not path.is_file():
+        raise ReleaseError(f"要签名的文件不存在：{path}")
+    cmd = [
+        signtool, "sign", "/fd", "SHA256",
+        "/tr", os.environ.get("SIMUL_SIGN_TS", "http://timestamp.digicert.com"),
+        "/td", "SHA256", "/f", pfx,
+    ]
+    password = os.environ.get("SIMUL_SIGN_PASSWORD", "")
+    if password:
+        cmd += ["/p", password]
+    cmd.append(str(path))
+    log("[sign] " + " ".join(cmd[:1] + ["sign", "…", path.name]))
+    result = subprocess.run(cmd, cwd=str(ROOT))
+    if result.returncode != 0:
+        raise ReleaseError(f"signtool 签名失败（退出码 {result.returncode}）：{path.name}")
+    log(f"[sign] 已签名 {path.name}")
+    return True
+
+
 def pyinstaller_command() -> list[str]:
     return [sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", SPEC_FILE]
 
@@ -399,6 +435,7 @@ def main(argv: list[str] | None = None) -> int:
                     "未找到打包目录 dist/SimulTranslate：请先完整构建一次（去掉 --skip-build），"
                     "再使用 --skip-build 复用产物。"
                 )
+            sign_if_configured(BUILD_DIR / "SimulTranslate.exe")
             build_zip(version)
             write_checksum(zip_path)
         notes = resolve_notes(args, version)
