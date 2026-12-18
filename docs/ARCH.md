@@ -26,6 +26,7 @@ app/engine/tts.py       可选 TTS
 app/engine/echo.py      B站 Index-Echo S2TT/S2ST 客户端与播放器
 app/engine/mt_bili.py   B站 Index-Translate 文本翻译
 app/update.py           自动更新（检查/下载/替换脚本）
+app/update_patch.py     增量补丁清单解析校验 / 解压树校验 / 删除列表
 app/engine/ocr.py       OCR
 app/engine/screen.py    截图/区域
 app/engine/live_pipeline.py    同传流水线
@@ -39,7 +40,7 @@ app/exporters.py               SRT / TXT / Markdown / JSON 导出
 app/diagnostics.py             诊断信息收集与 zip 导出（用户名脱敏）
 app/single_instance.py         单实例（QSharedMemory + QLocalServer）
 app/whats_new.py               「更新后显示更新日志」状态（update_notes.json）与 CHANGELOG 提取
-app/i18n.py                    静态界面英文翻译（EN_MESSAGES，451 条）+ apply_language 控件 walker
+app/i18n.py                    英文翻译（EN_MESSAGES 488 条 + 42 动态模板）、apply_language walker、system_language
 app/main.py                    入口（日志轮转 / CLI / 单实例 / 首次向导调度）
 app/ui/main_window.py   主窗口
 app/ui/subtitle_window.py 同传字幕悬浮窗
@@ -59,6 +60,8 @@ tools/fetch_models.py   模型下载
 tools/release.py        构建 → 正斜杠 zip → sha256 → gh release（--skip-build/--no-publish/--dry-run）
 tools/build_installer.py  Inno Setup 构建 setup.exe（可选代码签名）
 tools/make_icon.py      生成国风双气泡图标 assets/app.ico / app.png
+tools/make_patch.py     按旧版 zip + 当前构建生成文件级增量补丁（含清单/sha256）
+tools/make_demo_gif.py  用真实 SubtitleWindow 逐帧合成 README 演示 GIF
 installer/SimulTranslate.iss  安装脚本（每用户目录、可选桌面图标、卸载项）
 tests/                  各模块自测
 docs/                   架构与性能报告
@@ -92,7 +95,7 @@ class ScreenConfig: region:ScreenRegion|None=None; interval_s:float=1.2;
 
 ## v1.9.0 新增数据与配置
 - `LiveConfig` / `LiveSettings`：`audio_window_hwnd`、`audio_window_pid`、`audio_window_title`；`LiveConfig.source` 新增取值 `"window"`（`loopback | mic | file | window`）。
-- `AppSettings.update_channel: str = "stable"`（`stable | beta`）、`AppSettings.language: str = "zh"`（`zh | en`，重启生效）。
+- `AppSettings.update_channel: str = "stable"`（`stable | beta`）、`AppSettings.language: str = "system"`（`system | zh | en`，v1.10.0 起默认跟随系统，重启生效；旧配置 `zh`/`en` 保留）。
 - `app.config.ALLOWED_THEMES`：`system/light/dark` + 9 套国风 + `contrast_light/contrast_dark` + 兼容旧 `blue/white`；`theme.THEMES` 才是真正调色板。
 - 更新日志状态：`%APPDATA%\SimulTranslate\update_notes.json`：`{schema:1, last_version, pending:{version, notes, published_at, source, recorded_at}}`（原子写；`pending` 为 null 表示无）。`app.whats_new.consume_whats_new(VERSION, first_run=启动时快照)` 返回 `{version, notes, title}` 或 None。
 - 主题：`theme.THEME_CHOICES` 14 项、`theme.HIGH_CONTRAST_KEYS = {"contrast_light","contrast_dark"}`；高对比度在基础 QSS 后追加实色描边层 `_high_contrast_qss`；传统色主按钮用 `grad_from→grad_to` 的极轻渐变；`Theme` 新增字段 `grad_from / grad_to / card`（旧主题取相同值，QSS 不变）。
@@ -305,10 +308,17 @@ write_diagnostics_zip(dest=None, *, log_lines=200) -> Path   # zip: diagnostics.
 - **更新日志（app/whats_new.py）**：`record_pending_release(version, notes, published_at="", source="release")`（下载更新时由主窗口调用）、`consume_whats_new(current_version, *, first_run=False)`（启动时调用）。规则：pending.version == 当前 → 返回 pending notes 并清 pending；否则 last_version 非空且不同 → 取随包 CHANGELOG 当前小节；无 last_version 且 `first_run=False` → 视为老用户升级，同样回退 CHANGELOG；全新安装 `first_run=True` → 不弹只记版本。`first_run` 必须用启动时快照 `MainWindow._first_run_at_start`（向导会把 first_run_done 置 True）。`main._schedule_whats_new` 在窗口显示后 1800ms 调 `win.maybe_show_whats_new()`；首次向导关闭后也会再调；向导可见时延后。
 - **更新包复用**：`download_asset(..., reuse_verified=True)` 在 `dest` 已存在且全部期望 SHA-256 一致时跳过整包下载；`install_update(..., download_cache_dir=…)` 把 zip 缓存到 `%TEMP%\SimulTranslate-update-cache`（`UpdateManager._install_worker` 已传），清理其它版本旧包。无二进制差分。
 - **启动画面（app/ui/splash.py）**：`SplashScreen(app_name, version, *, logo=None)`，`start()` / `set_status(text)` / `set_progress(0..1|None)` / `finish_with(window)` / `finish()`，自绘 440×248 圆角卡片 + 声波 + 不定进度条，随 `theme.theme()` 实时取色，`event(Show)` 绕过 `QSplashScreen` 自带 1s 阻塞。`main()` 在 `Application(...)` 之前创建并 `start()`，并先 `theme.apply(app, AppSettings.load().theme)`；`obj.win.show()` 后 `splash.finish_with(obj.win)`；`--offscreen` 不创建。
-- **英文界面（app/i18n.py）**：`LANGUAGES=[("zh","中文"),("en","English")]`、`tr(text, lang)`、`apply_language(root, lang) -> int`（遍历 QWidget：QLabel/按钮 text、placeholder、tooltip、accessibleName、windowTitle、QComboBox 选项（blockSignals）、表头、Tab、GroupBox、SpinBox 前后缀、QMenu actions、多行 QLabel 按行匹配；逐控件容错、幂等、zh 为 no-op）。`EN_MESSAGES` 451 条；运行时在 `MainWindow._build_ui` 末尾、`__init__` 完成模型状态刷新之后、`apply_settings` 末尾各调用一次 `_apply_language_now()`；向导创建后对其调用 `apply_language(wiz, lang)`；托盘菜单创建后同样调用。动态状态/模型 chip/日志/消息框未覆盖（实验性）。
+- **英文界面（app/i18n.py）**：v1.9.0 引入静态翻译；v1.10.0 起 `LANGUAGES=[("system","跟随系统"),("zh","中文"),("en","English")]`、`DEFAULT_LANGUAGE="system"`。`system_language()` 读 Windows `GetUserDefaultUILanguage`（primary 0x09 → en，其余 → zh），失败退回 `locale`/`LANG`；`normalize_language("system"/"auto"/空/null)` → 系统语言，`en*`→en，`zh*`→zh，其它未知值→zh。`tr(text, lang)` 保持精确匹配、`lang` 为空时原样返回；`apply_language(root, lang) -> int` 遍历 QWidget（QLabel/按钮 text、placeholder、tooltip、accessibleName、windowTitle、QComboBox 选项 blockSignals、表头、Tab、GroupBox、SpinBox 前后缀、QMenu actions、多行 QLabel 按行匹配；逐控件容错、幂等、zh no-op）。`EN_MESSAGES` 488 条 + `tr_dynamic(text, lang)`（先精确匹配，再无副作用地按 42 条有序正则模板翻译常见动态文案；zh/未知原样）。`MainWindow._apply_language_now()` 在 `_build_ui` 末尾、`__init__` 模型状态刷新后、`apply_settings` 末尾调用；`_tr_dynamic()` 在 84 处运行时 setText/状态/提示/模型 chip/更新/热键/延迟等调用；向导创建后 `apply_language(wiz, lang)`，托盘菜单创建后同样。日志、识别文本/窗口标题/设备名、历史/阅读器窗口与少量不常用弹窗仍中文。`tests/smoke_ui.py` 固定 `settings.language="zh"` 使截图与 CI runner 系统语言解耦。
 - **新图标**：`tools/make_icon.py` 生成 `assets/app.png`（512）与 `assets/app.ico`（16/20/24/32/40/48/64/128/256；≤24 用纯色底简化版，其余完整双气泡）；标题栏 `_logo` 用 `app.png` 26px  pixmap，托盘用 `QIcon(app.ico)`（失败回退自绘）；`SimulTranslate.spec` 的 `icon=` 引用新 ico。`--preview` 可生成候选预览到 `%TEMP%`。
 - **安装程序**：`installer/SimulTranslate.iss`（Inno Setup，`AppId` 固定，`PrivilegesRequired=lowest`，`DefaultDirName={autopf}\SimulTranslate` 即每用户，`OutputBaseFilename=SimulTranslate-v{#MyAppVersion}-setup`，可选桌面图标，卸载项）；`tools/build_installer.py` 读 `VERSION` 并调用 `ISCC /DMyAppVersion=…`，输出到 `dist/` 并写 `.sha256`，找不到 ISCC 时提示安装 / `--iscc`。
-- **代码签名**：`tools/release.py::sign_if_configured(path)`：`SIMUL_SIGN_PFX` + `SIMUL_SIGN_PASSWORD`（可选 `SIMUL_SIGNTOOL` / `SIMUL_SIGN_TS`）→ `signtool sign /fd SHA256 /tr … /td SHA256 /f … /p …`；`release.py` 在打包 zip 前签 `dist/SimulTranslate/SimulTranslate.exe`，`build_installer.py` 在生成 setup 后调用同一函数签 setup.exe；未配置时跳过（官方产物未签名）。
+- **代码签名**：`tools/release.py::sign_if_configured(path)`：`SIMUL_SIGN_PFX` + `SIMUL_SIGN_PASSWORD`（可选 `SIMUL_SIGNTOOL` / `SIMUL_SIGN_TS`）→ `signtool sign /fd SHA256 /tr … /td SHA256 /f … /p …`；`_find_signtool()` 依次查 `SIMUL_SIGNTOOL` → PATH → `Windows Kits\10|11\bin\<ver>\x64\signtool.exe`。`release.py` 在打包 zip 前签 `dist/SimulTranslate/SimulTranslate.exe`，`build_installer.py` 在生成 setup 后调用同一函数签 setup.exe；未配置时跳过。**v1.10.0 官方产物已用项目自签名证书（CN=Linxi2134 SimulTranslate (self-signed)，RSA 3072/SHA-256，RFC3161 时间戳）签名**；PFX 与口令只在 `%LOCALAPPDATA%\SimulTranslate-signing\`（不进仓库），公钥 `.cer` 随 Release 提供；非受信任 CA，SmartScreen 仍可能提示未知发布者。
+
+### v1.10.0：增量更新 / 语言默认 / 演示 GIF
+- **增量补丁资产**：`SimulTranslate-v{TO}-from-v{FROM}-patch.zip`，zip 布局 = `SimulTranslate/<仅变更或新增文件，强制含 SimulTranslate.exe>` + 根 `patch-manifest.json`；`files`（相对 SimulTranslate/ 根）必含 `SimulTranslate.exe`，`deletions` 为旧版存在、新版缺失的文件；`schema=1`、`from_version`、`to_version`、`created_at`、`stats`。另有 `<patch>.sha256`。`tools/make_patch.py --from-zip OLD.zip [--from-version FROM --to-version TO --out --dry-run --allow-empty]` 比较旧 zip 与新构建的 sha256，生成补丁与 `.sha256`；旧的 `--from-dir` 也可用。
+- **客户端补丁流程**：`ReleaseInfo` 新字段 `patch_name/url/size/sha256_url/sha256/from_version/to_version`（默认空，缓存 to_dict/from_dict 往返；旧缓存兼容）。`_find_patch_asset()` 精确匹配 `^SimulTranslate-v{remote}-from-v{current}-patch\\.zip$`（忽略大小写，版本号先 normalize 去前导 v）；`check_for_update` 在当前版本等于 from 时附加字段，读取 `<patch>.sha256` 为 `patch_sha256_url`；缓存命中但 from 失配时清空补丁字段。`install_update` 仅当 `patch_from_version==VERSION` 且 to 与 info.version 一致时尝试补丁：用独立补丁哈希（绝不复用完整包哈希）经 `download_asset` 下载到缓存/临时 → `extract_zip` → `validate_extracted_patch`（清单元数据、路径安全、实际文件集合完全一致、exe 存在）→ `write_delete_list` → `_launch_batch(delete_list=…)`。任一步失败 → 清补丁临时物/坏缓存 → 自动回退原完整包流程（进度可能重来）。无补丁字段即旧流程（无任何行为变化）。缓存区分 `*-patch.zip` 与 `*-win64.zip`，成功后不删完整包缓存。
+- **替换脚本**：`_UPDATER_BAT` 仍是纯 ASCII；新增 `SIMUL_UPD_DELETE` 环境变量（UTF-8 列表，反斜杠相对路径）。robocopy 覆盖后且 `RC<8` 时才逐个 `if exist ... del`，再按 `SIMUL_UPD_RELAUNCH` 重启；`RC>=8` 保留临时目录/日志且不重启。删除列表不存在时行为同旧版。`write_updater_batch()` / `_launch_batch(delete_list=None)` 向后兼容。
+- **语言默认**：`AppSettings.language` 默认 `system`；`tests.test_i18n` 覆盖 `system_language` 探测、`normalize(system/auto/空)`、`tr_dynamic` 模板（~55 例）、真实 MainWindow 英文/中文动态文案。Qt 测试清理窗口时显式 `sendPostedEvents(DeferredDelete)` + `processEvents`（避免后续 `theme.apply` 的 `setStyleSheet` 被残留窗口拖慢/卡住）。
+- **演示 GIF**：`tools/make_demo_gif.py` 用真实 `SubtitleWindow`（深色主题、1100 px、3 行双语）+ 1280×600 深色渐变画布 + 新图标页眉 + 进度条，逐帧合成 21 帧 6.36 s（683 KB）的 `docs/img/demo_live.gif`；示例字幕取 `tests/smoke_ui.py` 的 LIVE_SAMPLES，不含任何真实用户数据。
 
 ### 首次使用向导（app/ui/first_run.py）
 ```python
@@ -409,3 +419,6 @@ class FirstRunWizard(QDialog):
 65. **主题（v1.9.0）**：14 项 `THEME_CHOICES`（system/light/dark + shiliu/ziluolan/dongfang/zhuqing/ehuang/indigo/dai/yaqing/songhua + contrast_light/contrast_dark）；`theme.apply` 白名单改为任意 `THEMES` 成员；`HIGH_CONTRAST_KEYS`；`_high_contrast_qss` 实色描边覆盖；`Theme.grad_from/grad_to/card` 字段；`ALLOWED_THEMES` 同步。`docs/theme-gallery.md` 记录配色与对比度；`tests/test_theme_palettes.py` 19 项。
 66. **更新后显示日志 / 通道（v1.9.0）**：`app/whats_new.py`、`check_for_update(channel=)`、`version_key` 预发布排序、缓存带 channel、`download_asset(reuse_verified=)`、`install_update(download_cache_dir=)`；`MainWindow.maybe_show_whats_new()`（`QTextBrowser.setMarkdown` 显示 `_show_update_notes`）、`_start_update_install` 记录 pending、`settings.update_channel` 下拉、`_show_changelog` 看随包 CHANGELOG（已加入 spec datas）。`tests/test_update.py` 52 项。
 67. **Splash / 图标 / 语言 / 安装器（v1.9.0）**：见上文对应小节；`app/main.py` 启动顺序改为 QApplication → 预套主题 → Splash → 单实例/Application → win.show → finish_with；`--offscreen` 不显示 Splash、不调度更新日志；图标/标题栏/托盘用新资产。
+68. **增量更新（v1.10.0）**：`app/update.py` 补丁资产识别 + `install_update` 补丁优先/失败回退；`app/update_patch.py` 清单校验与删除列表；`tools/make_patch.py` 生成 `SimulTranslate-vX-from-vY-patch.zip`。`ReleaseInfo` 新字段 `patch_name/patch_url/patch_size/patch_sha256_url/patch_sha256/patch_from_version/patch_to_version`（默认空）。旧客户端（≤1.9.0）不识别补丁，仍走完整包；从含本代码的 v1.10.0 起的下一次更新自动增量。`tests/test_update.py` 70 项。
+69. **语言默认跟随系统 + 动态英文（v1.10.0）**：`app/i18n.py` `LANGUAGES=[system,zh,en]`、`DEFAULT_LANGUAGE="system"`、`system_language()`、`normalize_language("system")`、`tr_dynamic()`；`EN_MESSAGES` 488 条 + 42 模板；`MainWindow._tr_dynamic()` 84 处调用（状态/按钮/标题/chip/更新/热键/延迟等）；`tests/test_i18n.py` 49 项。`tests/smoke_ui.py` 固定 `settings.language="zh"`。
+70. **自签名与演示 GIF（v1.10.0）**：自签名证书 RSA3072/SHA256（`CN=Linxi2134 SimulTranslate (self-signed)`），PFX/口令在本机 `%LOCALAPPDATA%\SimulTranslate-signing\`（不入库），公钥 `.cer` 随 Release；`release.py::_find_signtool()` 搜 Windows Kits；已签 exe/setup.exe 并带 RFC3161 时间戳。`tools/make_demo_gif.py` 生成 `docs/img/demo_live.gif`（1280×600、21 帧、6.36s、683 KB），用真实 SubtitleWindow + 示例字幕。

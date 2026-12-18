@@ -1083,7 +1083,7 @@ class MainWindow(QMainWindow):
         try:
             from app.i18n import apply_language, normalize_language
 
-            lang = normalize_language(getattr(self.settings, "language", "zh"))
+            lang = normalize_language(getattr(self.settings, "language", "system"))
             if lang == "zh":
                 return 0
             target = root if root is not None else self
@@ -1094,6 +1094,18 @@ class MainWindow(QMainWindow):
         except Exception as exc:  # noqa: BLE001 - 翻译失败保持中文原样
             log.debug("应用界面语言失败: %s", exc)
             return 0
+
+    def _tr_dynamic(self, text: str) -> str:
+        """翻译运行期动态设置的界面文案（仅英文界面生效；中文 / 未收录文案原样返回）。
+
+        ``tr_dynamic`` 永远不抛异常；这里再兜一层，翻译失败绝不能影响状态刷新。
+        """
+        try:
+            from app.i18n import tr_dynamic
+
+            return tr_dynamic(text, getattr(self.settings, "language", "system"))
+        except Exception:  # noqa: BLE001 - 翻译失败保持原文
+            return text
 
     # ------------------------------------------------------------ 标题栏
     def _build_titlebar(self) -> _TitleBar:
@@ -1981,8 +1993,8 @@ class MainWindow(QMainWindow):
                 text, obj = "未下载", "ChipWarn"
                 btn.setEnabled(not downloading)
                 btn.setVisible(True)
-                btn.setText("下载")
-            status.setText(text)
+                btn.setText(self._tr_dynamic("下载"))
+            status.setText(self._tr_dynamic(text))
             status.setObjectName(obj)
             status.style().unpolish(status)
             status.style().polish(status)
@@ -1996,12 +2008,12 @@ class MainWindow(QMainWindow):
             all_ready = not missing
             self.btn_models_all.setVisible(not all_ready)
             self.btn_models_all.setEnabled(bool(missing) and not downloading)
-            self.btn_models_all.setText(f"下载全部缺失（{len(missing)}）")
+            self.btn_models_all.setText(self._tr_dynamic(f"下载全部缺失（{len(missing)}）"))
             self.lbl_models_all.setVisible(all_ready)
 
     def _set_model_hint(self, text: str) -> None:
         """模型页的提示行：空文本时整行隐藏，不在卡片底部留一块空白。"""
-        self.model_page_hint.setText(text)
+        self.model_page_hint.setText(self._tr_dynamic(text))
         self.model_page_hint.setVisible(bool(text))
 
     def _download_all_models(self) -> None:
@@ -2062,7 +2074,7 @@ class MainWindow(QMainWindow):
             return
         row["bar"].setVisible(True)
         row["bar"].setValue(0)
-        row["status"].setText("连接中")
+        row["status"].setText(self._tr_dynamic("连接中"))
         row["status"].setObjectName("Chip")
         row["status"].style().unpolish(row["status"])
         row["status"].style().polish(row["status"])
@@ -2385,7 +2397,7 @@ class MainWindow(QMainWindow):
             "关于与更新", "从 GitHub Releases 检查新版本；自动替换仅支持 EXE 版。"
         )
         upd_row = QHBoxLayout()
-        self.lbl_current_version = QLabel(f"当前版本 v{VERSION}", upd_card)
+        self.lbl_current_version = QLabel(self._tr_dynamic(f"当前版本 v{VERSION}"), upd_card)
         self.lbl_current_version.setObjectName("Muted")
         upd_row.addWidget(self.lbl_current_version)
         upd_row.addStretch(1)
@@ -2832,8 +2844,10 @@ class MainWindow(QMainWindow):
         if failed and not dismissed:
             names = "、".join(label for _action, label in failed)
             self._warn_banner_text.setText(
-                f"有 {len(failed)} 个全局热键没有注册成功（可能被其它程序占用）：{names}。"
-                "可到「设置 → 热键」换一组组合键后重新注册。"
+                self._tr_dynamic(
+                    f"有 {len(failed)} 个全局热键没有注册成功（可能被其它程序占用）：{names}。"
+                    "可到「设置 → 热键」换一组组合键后重新注册。"
+                )
             )
             bar.setVisible(True)
         else:
@@ -2894,7 +2908,9 @@ class MainWindow(QMainWindow):
                 pass
             self.log(f"已忽略版本 v{info.version}")
             if hasattr(self, "update_status"):
-                self.update_status.setText(f"已忽略 v{info.version}，下次可在设置页手动检查")
+                self.update_status.setText(
+                    self._tr_dynamic(f"已忽略 v{info.version}，下次可在设置页手动检查")
+                )
 
     def _init_updater(self) -> None:
         from app.ui.update_manager import UpdateManager
@@ -2936,13 +2952,13 @@ class MainWindow(QMainWindow):
         if updater.busy:
             return
         self.btn_check_update.setEnabled(False)
-        self.update_status.setText("正在检查更新…")
+        self.update_status.setText(self._tr_dynamic("正在检查更新…"))
         updater.check(manual=True, channel=str(getattr(self.settings, "update_channel", "stable") or "stable"))
         QTimer.singleShot(1500, lambda: self.btn_check_update.setEnabled(True))
 
     def _on_update_status(self, message: str) -> None:
         if hasattr(self, "update_status"):
-            self.update_status.setText(message)
+            self.update_status.setText(self._tr_dynamic(message))
         self.btn_check_update.setEnabled(True)
         self.log(f"更新：{message}")
 
@@ -2950,7 +2966,9 @@ class MainWindow(QMainWindow):
         self.btn_check_update.setEnabled(True)
         if getattr(getattr(self, "updater", None), "manual", False):
             QMessageBox.information(
-                self, "检查更新", f"当前已是最新版本 v{VERSION}。"
+                self,
+                self._tr_dynamic("检查更新"),
+                self._tr_dynamic(f"当前已是最新版本 v{VERSION}。"),
             )
 
     def _on_update_failed(self, message: str) -> None:
@@ -2958,7 +2976,7 @@ class MainWindow(QMainWindow):
         self._close_update_progress()
         self.log(f"更新：{message}")
         if getattr(getattr(self, "updater", None), "manual", False):
-            QMessageBox.warning(self, "更新", message)
+            QMessageBox.warning(self, self._tr_dynamic("更新"), self._tr_dynamic(message))
 
     def _show_update_banner(self, info) -> None:
         """顶部提示条：不阻塞，错过弹窗也能看到。"""
@@ -2966,7 +2984,7 @@ class MainWindow(QMainWindow):
             return
         self._pending_update = info
         self._update_banner_text.setText(
-            f"发现新版本 v{info.version}（当前 v{VERSION}）"
+            self._tr_dynamic(f"发现新版本 v{info.version}（当前 v{VERSION}）")
         )
         self.update_banner.setVisible(True)
 
@@ -2980,9 +2998,11 @@ class MainWindow(QMainWindow):
         if not is_frozen():
             QMessageBox.information(
                 self,
-                "发现新版本",
-                f"发现新版本 v{info.version}（当前 v{VERSION}）。\n\n"
-                "源码运行模式不支持自动替换，请到发布页下载新版 EXE。",
+                self._tr_dynamic("发现新版本"),
+                self._tr_dynamic(
+                    f"发现新版本 v{info.version}（当前 v{VERSION}）。\n\n"
+                    "源码运行模式不支持自动替换，请到发布页下载新版 EXE。"
+                ),
             )
             QDesktopServices.openUrl(
                 QUrl("https://github.com/Linxi2134/simultranslate/releases")
@@ -2990,20 +3010,20 @@ class MainWindow(QMainWindow):
             return
         if self.cb_auto_install.isChecked():
             self.update_status.setText(
-                f"发现新版本 v{info.version}，正在自动下载安装…"
+                self._tr_dynamic(f"发现新版本 v{info.version}，正在自动下载安装…")
             )
             self._start_update_install(info, auto=True)
             return
         box = QMessageBox(self)
-        box.setWindowTitle("发现新版本")
-        box.setText(f"发现新版本 v{info.version}（当前 v{VERSION}）")
+        box.setWindowTitle(self._tr_dynamic("发现新版本"))
+        box.setText(self._tr_dynamic(f"发现新版本 v{info.version}（当前 v{VERSION}）"))
         notes = (info.notes or "").strip()
         if notes:
             box.setInformativeText(notes[:1600] + ("…" if len(notes) > 1600 else ""))
         box.setDetailedText(notes)
-        yes = box.addButton("下载并安装", QMessageBox.ButtonRole.AcceptRole)
-        later = box.addButton("稍后", QMessageBox.ButtonRole.RejectRole)
-        skip = box.addButton("忽略此版本", QMessageBox.ButtonRole.DestructiveRole)
+        yes = box.addButton(self._tr_dynamic("下载并安装"), QMessageBox.ButtonRole.AcceptRole)
+        later = box.addButton(self._tr_dynamic("稍后"), QMessageBox.ButtonRole.RejectRole)
+        skip = box.addButton(self._tr_dynamic("忽略此版本"), QMessageBox.ButtonRole.DestructiveRole)
         # 全屏/多窗口下也能看到
         box.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
         box.show()
@@ -3022,8 +3042,8 @@ class MainWindow(QMainWindow):
         if getattr(getattr(self, "updater", None), "busy", False):
             return
         self._update_auto = bool(auto)
-        dlg = QProgressDialog("正在下载更新…", "", 0, 100, self)
-        dlg.setWindowTitle("自动更新")
+        dlg = QProgressDialog(self._tr_dynamic("正在下载更新…"), "", 0, 100, self)
+        dlg.setWindowTitle(self._tr_dynamic("自动更新"))
         dlg.setCancelButton(None)
         dlg.setWindowModality(Qt.WindowModality.WindowModal)
         dlg.setMinimumDuration(0)
@@ -3049,7 +3069,7 @@ class MainWindow(QMainWindow):
         dlg = self._update_progress
         if dlg is not None:
             dlg.setValue(max(0, min(100, int(value))))
-            dlg.setLabelText(f"正在下载更新… {int(value)}%")
+            dlg.setLabelText(self._tr_dynamic(f"正在下载更新… {int(value)}%"))
 
     def _on_update_ready(self, batch: str) -> None:
         self._close_update_progress()
@@ -3061,9 +3081,11 @@ class MainWindow(QMainWindow):
         if not getattr(self, "_update_auto", False):
             QMessageBox.information(
                 self,
-                "更新已就绪",
-                "新版本已下载。程序现在退出，随后会自动替换文件并重新启动。\n"
-                "（模型与配置保存在 %LOCALAPPDATA% / %APPDATA%，不会丢失）",
+                self._tr_dynamic("更新已就绪"),
+                self._tr_dynamic(
+                    "新版本已下载。程序现在退出，随后会自动替换文件并重新启动。\n"
+                    "（模型与配置保存在 %LOCALAPPDATA% / %APPDATA%，不会丢失）"
+                ),
             )
         QApplication.instance().quit()
 
@@ -3143,9 +3165,9 @@ class MainWindow(QMainWindow):
             for label in (self._badges.get(key), self._model_labels.get(key)):
                 if label is None:
                     continue
-                label.setText(text)
+                label.setText(self._tr_dynamic(text))
                 label.setObjectName(obj)
-                label.setToolTip(f"{name}：{detail or text}")
+                label.setToolTip(self._tr_dynamic(f"{name}：{detail or text}"))
                 label.style().unpolish(label)
                 label.style().polish(label)
             details.append(f"{name}：{detail or state}")
@@ -3186,10 +3208,10 @@ class MainWindow(QMainWindow):
             text, obj = f"模型 {ok}/5（可选缺）", "Chip"
         else:
             text, obj = f"模型 {ok}/5", "ChipOk"
-        self._model_summary.setText(text)
+        self._model_summary.setText(self._tr_dynamic(text))
         self._model_summary.setObjectName(obj)
         self._model_summary.setToolTip(
-            "；".join(details) if details else "本地模型准备状态"
+            self._tr_dynamic("；".join(details) if details else "本地模型准备状态")
         )
         self._model_summary.style().unpolish(self._model_summary)
         self._model_summary.style().polish(self._model_summary)
@@ -3293,7 +3315,7 @@ class MainWindow(QMainWindow):
             self.cb_update_channel.blockSignals(False)
         if hasattr(self, "cb_language"):
             self.cb_language.blockSignals(True)
-            self._select_data(self.cb_language, getattr(s, "language", "zh") or "zh")
+            self._select_data(self.cb_language, getattr(s, "language", "system") or "system")
             self.cb_language.blockSignals(False)
 
         # 字幕
@@ -3473,16 +3495,18 @@ class MainWindow(QMainWindow):
         except Exception:  # noqa: BLE001
             pass
         if region is None:
-            self.region_info.setText("尚未选择区域")
+            self.region_info.setText(self._tr_dynamic("尚未选择区域"))
             return
         x, y, w, h = region.logical_rect()
         hwnd = self._capture_window_hwnd()
         title = str(getattr(self.settings.screen, "window_title", "") or "")
         prefix = f"跟随窗口：{title} · " if hwnd else ""
         self.region_info.setText(
-            prefix
-            + f"位置 {int(x)}, {int(y)} · 尺寸 {int(w)}×{int(h)} · DPR {region.dpr:g}"
-            + (f" · {region.screen_name}" if region.screen_name else "")
+            self._tr_dynamic(
+                prefix
+                + f"位置 {int(x)}, {int(y)} · 尺寸 {int(w)}×{int(h)} · DPR {region.dpr:g}"
+                + (f" · {region.screen_name}" if region.screen_name else "")
+            )
         )
         self._panel_user_closed = False
         if not quiet:
@@ -3760,7 +3784,7 @@ class MainWindow(QMainWindow):
 
     def _direct_start_live(self) -> None:
         if self.live is None:
-            self.live_status.setText("控制器未就绪：无法开始（预览模式）")
+            self.live_status.setText(self._tr_dynamic("控制器未就绪：无法开始（预览模式）"))
             self.log("同传控制器缺失，已跳过开始")
             self._set_live_ui(False)
             return
@@ -3768,11 +3792,11 @@ class MainWindow(QMainWindow):
             return
         cfg = self.current_live_config()
         if cfg.source == "file" and not cfg.file_path:
-            self.live_status.setText("请先选择音频文件")
+            self.live_status.setText(self._tr_dynamic("请先选择音频文件"))
             self.log("未选择音频文件")
             return
         if cfg.source == "window" and not (cfg.audio_window_hwnd and cfg.audio_window_pid):
-            self.live_status.setText("请先选择要抓取声音的窗口")
+            self.live_status.setText(self._tr_dynamic("请先选择要抓取声音的窗口"))
             self.log("未选择窗口声音来源")
             return
         self.live.start(cfg)
@@ -3792,7 +3816,7 @@ class MainWindow(QMainWindow):
         self.btn_start_live.setEnabled(not running)
         self.btn_stop_live.setEnabled(running)
         # 运行中主按钮只作为状态展示（禁用态文字），不占“主操作”的位置
-        self.btn_start_live.setText("运行中…" if running else "开始同传")
+        self.btn_start_live.setText(self._tr_dynamic("运行中…" if running else "开始同传"))
         self._set_dot_color(self._live_dot, theme.SUCCESS if running else theme.MUTED)
         # 音源/设备/引擎在运行中改不了；语言与精修可以即时生效
         self.cb_live_mt.setEnabled(not running)
@@ -3811,11 +3835,12 @@ class MainWindow(QMainWindow):
         self.cb_s2st.setEnabled(not running)
         if running:
             self._live_started_at = time.monotonic()
-            self.live_status.setText("运行中")
+            self.live_status.setText(self._tr_dynamic("运行中"))
         else:
             self._live_started_at = 0.0
-            if not self.live_status.text().startswith(("控制器", "错误")):
-                self.live_status.setText("已停止")
+            # 英文界面下“控制器未就绪 / Error:”同样不能被“已停止”覆盖
+            if not self.live_status.text().startswith(("控制器", "错误", "Controller", "Error")):
+                self.live_status.setText(self._tr_dynamic("已停止"))
             if hasattr(self, "_level_meter"):
                 self._level_meter.set_value(0.0)
         self._update_title_state()
@@ -3823,7 +3848,7 @@ class MainWindow(QMainWindow):
     def _on_live_partial(self, seg_id: int, text: str) -> None:
         self.subtitle.set_partial(text)
         if text:
-            self.live_status.setText(f"识别中：{text[:28]}")
+            self.live_status.setText(self._tr_dynamic(f"识别中：{text[:28]}"))
 
     def _on_live_committed(self, seg_id: int, text: str) -> None:
         if text:
@@ -3919,11 +3944,11 @@ class MainWindow(QMainWindow):
         self.log(f"整句精修 #{utt_id}：{dst[:40]}")
 
     def _on_live_status(self, msg: str) -> None:
-        self.live_status.setText(str(msg))
+        self.live_status.setText(self._tr_dynamic(str(msg)))
         self.log(f"同传：{msg}")
 
     def _on_live_error(self, msg: str) -> None:
-        self.live_status.setText(f"错误：{msg}")
+        self.live_status.setText(self._tr_dynamic(f"错误：{msg}"))
         self.log(f"同传错误：{msg}")
         self._set_badge_style("BadgeOff")
 
@@ -3937,7 +3962,7 @@ class MainWindow(QMainWindow):
             # 开始即显示字幕窗，避免等第一句译文才出现
             try:
                 self.subtitle.show_()
-                self.btn_subtitle.setText("隐藏字幕窗")
+                self.btn_subtitle.setText(self._tr_dynamic("隐藏字幕窗"))
             except Exception as exc:  # noqa: BLE001
                 self.log(f"显示字幕窗失败：{exc}")
         self._update_title_state()
@@ -3974,14 +3999,14 @@ class MainWindow(QMainWindow):
         except Exception:  # noqa: BLE001
             pass
         self._reader_pending = True
-        self.reader.set_status("正在识别并翻译…")
+        self.reader.set_status(self._tr_dynamic("正在识别并翻译…"))
         self.reader.show_near(self._region)
         self._sync_exclude_rects()
         try:
             self.screen.translate_once(self._region)
         except Exception as exc:  # noqa: BLE001
             self._reader_pending = False
-            self.reader.set_status(f"抓取失败：{exc}")
+            self.reader.set_status(self._tr_dynamic(f"抓取失败：{exc}"))
 
     def _reader_refresh(self) -> None:
         self._on_reader_translate()
@@ -4013,12 +4038,12 @@ class MainWindow(QMainWindow):
         except Exception:  # noqa: BLE001
             pass
         self._overlay_pending = True
-        self.screen_status.setText("正在生成覆盖层…")
+        self.screen_status.setText(self._tr_dynamic("正在生成覆盖层…"))
         try:
             self.screen.translate_once(self._region)
         except Exception as exc:  # noqa: BLE001
             self._overlay_pending = False
-            self.screen_status.setText(f"覆盖层失败：{exc}")
+            self.screen_status.setText(self._tr_dynamic(f"覆盖层失败：{exc}"))
 
     def _on_select_region(self) -> None:
         self._dispatch(self.select_region, "select_region", self._pick_region)
@@ -4034,7 +4059,7 @@ class MainWindow(QMainWindow):
             from app.ui.region_picker import RegionPicker
         except Exception as exc:  # noqa: BLE001 - 模块可能尚未交付
             self.log(f"区域框选暂不可用：{exc}")
-            self.screen_status.setText("区域框选模块未就绪")
+            self.screen_status.setText(self._tr_dynamic("区域框选模块未就绪"))
             return
         try:
             picker = RegionPicker()
@@ -4053,11 +4078,11 @@ class MainWindow(QMainWindow):
 
     def _direct_start_screen(self) -> None:
         if self._region is None and not self._capture_window_hwnd():
-            self.screen_status.setText("请先框选屏幕区域")
+            self.screen_status.setText(self._tr_dynamic("请先框选屏幕区域"))
             self.log("屏幕翻译：尚未选择区域")
             return
         if self.screen is None:
-            self.screen_status.setText("控制器未就绪（预览模式）")
+            self.screen_status.setText(self._tr_dynamic("控制器未就绪（预览模式）"))
             self._set_screen_ui(False)
             return
         if bool(getattr(self.screen, "is_running", False)):
@@ -4093,13 +4118,15 @@ class MainWindow(QMainWindow):
         self._screen_running = bool(running)
         self.btn_start_screen.setEnabled(not running)
         self.btn_stop_screen.setEnabled(running)
-        self.btn_start_screen.setText("运行中…" if running else "开始")
+        self.btn_start_screen.setText(self._tr_dynamic("运行中…" if running else "开始"))
         # 框选与间隔运行中可直接调整（下一轮生效），覆盖/持续覆盖需要重启
         self.cb_screen_mt.setEnabled(not running)
         self.cb_screen_tgt.setEnabled(True)
         self.cb_screen_cover.setEnabled(not running)
         if not running:
-            self.screen_status.setText("已停止" if self.screen_status.text() != "就绪" else "就绪")
+            # 英文界面下状态文字是 “Ready”，与中文“就绪”等价，不能被“已停止”覆盖
+            ready = self.screen_status.text() in ("就绪", "Ready")
+            self.screen_status.setText(self._tr_dynamic("就绪" if ready else "已停止"))
         self._update_title_state()
 
     def _on_screen_lines(self, lines) -> None:
@@ -4164,12 +4191,12 @@ class MainWindow(QMainWindow):
             and not self._panel_user_closed
         ):
             self.panel.show_at_region(self._region, cover=self.cb_screen_cover.isChecked())
-        self.panel.set_status("" if valid else "未检测到文本")
+        self.panel.set_status("" if valid else self._tr_dynamic("未检测到文本"))
         if self._reader_pending:
             self._reader_pending = False
             self.reader.set_paragraphs(
                 valid,
-                f"已翻译 {len(valid)} 段 · 点击「重新识别」可刷新" if valid else "",
+                self._tr_dynamic(f"已翻译 {len(valid)} 段 · 点击「重新识别」可刷新") if valid else "",
             )
         if self._overlay_pending:
             self._overlay_pending = False
@@ -4177,9 +4204,9 @@ class MainWindow(QMainWindow):
                 self.overlay.set_content(
                     self._region, valid, self._last_screen_image
                 )
-                self.screen_status.setText(f"覆盖层已显示（{len(valid)} 段）")
+                self.screen_status.setText(self._tr_dynamic(f"覆盖层已显示（{len(valid)} 段）"))
             else:
-                self.screen_status.setText("未检测到可覆盖的文字")
+                self.screen_status.setText(self._tr_dynamic("未检测到可覆盖的文字"))
         self._sync_exclude_rects()
 
     def _screen_exclude_rects(self) -> list[tuple[int, int, int, int]]:
@@ -4284,19 +4311,19 @@ class MainWindow(QMainWindow):
             card.event.set()
 
     def _on_screen_status(self, msg: str) -> None:
-        self.screen_status.setText(str(msg))
+        self.screen_status.setText(self._tr_dynamic(str(msg)))
         self.log(f"屏幕翻译：{msg}")
 
     def _on_screen_error(self, msg: str) -> None:
-        self.screen_status.setText(f"错误：{msg}")
+        self.screen_status.setText(self._tr_dynamic(f"错误：{msg}"))
         self.log(f"屏幕翻译错误：{msg}")
         self._set_badge_style("BadgeOff")
         if self._reader_pending:
             self._reader_pending = False
-            self.reader.set_status(f"翻译失败：{msg}")
+            self.reader.set_status(self._tr_dynamic(f"翻译失败：{msg}"))
         if self._overlay_pending:
             self._overlay_pending = False
-            self.screen_status.setText(f"覆盖层失败：{msg}")
+            self.screen_status.setText(self._tr_dynamic(f"覆盖层失败：{msg}"))
 
     def _on_screen_running(self, running: bool) -> None:
         if running:
@@ -4305,7 +4332,7 @@ class MainWindow(QMainWindow):
             self._finish_session("screen")
         self._set_screen_ui(bool(running))
         if running:
-            self._title_state.setText("屏幕翻译中")
+            self._title_state.setText(self._tr_dynamic("屏幕翻译中"))
         else:
             self._exit_continuous()
         self.log("屏幕翻译开始" if running else "屏幕翻译结束")
@@ -4332,7 +4359,7 @@ class MainWindow(QMainWindow):
         if self.panel.isVisible():
             self.panel.close_panel()
             self._panel_user_closed = True
-            self.btn_panel.setText("显示悬浮面板")
+            self.btn_panel.setText(self._tr_dynamic("显示悬浮面板"))
             return
         if self._region is None and not self._capture_window_hwnd():
             self.log("悬浮面板：尚未选择区域")
@@ -4344,12 +4371,12 @@ class MainWindow(QMainWindow):
         self.panel.set_lines(self._last_screen_lines)
         self.panel.show_at_region(self._region, cover=self.cb_screen_cover.isChecked())
         self._sync_exclude_rects()
-        self.btn_panel.setText("隐藏悬浮面板")
+        self.btn_panel.setText(self._tr_dynamic("隐藏悬浮面板"))
 
     def _on_panel_closed(self) -> None:
         self._panel_user_closed = True
         self._sync_exclude_rects()
-        self.btn_panel.setText("显示悬浮面板")
+        self.btn_panel.setText(self._tr_dynamic("显示悬浮面板"))
 
     def _on_cover_toggled(self, cover: bool) -> None:
         self.panel.set_cover(bool(cover))
@@ -4374,7 +4401,9 @@ class MainWindow(QMainWindow):
                     self._region, list(self._last_screen_lines), self._last_screen_image
                 )
             self.screen_status.setText(
-                "持续覆盖已开启" if self._screen_running else "持续覆盖：点“开始”后生效"
+                self._tr_dynamic(
+                    "持续覆盖已开启" if self._screen_running else "持续覆盖：点“开始”后生效"
+                )
             )
         else:
             self.overlay.clear()
@@ -4402,7 +4431,7 @@ class MainWindow(QMainWindow):
         if s2st:
             self.cb_tts.setChecked(False)
         self.cb_tts.setToolTip(
-            "已选择 B站 S2ST，语音由 S2ST 生成；本地 TTS 已停用" if s2st else ""
+            self._tr_dynamic("已选择 B站 S2ST，语音由 S2ST 生成；本地 TTS 已停用") if s2st else ""
         )
 
     def _on_ui_preset_changed(self) -> None:
@@ -4427,7 +4456,7 @@ class MainWindow(QMainWindow):
         self.subtitle.toggle()
         self._sync_exclude_rects()
         self.btn_subtitle.setText(
-            "隐藏字幕窗" if self.subtitle.isVisible() else "显示字幕窗"
+            self._tr_dynamic("隐藏字幕窗" if self.subtitle.isVisible() else "显示字幕窗")
         )
 
     def _on_sub_click_toggled(self, checked: bool) -> None:
@@ -4516,7 +4545,7 @@ class MainWindow(QMainWindow):
             ok, msg = False, f"术语表不可用：{exc}"
         label = getattr(self, "glossary_status", None)
         if label is not None:
-            label.setText(msg or "")
+            label.setText(self._tr_dynamic(msg or ""))
             label.setObjectName("ChipOk" if (ok and enabled and path) else "Hint")
             try:
                 label.style().unpolish(label)
@@ -4748,7 +4777,7 @@ class MainWindow(QMainWindow):
 
     def _reload_hotkeys(self) -> None:
         if self.hotkeys is None:
-            self.hk_status.setText("热键未绑定（由主程序注册）")
+            self.hk_status.setText(self._tr_dynamic("热键未绑定（由主程序注册）"))
             return
         n = 0
         try:
@@ -4756,7 +4785,7 @@ class MainWindow(QMainWindow):
         except Exception as exc:  # noqa: BLE001
             self.log(f"重新注册热键失败：{exc}")
         self.settings.hotkeys = self._collect_hotkeys()
-        self.hk_status.setText(f"已注册 {n} 个热键")
+        self.hk_status.setText(self._tr_dynamic(f"已注册 {n} 个热键"))
         # 用户主动改键后重新给一次提醒机会：如果还是冲突，横幅会再次出现
         self.settings.hotkey_banner_dismissed = False
         self._update_hotkey_status()
@@ -4773,7 +4802,7 @@ class MainWindow(QMainWindow):
 
     def _update_hotkey_status(self) -> None:
         if self.hotkeys is None:
-            self.hk_status.setText("热键由主程序注册；保存后下次启动生效")
+            self.hk_status.setText(self._tr_dynamic("热键由主程序注册；保存后下次启动生效"))
             return
         try:
             desc = self.hotkeys.describe()
@@ -4784,7 +4813,7 @@ class MainWindow(QMainWindow):
         text = f"已注册 {ok}/{len(desc)}"
         if fail:
             text += "；未注册：" + "、".join(fail)
-        self.hk_status.setText(text)
+        self.hk_status.setText(self._tr_dynamic(text))
         self._update_hotkey_banner()
 
     def _save_settings(self) -> None:
@@ -4838,9 +4867,9 @@ class MainWindow(QMainWindow):
         s.update_channel = (
             self.cb_update_channel.currentData() if hasattr(self, "cb_update_channel") else None
         ) or "stable"
-        old_language = str(getattr(s, "language", "zh") or "zh")
+        old_language = str(getattr(s, "language", "system") or "system")
         if hasattr(self, "cb_language"):
-            s.language = self.cb_language.currentData() or "zh"
+            s.language = self.cb_language.currentData() or "system"
         s.theme = (
             self.cb_theme.currentData() if getattr(self, "cb_theme", None) else None
         ) or s.theme
@@ -4867,14 +4896,14 @@ class MainWindow(QMainWindow):
 
         try:
             s.save()
-            self.settings_hint.setText("配置已保存")
+            self.settings_hint.setText(self._tr_dynamic("配置已保存"))
             self.log("配置已保存")
         except Exception as exc:  # noqa: BLE001
-            self.settings_hint.setText(f"保存失败：{exc}")
+            self.settings_hint.setText(self._tr_dynamic(f"保存失败：{exc}"))
             self.log(f"配置保存失败：{exc}")
         self.apply_settings()
-        if str(getattr(s, "language", "zh") or "zh") != old_language:
-            self.settings_hint.setText("配置已保存；界面语言将在重启程序后生效")
+        if str(getattr(s, "language", "system") or "system") != old_language:
+            self.settings_hint.setText(self._tr_dynamic("配置已保存；界面语言将在重启程序后生效"))
             self.log(f"界面语言已改为 {s.language}，重启程序后生效")
         if self.hotkeys is not None:
             try:
@@ -4897,12 +4926,14 @@ class MainWindow(QMainWindow):
 
     def _update_nav_hint(self) -> None:
         # 固定显示全局热键，不随页面轮换：同一位置的内容每次切换都变反而找不到
-        self._nav_hint.setText("全局热键\nL 同传 · S 框选\nT 单次 · P 面板\nH 字幕 · Q 退出")
+        self._nav_hint.setText(
+            self._tr_dynamic("全局热键\nL 同传 · S 框选\nT 单次 · P 面板\nH 字幕 · Q 退出")
+        )
 
     def _toggle_log(self, on: bool) -> None:
         self._log_wrap.setVisible(on)
         self.log_view.setVisible(on)
-        self._btn_log.setText("日志 ▾" if on else "日志")
+        self._btn_log.setText(self._tr_dynamic("日志 ▾" if on else "日志"))
         self._sync_log_margins()
 
     def _sync_log_margins(self, *_args) -> None:
@@ -4926,16 +4957,16 @@ class MainWindow(QMainWindow):
 
     def _update_title_state(self) -> None:
         if self._live_running and self._screen_running:
-            self._title_state.setText("同传 + 屏幕翻译")
+            self._title_state.setText(self._tr_dynamic("同传 + 屏幕翻译"))
             color = theme.SUCCESS
         elif self._live_running:
-            self._title_state.setText("同传中")
+            self._title_state.setText(self._tr_dynamic("同传中"))
             color = theme.SUCCESS
         elif self._screen_running:
-            self._title_state.setText("屏幕翻译中")
+            self._title_state.setText(self._tr_dynamic("屏幕翻译中"))
             color = theme.SUCCESS  # “运行中”统一用绿色，不按功能换色
         else:
-            self._title_state.setText("空闲")
+            self._title_state.setText(self._tr_dynamic("空闲"))
             color = theme.MUTED
         self._title_state.setStyleSheet(f"color: {color}; font-size: 12px;")
         self._set_dot_color(self._status_dot, color)
@@ -5040,10 +5071,10 @@ class MainWindow(QMainWindow):
         if self._latencies:
             avg = sum(self._latencies) / len(self._latencies)
             self.lbl_latency.setText(f"{avg * 1000:.0f} ms")
-            self._latency_label.setText(f"延迟  {avg * 1000:.0f} ms")
+            self._latency_label.setText(self._tr_dynamic(f"延迟  {avg * 1000:.0f} ms"))
         else:
             self.lbl_latency.setText("—")
-            self._latency_label.setText("延迟  —")
+            self._latency_label.setText(self._tr_dynamic("延迟  —"))
 
         rtf = self._rtf_value()
         self.lbl_rtf.setText(f"{rtf:.2f}" if rtf is not None else "—")
@@ -5083,7 +5114,7 @@ class MainWindow(QMainWindow):
         if hasattr(self, "_device_row"):
             self._device_row.setVisible(not is_window)
             self._audio_window_row.setVisible(is_window)
-            self.lbl_device.setText("音频窗口" if is_window else "设备")
+            self.lbl_device.setText(self._tr_dynamic("音频窗口" if is_window else "设备"))
         if is_window and hasattr(self, "cb_audio_window"):
             self._refresh_audio_windows()
         self._fill_devices()

@@ -11,8 +11,8 @@
 
 | 版本 | 是否支持 |
 | --- | --- |
-| 1.9.x（当前版本） | ✅ 支持 |
-| ≤ 1.8.x | ❌ 不再支持（请先升级） |
+| 1.10.x（当前版本） | ✅ 支持 |
+| ≤ 1.9.x | ❌ 不再支持（请先升级） |
 
 ## 私下报告漏洞
 
@@ -31,17 +31,28 @@
   缺少 `.sha256` 资产时保持旧行为（不校验，仅为兼容旧发布）。
 - **更新包完整性**：发布脚本 `tools/release.py` 会为每个 zip 生成 `.sha256`；
   官方 Release 应同时上传 zip 与 `.sha256` 两个资产。
+- **增量补丁完整性**：`SimulTranslate-vX-from-vY-patch.zip` 同样附 `.sha256`，客户端用**补丁自己的**
+  `.sha256` 校验（不会拿完整包哈希去校验补丁）。补丁先按 `patch-manifest.json` 校验 from/to 版本、
+  文件路径安全、解压后文件集合与清单一致；清单 `deletions` 只能是相对路径。任一步失败即丢弃补丁并
+  回退到完整包（同样做完整包 SHA-256 校验）；不会被利用来跳过完整包校验。补丁只从与完整包相同的
+  GitHub 官方 HTTPS 资产地址下载。
 - **更新通道**：`stable` 只接受正式 Release；`beta` 会额外接受预发布版本（版本仍按语义版本排序），
   两者缓存隔离。是否加入 beta 由用户在设置页自行选择，默认 `stable`。
-- **代码签名**：`tools/release.py` / `tools/build_installer.py` 支持在提供环境变量
-  `SIMUL_SIGN_PFX` / `SIMUL_SIGN_PASSWORD`（以及可选 `SIMUL_SIGNTOOL`、`SIMUL_SIGN_TS`）时
-  用 `signtool.exe` 做 Authenticode 签名。**目前官方构建没有可用的受信任代码签名证书，产物未签名**；
-  请以 GitHub Release 资产与 `.sha256` 为准。没有签名私钥/证书时不会伪造签名。
+- **代码签名**：`tools/release.py` / `tools/build_installer.py` 在提供 `SIMUL_SIGN_PFX` /
+  `SIMUL_SIGN_PASSWORD`（以及可选 `SIMUL_SIGNTOOL`、`SIMUL_SIGN_TS`）时用 `signtool.exe` 做
+  Authenticode 签名（sha256 + RFC 3161 时间戳）。**v1.10.0 起官方产物（exe 与 setup.exe）使用项目
+  自签名证书 `CN=Linxi2134 SimulTranslate (self-signed)` 签名，不是受信任 CA 签发的证书**；
+  Windows SmartScreen 仍可能提示未知发布者。公钥证书随 Release 上传为 `SimulTranslate-code-signing.cer`，
+  愿意信任的用户可导入「受信任的根证书颁发机构」后用 `Get-AuthenticodeSignature` / `signtool verify`
+  校验。**自签名只能证明与项目证书一致，不能证明发布者身份**；请仍以 GitHub Release 与 `.sha256` 为准。
+  代码签名私钥 PFX 与口令只保存在本机 `%LOCALAPPDATA%\SimulTranslate-signing\`，不进仓库/Release。
+  没有签名私钥/证书时不会伪造签名（未配置环境变量则跳过签名并在日志提示）。
 - **窗口声音采集**：`proc-tap` 通过 WASAPI 进程回环只采集所选窗口进程的音频（全在本机内存中处理），
   `pycaw` 仅读取音频会话信息用于在进程回环不可用时定位播放设备；两者都不联网。
 - **诊断 / 更新日志状态**：`update_notes.json` 与 `update_notes` 只是版本号与公开的 Release 说明文本，不含敏感信息。
 - **替换脚本**：更新时写入临时目录的 `.bat` 为纯 ASCII，路径经环境变量传递，避免命令注入；
-  替换完成后自动清理。
+  增量补丁的删除清单（UTF-8 文本、仅相对路径）经环境变量传入并在 robocopy 成功后逐条 `del`；
+  清单路径由客户端校验（拒绝绝对路径 / `..` / 盘符等）；替换完成后自动清理。
 - **模型下载**：只从内置清单中的官方/可信来源下载并校验；模型目录可由用户自行更改。
 - **本地数据**：配置、会话历史、日志与诊断包存放于用户目录（`%APPDATA%` / `%LOCALAPPDATA%`），
   不会上传到任何服务器。第三方在线引擎（B 站 Index 接口）使用时会把你选中的文本/音频发送给该服务，

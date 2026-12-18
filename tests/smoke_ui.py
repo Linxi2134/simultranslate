@@ -312,6 +312,8 @@ def main() -> int:
     print(f"[UI] Python {sys.version.split()[0]} / Qt {QGuiApplication.platformName()}")
 
     settings = AppSettings()
+    # CI 冒烟固定中文界面（与 runner 系统语言无关）；本机 --docs 截图展示默认「跟随系统」
+    settings.language = "system" if ARGS.docs else "zh"
     settings.theme = ARGS.theme
     settings.subtitle.position = "bottom"
     settings.subtitle.max_lines = 3

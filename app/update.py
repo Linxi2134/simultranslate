@@ -14,9 +14,17 @@
 - 可选地复用已经完整下载且 SHA-256 校验一致的安装包（``download_asset`` 的
   ``reuse_verified`` / ``install_update`` 的 ``download_cache_dir``），重试时
   不必重新下载整包。这只是“整包复用”，不是二进制差分更新。
+- **文件级增量更新**：同一 Release 若附带
+  ``SimulTranslate-v{目标版本}-from-v{当前版本}-patch.zip``，且其
+  ``patch_from_version`` 与当前 ``VERSION`` 一致，则优先只下载该补丁（远小于
+  完整包）。补丁解压后校验 ``patch-manifest.json``、来源 / 目标版本和文件集合，
+  再由替换脚本 robocopy 覆盖新增 / 变更文件，并按清单删除旧版独有的文件。
+  补丁下载、校验、解压、清单校验任一步失败都会记录日志并自动回退到完整包。
+  清单格式与纯校验辅助见 :mod:`app.update_patch`；补丁由 ``tools/make_patch.py``
+  从旧完整包与新构建生成。
 - 替换由临时 ``.bat`` 完成：它等待 ``SimulTranslate.exe`` 退出后 robocopy 覆盖，
-  再重新启动程序；路径经环境变量传入（脚本本身保持纯 ASCII），模型目录
-  （%LOCALAPPDATA%）不受影响。
+  （增量补丁时先按删除列表清掉旧版独有文件）再重新启动程序；路径经环境变量
+  传入（脚本本身保持纯 ASCII），模型目录（%LOCALAPPDATA%）不受影响。
 - 检查结果缓存 6 小时（可在界面手动强制刷新），避免触发 GitHub 未认证 API 限流；
   缓存记录带通道名，``stable`` / ``beta`` 互不串用。
 
@@ -30,6 +38,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -40,11 +49,18 @@ import time
 import urllib.parse
 import urllib.request
 import zipfile
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Callable
 
 from app.config import CONFIG_DIR, VERSION
+from app.update_patch import (
+    normalize_version as normalize_patch_version,
+    validate_extracted_patch,
+    write_delete_list,
+)
+
+logger = logging.getLogger(__name__)
 
 GITHUB_REPO = "Linxi2134/simultranslate"
 GITHUB_API_BASE = f"https://api.github.com/repos/{GITHUB_REPO}"
@@ -91,6 +107,17 @@ class ReleaseInfo:
     sha256_url: str = ""
     #: 可选的期望 SHA-256（64 位十六进制）；为空表示由 ``sha256_url`` 或旧行为决定
     sha256: str = ""
+    #: 同一 Release 中匹配当前版本的增量补丁资产名、下载地址与大小；没有则依次为空串 / 0
+    patch_name: str = ""
+    patch_url: str = ""
+    patch_size: int = 0
+    #: ``<patch_name>.sha256`` 伴随资产的下载地址；没有则为空串
+    patch_sha256_url: str = ""
+    #: 可选的补丁期望 SHA-256（预置用）；补丁校验不会使用完整包的 ``sha256``
+    patch_sha256: str = ""
+    #: 补丁来源 / 目标版本（已去掉前导 v）；没有补丁时为空串
+    patch_from_version: str = ""
+    patch_to_version: str = ""
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -205,6 +232,65 @@ def _find_sha256_asset(release: dict, asset_name: str) -> str:
     return ""
 
 
+def _find_patch_asset(
+    release: dict, remote_version: str, current_version: str
+) -> tuple[str, str, int] | None:
+    """在 Release 资产中找匹配当前版本的增量补丁，返回 (name, url, size)。
+
+    资产名必须精确匹配
+    ``SimulTranslate-v{remote_version}-from-v{current_version}-patch.zip``
+    （仅大小写不敏感；两端版本号先规范化掉可选的单个前导 ``v``，再用
+    ``re.escape`` + 锚点匹配，因此预发布版本里的 ``-`` 不会被当成通配）。
+    只记录地址与大小，检查阶段不下载补丁或校验文件。
+    """
+    remote = normalize_patch_version(remote_version)
+    current = normalize_patch_version(current_version)
+    if not remote or not current:
+        return None
+    pattern = re.compile(
+        rf"^SimulTranslate-v{re.escape(remote)}-from-v{re.escape(current)}-patch\.zip$",
+        re.IGNORECASE,
+    )
+    for asset in release.get("assets") or []:
+        name = str(asset.get("name") or "")
+        url = str(asset.get("browser_download_url") or "")
+        if not pattern.fullmatch(name):
+            continue
+        if not url.startswith(("https://", "http://")):
+            continue
+        return name, url, int(asset.get("size") or 0)
+    return None
+
+
+def _clear_patch_fields(info: ReleaseInfo) -> ReleaseInfo:
+    """去掉补丁信息，只保留可用的完整包流程。"""
+    return replace(
+        info,
+        patch_name="",
+        patch_url="",
+        patch_size=0,
+        patch_sha256_url="",
+        patch_sha256="",
+        patch_from_version="",
+        patch_to_version="",
+    )
+
+
+def _patch_for_current_version(info: ReleaseInfo, current_version: str) -> ReleaseInfo:
+    """缓存命中也只保留真正匹配本次当前版本的补丁信息。"""
+    if not (info.patch_url and info.patch_name):
+        return _clear_patch_fields(info) if info.patch_name or info.patch_url else info
+    from_ok = normalize_patch_version(info.patch_from_version) == normalize_patch_version(
+        current_version
+    )
+    to_ok = (
+        not info.patch_to_version
+        or normalize_patch_version(info.patch_to_version)
+        == normalize_patch_version(info.version)
+    )
+    return info if from_ok and to_ok else _clear_patch_fields(info)
+
+
 def _release_from_dict(data: dict) -> ReleaseInfo | None:
     if not data:
         return None
@@ -220,6 +306,13 @@ def _release_from_dict(data: dict) -> ReleaseInfo | None:
             published_at=str(data.get("published_at") or ""),
             sha256_url=str(data.get("sha256_url") or ""),
             sha256=str(data.get("sha256") or ""),
+            patch_name=str(data.get("patch_name") or ""),
+            patch_url=str(data.get("patch_url") or ""),
+            patch_size=int(data.get("patch_size") or 0),
+            patch_sha256_url=str(data.get("patch_sha256_url") or ""),
+            patch_sha256=str(data.get("patch_sha256") or ""),
+            patch_from_version=str(data.get("patch_from_version") or ""),
+            patch_to_version=str(data.get("patch_to_version") or ""),
         )
     except (KeyError, TypeError, ValueError):
         return None
@@ -332,7 +425,11 @@ def check_for_update(
         ):
             info = cached[1]
             if info is None or is_newer(info.version, current_version):
-                return info
+                return (
+                    None
+                    if info is None
+                    else _patch_for_current_version(info, current_version)
+                )
             return None
 
     payload = _get_json(api_url, timeout)
@@ -343,6 +440,8 @@ def check_for_update(
     release, asset = picked
     tag = str(release.get("tag_name") or "")
     remote = tag.lstrip("vV")
+    patch_asset = _find_patch_asset(release, remote, current_version)
+    patch_name, patch_url, patch_size = patch_asset or ("", "", 0)
     info = ReleaseInfo(
         version=remote,
         tag=tag,
@@ -353,6 +452,16 @@ def check_for_update(
         asset_size=asset[2],
         published_at=str(release.get("published_at") or ""),
         sha256_url=_find_sha256_asset(release, asset[0]),
+        patch_name=patch_name,
+        patch_url=patch_url,
+        patch_size=patch_size,
+        patch_sha256_url=(
+            _find_sha256_asset(release, patch_name) if patch_name else ""
+        ),
+        patch_from_version=(
+            normalize_patch_version(current_version) if patch_name else ""
+        ),
+        patch_to_version=remote if patch_name else "",
     )
     _write_cache(cache_path, info, channel)
     return info
@@ -568,13 +677,24 @@ echo [%date% %time%] copying "%SIMUL_UPD_SRC%" -^> "%SIMUL_UPD_DST%" >>"%LOG%" 2
 robocopy "%SIMUL_UPD_SRC%" "%SIMUL_UPD_DST%" /E /NFL /NDL /NJH /NJS /R:2 /W:2 >>"%LOG%" 2>&1
 set "RC=%errorlevel%"
 echo [%date% %time%] robocopy exit=%RC% >>"%LOG%" 2>&1
+rem robocopy exit code 8 or higher means the copy failed: keep the temp dir for a manual retry
+rem (RC must stay unquoted here: quoted, cmd compares "16" with 8 as strings and never matches)
+if %RC% GEQ 8 goto keep
+rem Incremental patch: after a successful overlay, delete files that only existed in the old build.
+rem SIMUL_UPD_DELETE is the path to a UTF-8 newline-separated list of relative Windows file paths.
+if "%SIMUL_UPD_DELETE%"=="" goto after_delete
+if not exist "%SIMUL_UPD_DELETE%" goto after_delete
+rem The delete list is UTF-8 (it may contain non-ASCII file names); switch the console code page for for /f and del.
+chcp 65001 >nul
+for /f "usebackq delims=" %%F in ("%SIMUL_UPD_DELETE%") do (
+  if exist "%SIMUL_UPD_DST%\%%F" del /f /q "%SIMUL_UPD_DST%\%%F" >>"%LOG%" 2>&1
+)
+:after_delete
+echo [%date% %time%] post-copy step done >>"%LOG%" 2>&1
 if "%SIMUL_UPD_RELAUNCH%"=="1" (
   cd /d "%SIMUL_UPD_DST%"
   start "" "%SIMUL_UPD_EXE%"
 )
-rem robocopy exit code 8 or higher means the copy failed: keep the temp dir for a manual retry
-rem (RC must stay unquoted here: quoted, cmd compares "16" with 8 as strings and never matches)
-if %RC% GEQ 8 goto keep
 if not "%SIMUL_UPD_CLEAN%"=="" rmdir /s /q "%SIMUL_UPD_CLEAN%" 2>nul
 goto end
 :keep
@@ -587,7 +707,8 @@ del "%~f0"
 def write_updater_batch() -> Path:
     """把替换脚本写到临时目录。
 
-    脚本本身是纯 ASCII；五个路径/开关由 :func:`_launch_batch` 通过环境变量
+    脚本本身是纯 ASCII；路径/开关（新增可选的删除列表
+    ``SIMUL_UPD_DELETE``）由 :func:`_launch_batch` 通过环境变量
     ``SIMUL_UPD_*`` 传入，脚本里一律放在双引号内使用。
     """
     fd, name = tempfile.mkstemp(prefix="SimulTranslate-update-", suffix=".bat")
@@ -605,6 +726,7 @@ def _launch_batch(
     exe: Path,
     relaunch: bool,
     temp_root: Path,
+    delete_list: Path | None = None,
 ) -> None:
     """启动替换脚本。
 
@@ -621,6 +743,8 @@ def _launch_batch(
             "SIMUL_UPD_RELAUNCH": "1" if relaunch else "0",
             "SIMUL_UPD_CLEAN": str(temp_root),
             "SIMUL_UPD_EXENAME": exe.name,
+            # 始终覆盖，避免父进程环境里残留的变量误删完整包更新的文件
+            "SIMUL_UPD_DELETE": str(delete_list) if delete_list is not None else "",
         }
     )
     flags = 0
@@ -651,6 +775,200 @@ def _ensure_writable(app_dir: Path) -> None:
         ) from exc
 
 
+_FULL_CACHE_GLOB = "SimulTranslate-*-win64.zip"
+_PATCH_CACHE_GLOB = "SimulTranslate-*-patch.zip"
+
+
+def _safe_asset_leaf(name: str, default: str) -> str:
+    """资产名只取文件名部分，避免异常名称把缓存 / 临时文件写到目标目录之外。"""
+    leaf = Path(str(name).replace("\\", "/")).name
+    return default if leaf in ("", ".", "..") else leaf
+
+
+def _cleanup_stale_cache(cache_dir: Path, pattern: str, keep_name: str) -> None:
+    """清理同类型（完整包 / 补丁）的旧缓存，不碰另一种类型的文件。"""
+    for stale in cache_dir.glob(pattern):
+        if stale.name.casefold() == keep_name.casefold():
+            continue
+        try:
+            if stale.is_file():
+                stale.unlink()
+        except OSError:
+            pass
+
+
+def _download_package(
+    info: ReleaseInfo,
+    *,
+    zip_name: str,
+    cache_dir: Path | None,
+    temp_root: Path,
+    temp_subdir: str | None,
+    cache_pattern: str,
+    progress: Callable[[int], None] | None,
+) -> Path:
+    """按完整包或补丁各自的文件名下载到缓存 / 临时目录，返回 zip 路径。
+
+    缓存模式仅清理 ``cache_pattern`` 匹配的同类旧包，并复用已校验的本地文件；
+    下载中断留下且小于已知大小的半截缓存会清理（与旧完整包行为一致）。
+    """
+    if cache_dir is not None:
+        zip_path = cache_dir / zip_name
+        _cleanup_stale_cache(cache_dir, cache_pattern, zip_name)
+        try:
+            download_asset(info, zip_path, progress=progress, reuse_verified=True)
+        except BaseException:
+            try:
+                if (
+                    zip_path.is_file()
+                    and 0 < zip_path.stat().st_size < int(info.asset_size or 0)
+                ):
+                    zip_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        return zip_path
+    base = temp_root if temp_subdir is None else temp_root / temp_subdir
+    zip_path = base / zip_name
+    download_asset(info, zip_path, progress=progress)
+    return zip_path
+
+
+def _patch_eligible(info: ReleaseInfo) -> bool:
+    """是否可尝试增量补丁：补丁信息完整且来源 / 目标版本与本次更新匹配。"""
+    if not (info.patch_url and info.patch_name):
+        return False
+    if normalize_patch_version(info.patch_from_version) != normalize_patch_version(VERSION):
+        return False
+    if info.patch_to_version and normalize_patch_version(
+        info.patch_to_version
+    ) != normalize_patch_version(info.version):
+        return False
+    return True
+
+
+def _patch_download_info(info: ReleaseInfo) -> ReleaseInfo:
+    """把补丁字段投射到通用下载函数使用的 asset / sha256 字段（不混用完整包哈希）。"""
+    return replace(
+        info,
+        asset_name=info.patch_name,
+        asset_url=info.patch_url,
+        asset_size=info.patch_size,
+        sha256_url=info.patch_sha256_url,
+        sha256=info.patch_sha256,
+    )
+
+
+def _discard_patch_attempt(temp_root: Path) -> None:
+    """清掉失败的临时补丁下载 / 解压产物，为回退完整包腾出干净的临时目录。"""
+    shutil.rmtree(temp_root / "extracted", ignore_errors=True)
+    shutil.rmtree(temp_root / "patch", ignore_errors=True)
+    try:
+        (temp_root / "delete-list.txt").unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _install_full_update(
+    info: ReleaseInfo,
+    *,
+    app_dir: Path,
+    exe: Path,
+    relaunch: bool,
+    progress: Callable[[int], None] | None,
+    temp_root: Path,
+    cache_dir: Path | None,
+) -> Path:
+    """原有的完整包流程：下载完整 zip、解压，再启动不删文件的替换脚本。"""
+    zip_name = _safe_asset_leaf(info.asset_name, "SimulTranslate-update-win64.zip")
+    zip_path = _download_package(
+        info,
+        zip_name=zip_name,
+        cache_dir=cache_dir,
+        temp_root=temp_root,
+        temp_subdir=None,
+        cache_pattern=_FULL_CACHE_GLOB,
+        progress=progress,
+    )
+    src = extract_zip(zip_path, temp_root / "extracted")
+    batch = write_updater_batch()
+    try:
+        _launch_batch(
+            batch,
+            src=src,
+            app_dir=app_dir,
+            exe=exe,
+            relaunch=relaunch,
+            temp_root=temp_root,
+        )
+    except BaseException:
+        batch.unlink(missing_ok=True)
+        raise
+    return batch
+
+
+def _attempt_patch_update(
+    info: ReleaseInfo,
+    *,
+    app_dir: Path,
+    exe: Path,
+    relaunch: bool,
+    progress: Callable[[int], None] | None,
+    temp_root: Path,
+    cache_dir: Path | None,
+) -> Path:
+    """尝试增量流程；任何异常都原样抛给调用方以触发完整包回退。"""
+    patch_info = _patch_download_info(info)
+    patch_name = _safe_asset_leaf(
+        info.patch_name, "SimulTranslate-update-patch.zip"
+    )
+    cache_patch_path = cache_dir / patch_name if cache_dir is not None else None
+    batch: Path | None = None
+    try:
+        patch_zip = _download_package(
+            patch_info,
+            zip_name=patch_name,
+            cache_dir=cache_dir,
+            temp_root=temp_root,
+            temp_subdir="patch",
+            cache_pattern=_PATCH_CACHE_GLOB,
+            progress=progress,
+        )
+        extracted = extract_zip(patch_zip, temp_root / "extracted")
+        # 解压根 = extracted/SimulTranslate 的父目录，清单必须在根目录
+        src, manifest = validate_extracted_patch(
+            extracted.parent,
+            current_version=VERSION,
+            target_version=info.version,
+        )
+        delete_list = write_delete_list(
+            temp_root / "delete-list.txt", manifest.deletions
+        )
+        batch = write_updater_batch()
+        _launch_batch(
+            batch,
+            src=src,
+            app_dir=app_dir,
+            exe=exe,
+            relaunch=relaunch,
+            temp_root=temp_root,
+            delete_list=delete_list,
+        )
+        return batch
+    except BaseException:
+        if batch is not None:
+            try:
+                batch.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if cache_patch_path is not None:
+            try:
+                cache_patch_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+
 def install_update(
     info: ReleaseInfo,
     *,
@@ -664,12 +982,18 @@ def install_update(
 
     返回启动的 bat 路径（测试可传 ``relaunch=False`` 观察文件替换）。
 
-    默认每次把安装包下载到本次的临时目录（旧行为）。传入 ``download_cache_dir``
-    时改为下载到该目录、按文件名保留安装包，并以 ``reuse_verified=True`` 调用
+    若 ``info`` 带匹配当前 ``VERSION`` 的补丁信息，先尝试增量流程：只下载补丁
+    （使用 ``patch_sha256_url`` / ``patch_sha256`` 校验，绝不拿完整包哈希校验
+    补丁）、解压并校验清单与文件集合，再启动带删除列表的替换脚本。下载、校验、
+    解压、清单校验等任一步失败都会记 warning 日志，清理本次尝试后自动改走原有
+    完整包流程（进度可能从头开始）。
+
+    默认每次把安装包下载到本次的临时目录。传入 ``download_cache_dir`` 时改为
+    下载到该目录、按文件名保留安装包，并以 ``reuse_verified=True`` 调用
     :func:`download_asset`：同一版本且 SHA-256 校验一致的已下载包在重试安装时
-    直接复用，不再重新下载整包；下载中断留下的半截缓存（已知安装包大小时）
-    会被清理，目录里其它版本的旧安装包也会被清理。这只是整包复用，不是二进制
-    差分更新，也不支持断点续传。
+    直接复用；完整包与补丁使用各自不同的文件名与旧缓存清理范围。下载中断留下
+    的半截缓存（已知包大小时）会被清理，同类型的其它版本旧包也会被清理。
+    不支持断点续传。
     """
     if not is_frozen() and app_dir is None:
         raise RuntimeError("源码运行模式不支持自动替换，请使用发布版 EXE")
@@ -678,51 +1002,40 @@ def install_update(
     _ensure_writable(app_dir)
 
     temp_root = Path(tempfile.mkdtemp(prefix="SimulTranslate-update-"))
-    # 资产名只取文件名部分，避免异常名称把缓存 / 临时文件写到目标目录之外
-    zip_name = Path(str(info.asset_name).replace("\\", "/")).name
-    if zip_name in ("", ".", ".."):
-        zip_name = "SimulTranslate-update-win64.zip"
     try:
+        cache_dir: Path | None = None
         if download_cache_dir is not None:
             cache_dir = Path(download_cache_dir)
             try:
                 cache_dir.mkdir(parents=True, exist_ok=True)
             except OSError as exc:
                 raise RuntimeError(f"无法创建更新包缓存目录：{cache_dir}（{exc}）") from exc
-            zip_path = cache_dir / zip_name
-            # 缓存目录只保留当前要安装的版本，避免历次更新的大包长期堆积
-            for stale in cache_dir.glob("SimulTranslate-*-win64.zip"):
-                if stale.name != zip_name:
-                    try:
-                        stale.unlink()
-                    except OSError:
-                        pass
+        if _patch_eligible(info):
             try:
-                download_asset(info, zip_path, progress=progress, reuse_verified=True)
-            except BaseException:
-                # 下载中断留下的半截文件下次用不上（本功能不做断点续传），及时清掉；
-                # 已经完整的缓存包（例如只是校验文件暂时取不到）保留，供下次重试复用
-                try:
-                    if zip_path.is_file() and 0 < zip_path.stat().st_size < int(info.asset_size or 0):
-                        zip_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                raise
-        else:
-            zip_path = temp_root / zip_name
-            download_asset(info, zip_path, progress=progress)
-        src = extract_zip(zip_path, temp_root / "extracted")
-        batch = write_updater_batch()
-        _launch_batch(
-            batch,
-            src=src,
+                return _attempt_patch_update(
+                    info,
+                    app_dir=app_dir,
+                    exe=exe,
+                    relaunch=relaunch,
+                    progress=progress,
+                    temp_root=temp_root,
+                    cache_dir=cache_dir,
+                )
+            except Exception as exc:  # noqa: BLE001 - 补丁任何失败都回退完整包
+                logger.warning(
+                    "增量更新失败，自动回退到完整安装包：%s", exc, exc_info=True
+                )
+                _discard_patch_attempt(temp_root)
+        return _install_full_update(
+            info,
             app_dir=app_dir,
             exe=exe,
             relaunch=relaunch,
+            progress=progress,
             temp_root=temp_root,
+            cache_dir=cache_dir,
         )
     except BaseException:
         # 替换脚本没启动起来，临时目录不会由它清理，自己收掉
         shutil.rmtree(temp_root, ignore_errors=True)
         raise
-    return batch

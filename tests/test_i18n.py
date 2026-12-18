@@ -19,14 +19,18 @@ import os
 import re
 import unittest
 from pathlib import Path
+from unittest import mock
 
+import app.i18n as i18n_module
 from app.i18n import (
     DEFAULT_LANGUAGE,
     EN_MESSAGES,
     LANGUAGES,
     apply_language,
     normalize_language,
+    system_language,
     tr,
+    tr_dynamic,
 )
 
 try:  # pragma: no cover - 缺 PySide6 的环境走 skip
@@ -71,13 +75,30 @@ class TestNormalizeLanguage(unittest.TestCase):
                 self.assertEqual(normalize_language(value), "en")
 
     def test_chinese_and_unknown_fall_back_to_zh(self):
-        for value in (None, "", "zh", "ZH", "zh-CN", "zh_CN", "中文", "english", "eng", "fr", " en us", 123, object()):
+        for value in ("zh", "ZH", "zh-CN", "zh_CN", "中文", "english", "eng", "fr", " en us", 123, object()):
             with self.subTest(value=value):
                 self.assertEqual(normalize_language(value), "zh")
 
+    def test_system_and_empty_follow_system_language(self):
+        for value in ("system", "SYSTEM", "auto", "default", None, "", "  "):
+            with self.subTest(value=value), mock.patch.object(
+                i18n_module, "system_language", return_value="en"
+            ):
+                self.assertEqual(normalize_language(value), "en")
+            with self.subTest(value=value), mock.patch.object(
+                i18n_module, "system_language", return_value="zh"
+            ):
+                self.assertEqual(normalize_language(value), "zh")
+
+    def test_system_language_value_is_supported(self):
+        self.assertIn(system_language(), ("en", "zh"))
+
     def test_configured_languages_round_trip(self):
-        self.assertEqual(normalize_language(LANGUAGES[0][0]), "zh")
-        self.assertEqual(normalize_language(LANGUAGES[1][0]), "en")
+        self.assertEqual([code for code, _label in LANGUAGES], ["system", "zh", "en"])
+        self.assertEqual(normalize_language("zh"), "zh")
+        self.assertEqual(normalize_language("en"), "en")
+        with mock.patch.object(i18n_module, "system_language", return_value="en"):
+            self.assertEqual(normalize_language(LANGUAGES[0][0]), "en")
 
 
 class TestTr(unittest.TestCase):
@@ -89,8 +110,12 @@ class TestTr(unittest.TestCase):
                 self.assertEqual(tr("开始同传", lang), "开始同传")
                 self.assertEqual(tr("还没收录的文案", lang), "还没收录的文案")
 
-    def test_default_language_is_chinese(self):
-        self.assertEqual(DEFAULT_LANGUAGE, "zh")
+    def test_default_language_is_system(self):
+        self.assertEqual(DEFAULT_LANGUAGE, "system")
+        with mock.patch.object(i18n_module, "system_language", return_value="zh"):
+            self.assertEqual(normalize_language(DEFAULT_LANGUAGE), "zh")
+        with mock.patch.object(i18n_module, "system_language", return_value="en"):
+            self.assertEqual(normalize_language(DEFAULT_LANGUAGE), "en")
         self.assertEqual(tr("保存配置"), "保存配置")
 
     def test_english_translates_known_entries(self):
@@ -484,6 +509,365 @@ class TestApplyLanguageToFirstRunWizard(unittest.TestCase):
         self.assertEqual(lines[0], "Ctrl+Alt+L    Start/stop interpreting")
         self.assertEqual(lines[1], "Ctrl+Alt+S    Select screen region (in use — rebind)")
         self.assertEqual(lines[2], "Ctrl+Alt+Z    未绑定到动作的热键", "未知动作名原样保留")
+
+
+# ---------------------------------------------------------------------------
+# 运行期动态文案：tr_dynamic（纯函数）与主窗口真实控件上的联动
+# ---------------------------------------------------------------------------
+
+
+class TestTrDynamic(unittest.TestCase):
+    """tr_dynamic：先复用 EN_MESSAGES 精确匹配，再按模板翻带变量的运行期文案。"""
+
+    #: 「中文原文 → 英文」样例：每条模板至少一个，输入里的动态部分保持原样
+    CASES = {
+        # 精确匹配（静态表里的运行时状态 / 按钮文字）
+        "运行中…": "Running…",
+        "运行中": "Running",
+        "已停止": "Stopped",
+        "开始同传": "Start Interpreting",
+        "静音中，已暂停识别（省 CPU）": "Muted — recognition paused (saves CPU)",
+        "检测到声音，恢复识别": "Sound detected — recognition resumed",
+        "正在加载同传模型…": "Loading interpreting models…",
+        "同传已停止": "Interpreting stopped",
+        "正在识别并翻译…": "Recognizing and translating…",
+        "未检测到文本": "No text detected",
+        "正在检查更新…": "Checking for updates…",
+        "已是最新版本": "Already up to date",
+        # 状态 / 错误前缀
+        "同传已开始（B站 Index-Translate）": "Interpreting started (B站 Index-Translate)",
+        "识别中：大家好": "Recognizing: 大家好",
+        "错误：boom": "Error: boom",
+        "抓取失败：timeout": "Capture failed: timeout",
+        "翻译失败：boom": "Translation failed: boom",
+        "覆盖层失败：boom": "Overlay failed: boom",
+        "覆盖层已显示（3 段）": "Overlay shown (3 segments)",
+        "已翻译 4 段 · 点击「重新识别」可刷新": "Translated 4 paragraphs · click Re-recognize to refresh",
+        # 模型 chip / 汇总
+        "ASR 已下载": "ASR Downloaded",
+        "MT 在线": "MT Online",
+        "快译 已下载": "Fast MT Downloaded",
+        "快译 ✓": "Fast MT ✓",
+        "快译 …": "Fast MT …",
+        "快译 !": "Fast MT !",
+        "快译 ✕": "Fast MT ✕",
+        "快译：在线引擎": "Fast MT: Online engine",
+        "ASR：已下载，未加载": "ASR: Downloaded, not loaded",
+        "模型准备中 2/5": "Preparing models 2/5",
+        "模型 3/5 · 缺 1": "Models 3/5 · 1 missing",
+        "模型 4/5（可选缺）": "Models 4/5 (optional missing)",
+        "模型 5/5": "Models 5/5",
+        # 热键 / 指标 / 下载
+        "已注册 3 个热键": "3 hotkeys registered",
+        "已注册 3/4": "3/4 hotkeys registered",
+        "延迟  321 ms": "Latency  321 ms",
+        "延迟  —": "Latency  —",
+        "下载全部缺失（2）": "Download All Missing (2)",
+        "已清理 12.0 MB 临时文件": "Cleaned up 12.0 MB of temporary files",
+        "下载中：语音识别 ASR 42% · 1.0 MB / 2.0 MB 8 线并发": (
+            "Downloading: Speech Recognition (ASR) 42% · 1.0 MB / 2.0 MB 8 parallel connections"
+        ),
+        "下载中：翻译 NLLB-600M 100% · 2.0 MB / 2.0 MB 正在合并分块…": (
+            "Downloading: Translation NLLB-600M 100% · 2.0 MB / 2.0 MB Merging chunks…"
+        ),
+        # 版本 / 更新
+        "当前版本 v9.9.9": "Current version v9.9.9",
+        "已忽略 v2.0.0，下次可在设置页手动检查": "Ignored v2.0.0; you can check again manually in Settings",
+        "发现新版本 v2.0.0（当前 v1.9.0）": "New version v2.0.0 available (current v1.9.0)",
+        "发现新版本 v2.0.0，正在自动下载安装…": "New version v2.0.0 found; downloading and installing automatically…",
+        "发现新版本 v2.0.0（当前 v1.9.0）。\n\n源码运行模式不支持自动替换，请到发布页下载新版 EXE。": (
+            "New version v2.0.0 available (current v1.9.0).\n\n"
+            "Runs from source cannot self-update; download the new EXE from the releases page."
+        ),
+        "发现新版本 v2.0.0": "New version v2.0.0 available",
+        "正在下载更新… 42%": "Downloading update… 42%",
+        "当前已是最新版本 v1.9.0。": "You are running the latest version v1.9.0.",
+        "检查更新失败：timeout": "Update check failed: timeout",
+        "保存失败：denied": "Save failed: denied",
+        # 选区信息 / 热键提醒横幅
+        "位置 10, 20 · 尺寸 300×200 · DPR 1.25": "Position 10, 20 · Size 300×200 · DPR 1.25",
+        "跟随窗口：记事本 · 位置 -1, -2 · 尺寸 300×200 · DPR 1.5 · DISPLAY1": (
+            "Follow window: 记事本 · Position -1, -2 · Size 300×200 · DPR 1.5 · DISPLAY1"
+        ),
+    }
+
+    def test_templates_cover_runtime_texts(self):
+        for source, expected in self.CASES.items():
+            with self.subTest(source=source):
+                self.assertEqual(tr_dynamic(source, "en"), expected)
+                self.assertEqual(tr_dynamic(source, "en-US"), expected)
+
+    def test_hotkey_banner_names_are_translated(self):
+        out = tr_dynamic(
+            "有 2 个全局热键没有注册成功（可能被其它程序占用）：开始/停止同传、框选屏幕区域。"
+            "可到「设置 → 热键」换一组组合键后重新注册。",
+            "en",
+        )
+        self.assertIn("2 global hotkeys failed to register", out)
+        self.assertIn("Start/stop interpreting", out)
+        self.assertIn("Select screen region", out)
+        self.assertNotIn("个全局热键", out)
+        self.assertFalse(CJK_RE.search(out))
+
+    def test_english_output_has_no_leftover_chinese_for_closed_templates(self):
+        for source, expected in self.CASES.items():
+            if source in (
+                "同传已开始（B站 Index-Translate）",
+                "识别中：大家好",
+                "跟随窗口：记事本 · 位置 -1, -2 · 尺寸 300×200 · DPR 1.5 · DISPLAY1",
+            ):
+                continue  # 动态部分是用户数据（语音识别内容 / 窗口标题），允许保持原样
+            with self.subTest(source=source):
+                self.assertFalse(CJK_RE.search(expected), f"英文模板输出仍含中文: {expected!r}")
+
+    def test_chinese_default_and_unknown_language_are_untouched(self):
+        samples = list(self.CASES)
+        for lang in (None, "", "zh", "zh-CN", "ZH", "fr"):
+            for text in samples:
+                with self.subTest(lang=lang, text=text):
+                    self.assertEqual(tr_dynamic(text, lang), text)
+
+    def test_unknown_and_already_english_texts_are_unchanged(self):
+        for text in ("Hello", "还没收录的动态文案", "Running…", "Models 3/5 · 1 missing", "", "v1.2.3"):
+            with self.subTest(text=text):
+                self.assertEqual(tr_dynamic(text, "en"), text)
+
+    def test_system_follows_system_language(self):
+        with mock.patch.object(i18n_module, "system_language", return_value="en"):
+            self.assertEqual(tr_dynamic("运行中…", "system"), "Running…")
+            self.assertEqual(tr_dynamic("识别中：你好", "system"), "Recognizing: 你好")
+        with mock.patch.object(i18n_module, "system_language", return_value="zh"):
+            self.assertEqual(tr_dynamic("运行中…", "system"), "运行中…")
+
+    def test_never_raises_on_odd_input(self):
+        self.assertIsNone(tr_dynamic(None, "en"))  # type: ignore[arg-type]
+        self.assertEqual(tr_dynamic(123, "en"), 123)  # type: ignore[arg-type]
+        self.assertEqual(tr_dynamic("运行中…", object()), "运行中…")  # type: ignore[arg-type]
+        self.assertEqual(tr_dynamic("识别中：", "en"), "识别中：", "缺少动态部分时不强行套模板")
+        self.assertEqual(tr_dynamic("错误：\n第二行", "en"), "Error: \n第二行")
+
+    def test_is_idempotent(self):
+        for source, expected in self.CASES.items():
+            with self.subTest(source=source):
+                self.assertEqual(tr_dynamic(expected, "en"), expected)
+
+
+@REQUIRES_QT
+class TestMainWindowDynamicTexts(unittest.TestCase):
+    """真实主窗口：运行期 setText 的文案在英文界面下变英文，中文界面保持原样。"""
+
+    @classmethod
+    def setUpClass(cls):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        cls.app = QApplication.instance() or QApplication([])
+
+    def _make_window(self, language: str):
+        from app.config import AppSettings
+        from app.ui.main_window import MainWindow
+
+        settings = AppSettings()
+        settings.language = language
+        settings.auto_update = False
+        win = MainWindow(None, None, settings)
+        win._save_on_close = False  # 单元测试不写用户配置
+        self.addCleanup(self._dispose_window, win)
+        return win
+
+    @staticmethod
+    def _dispose_window(win) -> None:
+        try:
+            win._clock.stop()
+            win._update_timer.stop()
+            win._save_on_close = False
+            win.close()
+            win.deleteLater()
+            # 必须把 DeferredDelete 事件真正处理掉，否则后面的 theme.apply
+            # （setStyleSheet 会 polish 所有窗口）可能被残留的待删窗口卡住。
+            from PySide6.QtCore import QEvent
+            from PySide6.QtWidgets import QApplication
+
+            app = QApplication.instance()
+            if app is not None:
+                app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+                app.processEvents()
+        except Exception:  # noqa: BLE001 - 清理失败不影响测试结论
+            pass
+
+    def test_live_status_title_and_buttons_in_english(self):
+        win = self._make_window("en")
+        self.assertEqual(win.live_status.text(), "Controller not ready (standalone preview mode)")
+
+        win._set_live_ui(True)
+        self.assertEqual(win.btn_start_live.text(), "Running…")
+        self.assertEqual(win.live_status.text(), "Running")
+        self.assertEqual(win._title_state.text(), "Interpreting")
+
+        win._on_live_partial(1, "hello")
+        self.assertEqual(win.live_status.text(), "Recognizing: hello")
+        win._on_live_status("静音中，已暂停识别（省 CPU）")
+        self.assertEqual(win.live_status.text(), "Muted — recognition paused (saves CPU)")
+        win._on_live_status("检测到声音，恢复识别")
+        self.assertEqual(win.live_status.text(), "Sound detected — recognition resumed")
+
+        win._set_live_ui(False)
+        self.assertEqual(win.btn_start_live.text(), "Start Interpreting")
+        self.assertEqual(win.live_status.text(), "Stopped")
+        self.assertEqual(win._title_state.text(), "Idle")
+
+        win._on_live_error("boom")
+        self.assertEqual(win.live_status.text(), "Error: boom")
+        win._set_live_ui(False)
+        self.assertEqual(win.live_status.text(), "Error: boom", "英文错误状态不能被 Stopped 覆盖")
+        self.assertEqual(win.btn_start_live.text(), "Start Interpreting")
+
+    def test_screen_status_and_title_in_english(self):
+        win = self._make_window("en")
+        win._set_screen_ui(True)
+        self.assertEqual(win.btn_start_screen.text(), "Running…")
+        self.assertEqual(win._title_state.text(), "Screen Translating")
+
+        win._on_screen_status("已停止")
+        self.assertEqual(win.screen_status.text(), "Stopped")
+        win.screen_status.setText("Ready")
+        win._set_screen_ui(False)
+        self.assertEqual(win.btn_start_screen.text(), "Start")
+        self.assertEqual(win.screen_status.text(), "Ready", "英文 Ready 不应被当作非就绪")
+        self.assertEqual(win._title_state.text(), "Idle")
+
+        win.screen_status.setText("Generating overlay…")
+        win._set_screen_ui(False)
+        self.assertEqual(win.screen_status.text(), "Stopped")
+
+        win._on_screen_error("boom")
+        self.assertEqual(win.screen_status.text(), "Error: boom")
+
+    def test_model_chips_summary_and_hint_in_english(self):
+        win = self._make_window("en")
+        win._render_model_states(
+            {
+                "asr": {"state": "available", "detail": "已下载，未加载"},
+                "mt": {"state": "online", "detail": "在线引擎"},
+                "mt_fast": {"state": "ready"},
+                "ocr": {"state": "missing"},
+                "tts": {"state": "missing"},
+            }
+        )
+        self.assertEqual(win._badges["asr"].text(), "ASR Downloaded")
+        self.assertEqual(win._badges["mt"].text(), "MT Online")
+        self.assertEqual(win._badges["mt_fast"].text(), "Fast MT ✓")
+        self.assertEqual(win._badges["ocr"].text(), "OCR ✕")
+        self.assertEqual(win._badges["tts"].text(), "TTS ✕")
+        self.assertEqual(win._model_summary.text(), "Models 3/5 · 1 missing")
+        self.assertEqual(win._badges["asr"].toolTip(), "ASR: Downloaded, not loaded")
+        self.assertEqual(win._badges["mt"].toolTip(), "MT: Online engine")
+        for label in [*win._badges.values(), *win._model_labels.values()]:
+            self.assertFalse(CJK_RE.search(label.text()), label.text())
+
+        win._refresh_model_states(force=True)
+        self.assertFalse(CJK_RE.search(win._model_summary.text()), win._model_summary.text())
+        for label in win._badges.values():
+            self.assertFalse(CJK_RE.search(label.text()), label.text())
+
+        win._set_model_hint("下载中：语音识别 ASR 42% · 1.0 MB / 2.0 MB 8 线并发")
+        self.assertEqual(
+            win.model_page_hint.text(),
+            "Downloading: Speech Recognition (ASR) 42% · 1.0 MB / 2.0 MB 8 parallel connections",
+        )
+        win._set_model_hint("已清理 12.0 MB 临时文件")
+        self.assertEqual(win.model_page_hint.text(), "Cleaned up 12.0 MB of temporary files")
+
+    def test_metrics_hotkeys_nav_log_version_and_update_in_english(self):
+        win = self._make_window("en")
+        win._latencies = []
+        win._update_metrics()
+        self.assertEqual(win._latency_label.text(), "Latency  —")
+        win._latencies = [0.5]
+        win._update_metrics()
+        self.assertEqual(win._latency_label.text(), "Latency  500 ms")
+
+        win._update_hotkey_status()
+        self.assertFalse(CJK_RE.search(win.hk_status.text()), win.hk_status.text())
+        win._update_nav_hint()
+        self.assertTrue(win._nav_hint.text().startswith("Global hotkeys"))
+        win._toggle_log(True)
+        self.assertEqual(win._btn_log.text(), "Log ▾")
+        win._toggle_log(False)
+        self.assertEqual(win._btn_log.text(), "Log")
+        self.assertTrue(win.lbl_current_version.text().startswith("Current version v"))
+
+        win._on_update_status("已是最新版本")
+        self.assertEqual(win.update_status.text(), "Already up to date")
+        win._on_update_status("发现新版本 v9.9.9")
+        self.assertEqual(win.update_status.text(), "New version v9.9.9 available")
+        win._on_update_status("还没收录的更新状态")
+        self.assertEqual(win.update_status.text(), "还没收录的更新状态", "未收录文案原样保留")
+
+    def test_chinese_default_runtime_texts_are_unchanged(self):
+        win = self._make_window("zh")
+        self.assertEqual(win.live_status.text(), "控制器未就绪（独立预览模式）")
+
+        win._set_live_ui(True)
+        self.assertEqual(win.btn_start_live.text(), "运行中…")
+        self.assertEqual(win.live_status.text(), "运行中")
+        self.assertEqual(win._title_state.text(), "同传中")
+        win._on_live_partial(1, "你好")
+        self.assertEqual(win.live_status.text(), "识别中：你好")
+        win._on_live_status("静音中，已暂停识别（省 CPU）")
+        self.assertEqual(win.live_status.text(), "静音中，已暂停识别（省 CPU）")
+        win._set_live_ui(False)
+        self.assertEqual(win.btn_start_live.text(), "开始同传")
+        self.assertEqual(win.live_status.text(), "已停止")
+        self.assertEqual(win._title_state.text(), "空闲")
+        win._on_live_error("boom")
+        self.assertEqual(win.live_status.text(), "错误：boom")
+
+        win._set_screen_ui(True)
+        self.assertEqual(win.btn_start_screen.text(), "运行中…")
+        self.assertEqual(win._title_state.text(), "屏幕翻译中")
+        win._set_screen_ui(False)
+        self.assertEqual(win.btn_start_screen.text(), "开始")
+        self.assertEqual(win._title_state.text(), "空闲")
+
+        win._render_model_states(
+            {
+                "asr": {"state": "available", "detail": "已下载，未加载"},
+                "mt": {"state": "online", "detail": "在线引擎"},
+                "mt_fast": {"state": "ready"},
+                "ocr": {"state": "missing"},
+                "tts": {"state": "missing"},
+            }
+        )
+        self.assertEqual(win._badges["asr"].text(), "ASR 已下载")
+        self.assertEqual(win._badges["mt"].text(), "MT 在线")
+        self.assertEqual(win._badges["mt_fast"].text(), "快译 ✓")
+        self.assertEqual(win._badges["ocr"].text(), "OCR ✕")
+        self.assertEqual(win._model_summary.text(), "模型 3/5 · 缺 1")
+        self.assertEqual(win._badges["asr"].toolTip(), "ASR：已下载，未加载")
+
+        win._latencies = []
+        win._update_metrics()
+        self.assertEqual(win._latency_label.text(), "延迟  —")
+        win._update_nav_hint()
+        self.assertTrue(win._nav_hint.text().startswith("全局热键"))
+        win._toggle_log(True)
+        self.assertEqual(win._btn_log.text(), "日志 ▾")
+        win._update_hotkey_status()
+        self.assertEqual(win.hk_status.text(), "热键由主程序注册；保存后下次启动生效")
+        self.assertTrue(win.lbl_current_version.text().startswith("当前版本 v"))
+
+    def test_settings_language_system_follows_system_language(self):
+        with mock.patch.object(i18n_module, "system_language", return_value="en"):
+            win = self._make_window("system")
+            win._set_live_ui(True)
+            self.assertEqual(win.btn_start_live.text(), "Running…")
+            self.assertEqual(win.live_status.text(), "Running")
+            self.assertEqual(win._title_state.text(), "Interpreting")
+        with mock.patch.object(i18n_module, "system_language", return_value="zh"):
+            win = self._make_window("system")
+            win._set_live_ui(True)
+            self.assertEqual(win.btn_start_live.text(), "运行中…")
+            self.assertEqual(win.live_status.text(), "运行中")
+            self.assertEqual(win._title_state.text(), "同传中")
 
 
 if __name__ == "__main__":

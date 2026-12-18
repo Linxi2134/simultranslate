@@ -4,6 +4,27 @@
 每次推送递增版本号（修复 → 修订号，新功能 → 次版本号，不兼容变更 → 主版本号）；
 版本号以 `app/config.py` 中的 `VERSION` 为准，发布时与 Git 标签 `vX.Y.Z` 保持一致。
 
+## [1.10.0] - 2026-12-18
+
+补齐上一版标注为「未做 / 实验性 / 部分」的项目：演示 GIF 换新、界面语言默认跟随系统、英文动态文案、文件级增量更新、自签名代码签名。
+
+### 界面与语言
+- **界面语言默认跟随系统**：设置页「界面语言」改为 **跟随系统（默认）/ 中文 / English**（重启生效）。`system_language()` 用 Windows `GetUserDefaultUILanguage` 判断（英文系统 → English，其余 → 中文），非 Windows/调用失败退回 `locale` 与 `LANG`；旧配置里已手选的中文/English 继续保留；`system` / `auto` / 空值走系统语言。`tests/smoke_ui.py` 截图固定中文，与 CI runner 的系统语言解耦。
+- **英文界面动态文案补齐**：`EN_MESSAGES` 451 → 488 条，并新增 `tr_dynamic()`（精确匹配 + 42 条有序正则模板）。主窗口 84 处运行时 `setText` 改走它：同传/屏幕的运行状态、开始/停止按钮、标题状态、识别中、错误、静音暂停/恢复、无声音提示、模型状态 chip 与汇总/提示、下载进度、更新提示、热键状态与横幅、延迟、导航提示、版本标签、区域信息等。中文默认行为逐字节不变。仍为中文：日志、用户/引擎数据（识别文本、窗口标题、设备名）、历史/阅读器窗口与少量不常用弹窗。
+- **README 演示 GIF 重制**：`docs/img/demo_live.gif` 换成用真实 `SubtitleWindow` 逐帧合成的 Fluent 深色演示（1280×600，21 帧，6.36 s，683 KB）：新图标页眉、真实圆角字幕卡三句渐进、底部进度条与「示例字幕 · 非真实会议内容」；无用户名/设备/路径。可运行 `tools/make_demo_gif.py` 重生成。
+
+### 更新
+- **文件级增量更新**：新增 `app/update_patch.py` 与 `tools/make_patch.py`。Release 额外发布 `SimulTranslate-v{TO}-from-v{FROM}-patch.zip`（只含变更/新增文件 + 强制包含的 `SimulTranslate.exe` + 根 `patch-manifest.json`，并附 `.sha256`）。客户端 `check_for_update` 按精确版本匹配补丁资产（beta 预发布版本同样支持）；`install_update` 优先下载并校验补丁（用补丁自己的 `.sha256`，绝不复用完整包哈希）→ 校验清单与解压树 → `robocopy` 覆盖后按删除清单删除旧文件 → 重启。补丁下载/校验/解压/清单任一步失败自动清理并回退完整包；没有补丁字段时完全是旧流程。删除清单由纯 ASCII 批处理读取 UTF-8 列表，支持中文、空格与 `&` 文件名。实测新增 18 个用例（`tests.test_update` 52 → 70，全部通过）。本次已生成并附上 `SimulTranslate-v1.10.0-from-v1.9.0-patch.zip`；**v1.9.0 客户端还没有补丁代码，会走完整包**，自动消费补丁从已含本代码的 v1.10.0 起的下一次更新开始。
+
+### 签名
+- **自签名代码签名**：生成项目自签名代码签名证书（`CN=Linxi2134 SimulTranslate (self-signed)`，RSA 3072 / SHA-256），用 `signtool.exe` + RFC 3161 时间戳为 `SimulTranslate.exe` 与安装程序 `setup.exe` 做了 Authenticode 签名；公钥证书随 Release 上传为 `SimulTranslate-code-signing.cer`，愿意信任的用户可把它导入「受信任的根证书颁发机构」后校验签名。**这是自签名证书，不是受信任 CA 证书**，SmartScreen 仍可能提示未知发布者；要彻底消除需购买受信任证书后设置 `SIMUL_SIGN_PFX`/`SIMUL_SIGN_PASSWORD` 重签。
+- `tools/release.py` 查找 signtool 时自动搜索 Windows Kits 的 x64 目录（不再要求它在 PATH 中）；私钥 PFX 与口令保存在本机 `%LOCALAPPDATA%\SimulTranslate-signing\`，**不进入仓库/Release**；只有公开 `.cer` 随 Release 发布。`tools/build_installer.py` 对 setup.exe 同样签名。
+
+### 工程 / 文档
+- 测试：`tests.test_update` 70 项（新增 18 项覆盖补丁生成、清单安全、资产匹配、缓存、增量安装、删除列表、回退完整包等）；`tests.test_i18n` 49 项（新增动态模板、系统语言、主窗动态文案英文/中文默认）。
+- 修复 Qt 测试卫生：英文界面 MainWindow 测试清理时显式处理 `DeferredDelete`，避免后续主题测试 `setStyleSheet` 被残留窗口拖慢/卡住。
+- 文档：README / ARCH / CONTRIBUTING / SECURITY 同步语言默认、增量补丁、自签名与演示 GIF 说明；目录树加新模块；README 资产名更新为 v1.10.0。
+
 ## [1.9.0] - 2026-12-18
 
 补齐上一版未做的项目，并解决「语音翻译有时候不生效（识别不到语音）」。

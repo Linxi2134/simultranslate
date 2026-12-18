@@ -13,7 +13,7 @@ from pathlib import Path
 
 APP_NAME = "SimulTranslate"
 APP_NAME_CN = "同传小译"
-VERSION = "1.9.0"
+VERSION = "1.10.0"
 
 #: 允许的界面主题 id（真正调色板在 app.ui.theme；这里只做配置校验，避免导入 Qt）
 ALLOWED_THEMES = frozenset({
@@ -185,7 +185,7 @@ class AppSettings:
     reduce_motion: bool = False     # 减少界面动画
     hotkey_banner_dismissed: bool = False  # 用户已关掉启动时的热键冲突提醒条
     update_channel: str = "stable"  # stable | beta（beta 会收到预发布版本）
-    language: str = "zh"            # zh | en（界面语言，重启后生效）
+    language: str = "system"        # system | zh | en（界面语言；默认跟随系统，重启后生效）
 
     def save(self, path: Path | None = None) -> None:
         p = path or CONFIG_PATH
@@ -251,7 +251,7 @@ class AppSettings:
             cfg.hotkey_banner_dismissed = data["hotkey_banner_dismissed"]
         if data.get("update_channel") in ("stable", "beta"):
             cfg.update_channel = data["update_channel"]
-        if data.get("language") in ("zh", "en"):
+        if data.get("language") in ("system", "zh", "en"):
             cfg.language = data["language"]
         for key, attr in (("live_mt_mode", "live_mt_mode"), ("screen_mt_mode", "screen_mt_mode")):
             if data.get(key) in MT_MODES:

@@ -62,7 +62,7 @@ GitHub: <https://github.com/Linxi2134/simultranslate>
 - **更新后显示更新日志**：更新并重启后首次启动弹出「更新内容 · vX」对话框（Markdown 排版）；同一版本只显示一次；设置页「查看更新日志」随时可看；全新安装首轮不弹
 - **更新通道**：设置页可选「稳定版（推荐）/ 测试版（含预发布）」；stable 只提示正式版，beta 也接受预发布版（语义版本排序）
 - **启动加载动画**：启动时先显示主题色 Splash（图标、版本、呼吸声波、不定进度条与状态行），主窗口就绪后淡出；`--offscreen` 不显示
-- **英文界面（实验性）**：设置页「界面语言」中文 / English（重启生效）；主窗口、首次向导、主题菜单、托盘等静态文案 451 条已英文翻译；动态状态 / 日志 / 部分弹窗仍为中文
+- **英文界面（实验性）**：设置页「界面语言」默认 **跟随系统**（Windows 界面语言为英文 → English，其余 → 中文），也可手动选 中文 / English（重启生效）；451→488 条静态文案 + 42 条动态模板，运行时状态、按钮、模型 chip、更新/热键/延迟等也会随语言切换；日志、识别文本/设备名与少量弹窗仍为中文
 - **安装程序**：Release 提供 `SimulTranslate-vX.Y.Z-setup.exe`（Inno Setup，每用户安装、可选桌面快捷方式、带卸载项，不含模型）；也可继续用绿色 zip
 - 主窗口：模型准备状态、运行时长、已翻译句数、平均延迟、RTF、字幕表、日志、GPU 状态
 - **界面**：Windows 11 Fluent 风格，Segoe UI Variable 字体、4px 栅格、浅色/深色/跟随系统三档；标题栏、导航、卡片、表格、复选框全部重做，主窗口、字幕窗、屏幕面板、阅读窗、覆盖层、框选遮罩共用一套设计语言
@@ -210,7 +210,7 @@ python -m venv .venv
 
 ### 直接运行 EXE（不需要 Python）
 
-1. 从 [Releases](https://github.com/Linxi2134/simultranslate/releases) 下载 `SimulTranslate-v1.9.0-win64.zip`（发布页附同名 `.sha256`，可自行校验），或下载 `SimulTranslate-v1.9.0-setup.exe` 安装程序
+1. 从 [Releases](https://github.com/Linxi2134/simultranslate/releases) 下载 `SimulTranslate-v1.10.0-win64.zip`（发布页附同名 `.sha256`，可自行校验），或下载 `SimulTranslate-v1.10.0-setup.exe` 安装程序
 2. 绿色包解压到任意目录，双击 `SimulTranslate.exe`；安装程序则按向导完成（默认装到 `%LOCALAPPDATA%\Programs\SimulTranslate`，可创建桌面快捷方式），开始菜单/桌面图标使用新图标
 3. 首次运行若没有模型，会自动提示；打开侧栏「模型」页点「下载全部缺失」即可（也可先运行 `下载模型.bat`，或执行 `tools\fetch_models.py --all`）
 
@@ -230,8 +230,8 @@ EXE 只打包程序与 OCR 模型，不包含 1.1GB 翻译/识别模型（模型
 - 从 GitHub Releases 读取版本，结果缓存 6 小时；源码运行模式只提示并打开发布页，不会替换开发目录
 - **更新后显示更新日志**：下载更新时记录版本与 Release 说明；重启到新版本后首次启动显示「更新内容」；没有记录时回退到随包的 `CHANGELOG.md` 小节
 - **更新通道**：「设置 → 关于与更新 → 更新通道」可选稳定版 / 测试版；测试版也接受 GitHub 预发布版本
-- **整包缓存复用**：同一版本且 SHA-256 校验一致的已下载更新包保留在 `%TEMP%\SimulTranslate-update-cache`，重试时不再重下整包（不是二进制差分）
-- **代码签名**：发布脚本支持 `SIMUL_SIGN_PFX` / `SIMUL_SIGN_PASSWORD`（+ 可选 `SIMUL_SIGNTOOL`/`SIMUL_SIGN_TS`）环境变量调用 `signtool` 签名；**当前官方构建未签名**（没有受信任证书），请以 Release 资产与 `.sha256` 为准
+- **文件级增量更新（v1.10.0 起）**：Release 会附 `SimulTranslate-vX-from-vY-patch.zip`（只含变更/新增文件 + 根目录 `patch-manifest.json` + 同名 `.sha256`）。客户端按当前版本精确匹配补丁 → 优先下载并校验补丁 → 覆盖后按清单删除旧文件 → 重启；补丁下载/校验/解压任一步失败都会自动回退完整包。**v1.9.0 老客户端没有补丁代码，会走完整包**；从 v1.10.0 起的下一次更新开始自动走增量。绿色包/安装程序的完整下载仍在；另有整包缓存复用（`%TEMP%\SimulTranslate-update-cache`，同一版本 SHA-256 一致时重试不再重下）
+- **代码签名**：v1.10.0 起官方产物（`SimulTranslate.exe` 与 `setup.exe`）使用项目**自签名**代码签名证书（`CN=Linxi2134 SimulTranslate (self-signed)`，RSA 3072 / SHA-256 + RFC 3161 时间戳）；公钥证书随 Release 上传为 `SimulTranslate-code-signing.cer`，愿意信任的用户可导入「受信任的根证书颁发机构」后验证。**它不是受信任 CA 证书，SmartScreen 仍可能提示未知发布者**；要彻底消除，请购买受信任证书后设置 `SIMUL_SIGN_PFX` / `SIMUL_SIGN_PASSWORD` 重签（`signtool` 会自动在 Windows Kits 里查找，也可用 `SIMUL_SIGNTOOL` 指定）
 - 只支持打包后的 onedir EXE；请尽量把程序放在用户可写目录（如 `D:\Apps\SimulTranslate`），不要放 `Program Files`
 
 ![自动更新](docs/img/settings_update.png)
@@ -418,7 +418,9 @@ app/
   single_instance.py      单实例（QSharedMemory + QLocalServer）
   diagnostics.py          诊断信息收集与 zip 导出（路径脱敏）
   whats_new.py            「更新后显示更新日志」状态与 CHANGELOG 提取
-  i18n.py                 静态界面英文翻译（451 条）与控件文字 walker
+  i18n.py                 界面英文翻译（488 条 + 42 动态模板）、控件 walker、系统语言探测
+  update.py               检查更新 / 下载校验 / 完整包与增量补丁安装
+  update_patch.py         增量补丁清单解析校验、解压树校验、删除列表
   engine/
     asr.py                流式识别（端点 0.7s 可调）
     audio.py              采集（loopback / 麦克风 / wav / 窗口声音）
@@ -451,6 +453,8 @@ tools/
   release.py              打包 → 正斜杠 zip → sha256 → 可选发布 GitHub Release
   build_installer.py      用 Inno Setup 生成 setup.exe（可选代码签名）
   make_icon.py            生成 assets/app.ico / app.png（国风双气泡图标）
+  make_patch.py           按上一版 zip 与当前构建生成文件级增量补丁 + sha256
+  make_demo_gif.py        用真实 SubtitleWindow 逐帧合成 README 演示 GIF
   play_wav.py / capture_demo.py
 tests/                    模块自测、端到端、性能基准、UI 冒烟（unittest）
 docs/                     架构、性能、模型踩坑、截图、术语表示例、主题画廊（theme-gallery.md）
@@ -467,9 +471,9 @@ pyproject.toml            ruff 静态检查配置
 - OCR 对极小字号/艺术字仍有误差；自动模式下 Windows OCR 只用于纯英文区域（显式选择其他 OCR 语言时例外）。
 - 术语表是纯子串替换（无词边界），`AI` 也会命中 `OPENAI` 这类更长单词；需要整词精确替换时请把术语写全。
 - 标点恢复是规则法（基于连接词 / 疑问语气词等），可能对部分间接疑问句或口语语气词判断不准；它只补缺失的逗号与句末标点，不改写已有标点。
-- 英文界面为**实验性**：只覆盖主窗口 / 首次向导 / 主题菜单 / 托盘的静态文案；动态状态、模型状态 chip、日志、更新进度与部分消息框仍是中文。
-- 更新只复用「已校验的完整安装包」，**没有**二进制差分 / 增量补丁；每次仍是整包下载（命中缓存可省流量）。
-- 官方构建**未做代码签名**（没有受信任证书），Windows SmartScreen 可能提示未知发布者；可用 Release 附带的 `.sha256` 自行校验。
+- 英文界面为**实验性**：静态文案 + 常用动态文案（运行状态、按钮、模型 chip、更新/热键/延迟等）已覆盖；日志、识别文本/窗口标题/设备名，以及历史/阅读器窗口与少量不常用弹窗仍是中文；英文模式下个别引擎状态会中英混排。
+- 增量更新是**文件级**补丁（只下载改动文件），不是二进制差分；v1.9.0 客户端没有补丁代码，首次升到 v1.10.0 仍下载完整包；补丁失败会自动回退完整包。**从 v1.10.0 起的下一次更新**才会自动使用补丁；本次附带的 `v1.10.0-from-v1.9.0-patch.zip` 仅用于验证。
+- 官方构建使用**自签名证书**（非受信任 CA），Windows SmartScreen 仍可能提示未知发布者；可导入 Release 里的 `.cer` 信任后验证签名，或用 `.sha256` 自行校验。
 - 窗口声音走 WASAPI 进程回环（Win10 20H1+）：个别受保护 / 独占音频的软件可能只抓到静音，此时会自动回退到该软件的播放设备或默认扬声器（状态会提示）；回退到设备时可能混入同设备的其他软件声音。
 - 窗口捕捉依赖 PrintWindow / 屏幕回退，个别独占全屏或受保护窗口可能抓不到（会给出提示，可改用框选区域）。
 - 朗读 RTF≈0.4，长段朗读会滞后于字幕。
@@ -507,6 +511,8 @@ pyproject.toml            ruff 静态检查配置
 .venv\Scripts\ruff.exe check app tools tests                    :: 静态检查（ruff）
 .venv\Scripts\python.exe -X utf8 tools\release.py --help        :: 发布脚本
 .venv\Scripts\python.exe -X utf8 tools\build_installer.py        :: Inno Setup 安装包（先有 dist\SimulTranslate）
+.venv\Scripts\python.exe -X utf8 tools\make_patch.py --from-zip dist\SimulTranslate-v1.9.0-win64.zip  :: 生成到当前版本的增量补丁
+.venv\Scripts\python.exe -X utf8 tools\make_demo_gif.py          :: 重新生成 docs\img\demo_live.gif
 .venv\Scripts\python.exe -X utf8 tests\smoke_ui.py --no-hotkeys --theme shiliu   :: 新主题截图（任意主题 id）
 .venv\Scripts\python.exe -X utf8 tests\bench.py             :: 性能基准
 ```

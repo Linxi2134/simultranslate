@@ -4,16 +4,21 @@
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import io
 import json
+import os
 import shutil
 import sys
 import tempfile
 import threading
 import time
 import unittest
+import uuid
 import zipfile
 from dataclasses import replace
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
@@ -23,6 +28,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from app import config as app_config  # noqa: E402
+from app import update as update_module  # noqa: E402
+from app import update_patch  # noqa: E402
 from app import whats_new  # noqa: E402
 from app.update import (  # noqa: E402
     API_RELEASES,
@@ -41,6 +48,9 @@ from app.update import (  # noqa: E402
     version_key,
     write_updater_batch,
 )
+from app.update_patch import PatchError  # noqa: E402
+from tools import make_patch as make_patch_tool  # noqa: E402
+from tools.make_patch import PatchToolError  # noqa: E402
 
 
 def _make_zip(path: Path, marker: str) -> bytes:
@@ -48,6 +58,24 @@ def _make_zip(path: Path, marker: str) -> bytes:
         zf.writestr("SimulTranslate/SimulTranslate.exe", b"fake exe " + marker.encode())
         zf.writestr("SimulTranslate/_internal/data.txt", b"new data " + marker.encode())
     return path.read_bytes()
+
+
+def _write_tree(root: Path, files: dict[str, bytes]) -> None:
+    for rel, data in files.items():
+        target = root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+
+
+def _zip_tree_bytes(root: Path) -> bytes:
+    """把构建根目录打成与发布完整包相同格式的内存 zip（SimulTranslate/ 顶层）。"""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for full in sorted(root.rglob("*")):
+            if full.is_file():
+                arcname = "SimulTranslate/" + full.relative_to(root).as_posix()
+                zf.write(full, arcname)
+    return buf.getvalue()
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -250,8 +278,15 @@ class UpdateTest(unittest.TestCase):
             app_dir.mkdir(parents=True, exist_ok=True)
             exe = app_dir / "SimulTranslate.exe"
             exe.write_bytes(b"old exe")
+            # 替换脚本等待的是运行中的程序镜像名。测试机可能正由用户运行真实的
+            # SimulTranslate.exe，因此让本次测试“运行的 exe”使用唯一假名，避免
+            # 脚本一直等待无关的真实进程；安装目标仍是 app_dir 下的正式文件名。
+            running_exe = app_dir / f"SimulTranslateTest{uuid.uuid4().hex[:12]}.exe"
+            running_exe.write_bytes(b"old exe")
             (app_dir / "_internal").mkdir(exist_ok=True)
-            batch = install_update(_info(), relaunch=False, app_dir=app_dir, exe_path=exe)
+            batch = install_update(
+                _info(), relaunch=False, app_dir=app_dir, exe_path=running_exe
+            )
             self.assertEqual(batch.suffix, ".bat")
             deadline = time.time() + 30
             target = app_dir / "_internal" / "data.txt"
@@ -627,11 +662,14 @@ class UpdateTest(unittest.TestCase):
             app_dir.mkdir(parents=True, exist_ok=True)
             exe = app_dir / "SimulTranslate.exe"
             exe.write_bytes(b"old exe")
+            # 同 test_06：唯一假 exe 名避免等待测试机上真实运行的 SimulTranslate.exe
+            running_exe = app_dir / f"SimulTranslateTest{uuid.uuid4().hex[:12]}.exe"
+            running_exe.write_bytes(b"old exe")
             batch = install_update(
                 info,
                 relaunch=False,
                 app_dir=app_dir,
-                exe_path=exe,
+                exe_path=running_exe,
                 download_cache_dir=cache_dir,
             )
             deadline = time.time() + 30
@@ -1452,6 +1490,1094 @@ class WhatsNewTest(unittest.TestCase):
         self.assertNotIn("## [1.8.0]", notes)
         self.assertNotIn("## [1.7.5]", notes)
         self.assertEqual(whats_new.changelog_section("v1.8.0"), notes)
+
+
+# ======================================================================
+# 文件级增量更新：补丁生成工具与纯校验辅助
+# ======================================================================
+class PatchToolTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="simul-patch-tool-test-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def _run_make(self, **kwargs):
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            result = make_patch_tool.make_patch(**kwargs)
+        return result, stdout.getvalue()
+
+    def _run_cli(self, args: list[str]) -> tuple[int, str, str]:
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = make_patch_tool.main(args)
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_01_generates_only_changed_files_manifest_sha_and_deletions(self) -> None:
+        old_files = {
+            "SimulTranslate.exe": b"same exe bytes",
+            "same.txt": b"same",
+            "changed.txt": b"old",
+            "old-only.txt": b"old only",
+            "_internal/old dir/旧文件 & 空格.txt": b"delete me",
+        }
+        new_files = {
+            "SimulTranslate.exe": b"same exe bytes",
+            "same.txt": b"same",
+            "changed.txt": b"new",
+            "added.txt": b"added",
+            "_internal/new/数据.txt": "新数据".encode(),
+        }
+        old_dir = self.tmp / "old"
+        new_dir = self.tmp / "new"
+        _write_tree(old_dir, old_files)
+        _write_tree(new_dir, new_files)
+        old_zip = self.tmp / "SimulTranslate-v1.9.0-win64.zip"
+        with zipfile.ZipFile(old_zip, "w", zipfile.ZIP_DEFLATED) as zf:
+            for rel in sorted(old_files):
+                zf.writestr("SimulTranslate/" + rel, old_files[rel])
+            # 旧完整包根目录即使带无关 manifest，也不算应用文件，不能进 deletions
+            zf.writestr("patch-manifest.json", b"ignored old manifest")
+        out = self.tmp / "out" / "SimulTranslate-v1.10.0-from-v1.9.0-patch.zip"
+        result, stdout = self._run_make(
+            from_zip=old_zip,
+            build_dir=new_dir,
+            from_version="v1.9.0",
+            to_version="1.10.0",
+            out=out,
+        )
+        expected_changed = sorted(
+            ["SimulTranslate.exe", "changed.txt", "added.txt", "_internal/new/数据.txt"]
+        )
+        expected_deleted = sorted(
+            ["old-only.txt", "_internal/old dir/旧文件 & 空格.txt"]
+        )
+        # exe 内容没变也必须强制包含；未变的 same.txt / _internal/data 不出现
+        self.assertEqual(list(result.changed), expected_changed)
+        self.assertEqual(list(result.deleted), expected_deleted)
+        self.assertEqual(result.out, out)
+        self.assertEqual(result.sha_path, Path(str(out) + ".sha256"))
+        self.assertEqual(result.old_zip_size, old_zip.stat().st_size)
+        self.assertEqual(result.zip_size, out.stat().st_size)
+        self.assertIn("变更/新增 4 个文件", stdout)
+        self.assertIn("删除 2 个文件", stdout)
+        self.assertIn("补丁 zip", stdout)
+        self.assertIn("旧完整包", stdout)
+
+        with zipfile.ZipFile(out) as zf:
+            expected_names = sorted(
+                [f"SimulTranslate/{rel}" for rel in expected_changed]
+                + ["patch-manifest.json"]
+            )
+            self.assertEqual(zf.namelist(), expected_names, "zip 条目应按名称排序且只有变更文件")
+            self.assertTrue(all("\\" not in name for name in zf.namelist()))
+            self.assertNotIn("SimulTranslate/same.txt", zf.namelist())
+            self.assertNotIn("SimulTranslate/_internal/old-only.txt", zf.namelist())
+            self.assertNotIn("SimulTranslate/patch-manifest.json", zf.namelist())
+            self.assertEqual(zf.read("SimulTranslate/SimulTranslate.exe"), b"same exe bytes")
+            self.assertEqual(zf.read("SimulTranslate/changed.txt"), b"new")
+            self.assertEqual(zf.read("SimulTranslate/_internal/new/数据.txt").decode("utf-8"), "新数据")
+            raw_manifest = zf.read("patch-manifest.json")
+            manifest = json.loads(raw_manifest.decode("utf-8"))
+
+        self.assertEqual(manifest["schema"], 1)
+        self.assertEqual(manifest["from_version"], "1.9.0")
+        self.assertEqual(manifest["to_version"], "1.10.0")
+        self.assertEqual(manifest["files"], expected_changed)
+        self.assertEqual(manifest["deletions"], expected_deleted)
+        datetime.fromisoformat(manifest["created_at"])
+        self.assertEqual(manifest["stats"]["changed_files"], 4)
+        self.assertEqual(manifest["stats"]["deleted_files"], 2)
+        self.assertEqual(manifest["stats"]["changed_bytes"], result.changed_bytes)
+        self.assertEqual(manifest["stats"]["total_new_bytes"], result.total_new_bytes)
+
+        digest = hashlib.sha256(out.read_bytes()).hexdigest()
+        sha_path = Path(str(out) + ".sha256")
+        self.assertTrue(sha_path.is_file())
+        self.assertEqual(
+            sha_path.read_bytes().decode("ascii"),
+            f"{digest}  {out.name}\n",
+        )
+        self.assertEqual(parse_sha256_text(sha_path.read_text(encoding="ascii")), digest)
+
+    def test_02_identical_builds_need_allow_empty_and_still_force_exe(self) -> None:
+        files = {"SimulTranslate.exe": b"same exe", "_internal/same.txt": b"same"}
+        old_dir = self.tmp / "old"
+        new_dir = self.tmp / "new"
+        _write_tree(old_dir, files)
+        _write_tree(new_dir, files)
+        out = self.tmp / "unchanged-patch.zip"
+        with self.assertRaises(PatchToolError) as ctx:
+            self._run_make(
+                from_dir=old_dir,
+                build_dir=new_dir,
+                from_version="1.9.0",
+                to_version="1.10.0",
+                out=out,
+            )
+        self.assertIn("没有差异", str(ctx.exception))
+        self.assertIn("--allow-empty", str(ctx.exception))
+        self.assertFalse(out.exists())
+        self.assertFalse(Path(str(out) + ".sha256").exists())
+
+        result, _stdout = self._run_make(
+            from_dir=old_dir,
+            build_dir=new_dir,
+            from_version="1.9.0",
+            to_version="1.10.0",
+            out=out,
+            allow_empty=True,
+        )
+        self.assertEqual(result.changed, ("SimulTranslate.exe",))
+        self.assertEqual(result.deleted, ())
+        with zipfile.ZipFile(out) as zf:
+            self.assertEqual(
+                zf.namelist(),
+                ["SimulTranslate/SimulTranslate.exe", "patch-manifest.json"],
+            )
+            manifest = json.loads(zf.read("patch-manifest.json").decode("utf-8"))
+        self.assertEqual(manifest["files"], ["SimulTranslate.exe"])
+        self.assertEqual(manifest["deletions"], [])
+        self.assertEqual(manifest["stats"]["changed_files"], 1)
+        self.assertTrue(Path(str(out) + ".sha256").is_file())
+
+    def test_03_build_patch_plan_from_hashes_compares_sha_and_handles_case(self) -> None:
+        new_files = {
+            "SimulTranslate.exe": b"exe new",
+            "same.txt": b"same",
+            "changed.txt": b"new",
+            "foo.txt": b"renamed but same content",
+            "added.txt": b"added",
+        }
+        new_dir = self.tmp / "new"
+        _write_tree(new_dir, new_files)
+        old_files = {
+            "SimulTranslate.exe": hashlib.sha256(b"exe old").hexdigest(),
+            "same.txt": hashlib.sha256(b"same").hexdigest(),
+            "changed.txt": hashlib.sha256(b"old").hexdigest(),
+            # 仅大小写重命名且内容不变：Windows 上不是删除 + 新增，绝不能被列进 deletions
+            "Foo.txt": hashlib.sha256(b"renamed but same content").hexdigest(),
+            "gone.txt": hashlib.sha256(b"gone").hexdigest(),
+        }
+        changed, deleted = make_patch_tool.build_patch_plan(old_files, new_dir)
+        self.assertEqual(changed, sorted(["SimulTranslate.exe", "changed.txt", "added.txt"]))
+        self.assertEqual(deleted, ["gone.txt"])
+
+        no_exe = self.tmp / "no-exe"
+        _write_tree(no_exe, {"x.txt": b"x"})
+        with self.assertRaises(PatchToolError) as ctx:
+            make_patch_tool.build_patch_plan(
+                {"SimulTranslate.exe": hashlib.sha256(b"x").hexdigest()}, no_exe
+            )
+        self.assertIn("缺少 SimulTranslate.exe", str(ctx.exception))
+
+    def test_04_invalid_old_inputs_give_chinese_errors_and_exit_1(self) -> None:
+        new_dir = self.tmp / "new"
+        _write_tree(new_dir, {"SimulTranslate.exe": b"new exe", "a.txt": b"new"})
+        no_exe = self.tmp / "old-no-exe"
+        _write_tree(no_exe, {"readme.txt": b"no exe here"})
+        corrupt_zip = self.tmp / "corrupt.zip"
+        corrupt_zip.write_bytes(b"this is definitely not a zip")
+        zip_no_exe = self.tmp / "no-exe.zip"
+        with zipfile.ZipFile(zip_no_exe, "w") as zf:
+            zf.writestr("SimulTranslate/readme.txt", b"no exe")
+        zip_bad_root = self.tmp / "bad-root.zip"
+        with zipfile.ZipFile(zip_bad_root, "w") as zf:
+            zf.writestr("evil.txt", b"wrong root")
+            zf.writestr("SimulTranslate/SimulTranslate.exe", b"exe")
+        cases = [
+            (
+                "missing-old-dir",
+                ["--from-dir", str(self.tmp / "does-not-exist")],
+                "旧版本构建目录不存在",
+            ),
+            ("old-dir-no-exe", ["--from-dir", str(no_exe)], "缺少 SimulTranslate.exe"),
+            (
+                "missing-old-zip",
+                ["--from-zip", str(self.tmp / "missing-old.zip")],
+                "旧版本完整包不存在",
+            ),
+            ("corrupt-old-zip", ["--from-zip", str(corrupt_zip)], "旧版本完整包无效或已损坏"),
+            ("old-zip-no-exe", ["--from-zip", str(zip_no_exe)], "找不到 SimulTranslate/SimulTranslate.exe"),
+            ("old-zip-bad-root", ["--from-zip", str(zip_bad_root)], "无效顶层条目"),
+        ]
+        for label, source_args, expected in cases:
+            with self.subTest(label=label):
+                out = self.tmp / f"out-{label}" / "patch.zip"
+                code, _stdout, stderr = self._run_cli(
+                    source_args
+                    + [
+                        "--build-dir",
+                        str(new_dir),
+                        "--from-version",
+                        "1.9.0",
+                        "--to-version",
+                        "1.10.0",
+                        "--out",
+                        str(out),
+                    ]
+                )
+                self.assertEqual(code, 1, stderr)
+                self.assertIn("[错误]", stderr)
+                self.assertIn(expected, stderr)
+                self.assertNotIn("Traceback", stderr)
+                self.assertFalse(out.exists())
+                self.assertFalse(Path(str(out) + ".sha256").exists())
+
+    def test_05_dry_run_writes_nothing_and_to_version_defaults_to_config(self) -> None:
+        old_dir = self.tmp / "old"
+        new_dir = self.tmp / "new"
+        _write_tree(old_dir, {"SimulTranslate.exe": b"old", "a.txt": b"old"})
+        _write_tree(new_dir, {"SimulTranslate.exe": b"new", "a.txt": b"new"})
+        test_version = "99.98.97-patchtest"
+        expected_out = make_patch_tool.DIST_DIR / (
+            f"SimulTranslate-v{test_version}-from-v1.9.0-patch.zip"
+        )
+        expected_sha = Path(str(expected_out) + ".sha256")
+        self.assertFalse(expected_out.exists())
+        self.assertFalse(expected_sha.exists())
+        with mock.patch.object(make_patch_tool.app_config, "VERSION", test_version):
+            result, stdout = self._run_make(
+                from_dir=old_dir,
+                build_dir=new_dir,
+                from_version="1.9.0",
+                to_version=None,
+                dry_run=True,
+            )
+        self.assertTrue(result.dry_run)
+        self.assertEqual(result.manifest.to_version, test_version)
+        self.assertEqual(result.manifest.from_version, "1.9.0")
+        self.assertEqual(result.out, expected_out)
+        self.assertEqual(result.sha_path, expected_sha)
+        self.assertIn("[dry-run]", stdout)
+        self.assertIn("未写入", stdout)
+        self.assertFalse(expected_out.exists())
+        self.assertFalse(expected_sha.exists())
+        self.assertEqual(result.zip_size, 0)
+
+    def test_06_manifest_and_path_validation_reject_unsafe_or_inconsistent_data(self) -> None:
+        valid = {
+            "schema": 1,
+            "from_version": "1.9.0",
+            "to_version": "1.10.0",
+            "files": ["SimulTranslate.exe", "_internal/a.txt"],
+            "deletions": ["_internal/old.txt"],
+            "created_at": "2026-12-18T00:00:00+00:00",
+        }
+        parsed = update_patch.validate_patch_manifest(valid)
+        self.assertEqual(parsed.from_version, "1.9.0")
+        self.assertEqual(parsed.to_version, "1.10.0")
+        self.assertEqual(parsed.files, ("SimulTranslate.exe", "_internal/a.txt"))
+        self.assertEqual(parsed.deletions, ("_internal/old.txt",))
+
+        def changed(**updates):
+            data = json.loads(json.dumps(valid))
+            data.update(updates)
+            return data
+
+        cases: dict[str, dict] = {
+            "schema-2": changed(schema=2),
+            "schema-bool": changed(schema=True),
+            "files-not-list": changed(files="SimulTranslate.exe"),
+            "deletions-not-list": changed(deletions="old.txt"),
+            "from-missing": changed(from_version=""),
+            "to-missing": changed(to_version=None),
+            "created-at-missing": changed(created_at=""),
+            "stats-not-object": changed(stats=[]),
+            "files-missing-exe": changed(files=["_internal/a.txt"]),
+            "duplicate-files-casefold": changed(files=["SimulTranslate.exe", "A.txt", "a.txt"]),
+            "duplicate-deletions-casefold": changed(deletions=["Old.txt", "old.txt"]),
+            "overlap": changed(deletions=["_internal/A.txt"]),
+        }
+        unsafe_paths = [
+            "../evil.txt",
+            "/absolute.txt",
+            "a\\b.txt",
+            "C:/evil.txt",
+            "a/../../b.txt",
+            "./a.txt",
+            "a//b.txt",
+            "bad:name.txt",
+            "trail./x.txt",
+            " leadspace.txt",
+            "line\nbreak.txt",
+        ]
+        for bad in unsafe_paths:
+            cases[f"unsafe-file-{bad!r}"] = changed(files=["SimulTranslate.exe", bad])
+            cases[f"unsafe-delete-{bad!r}"] = changed(deletions=[bad])
+        for label, data in cases.items():
+            with self.subTest(label=label):
+                with self.assertRaises(PatchError):
+                    update_patch.validate_patch_manifest(data)
+
+        new_dir = self.tmp / "new"
+        _write_tree(new_dir, {"SimulTranslate.exe": b"new"})
+        with self.assertRaises(PatchToolError):
+            make_patch_tool.build_patch_plan(
+                {"../evil.txt": "0" * 64, "SimulTranslate.exe": "0" * 64}, new_dir
+            )
+        unsafe_zip = self.tmp / "unsafe.zip"
+        with zipfile.ZipFile(unsafe_zip, "w") as zf:
+            zf.writestr("SimulTranslate/SimulTranslate.exe", b"exe")
+            zf.writestr("SimulTranslate/../evil.txt", b"evil")
+        out = self.tmp / "should-not-exist.zip"
+        with self.assertRaises(PatchToolError) as ctx:
+            self._run_make(
+                from_zip=unsafe_zip,
+                build_dir=new_dir,
+                from_version="1.9.0",
+                to_version="1.10.0",
+                out=out,
+            )
+        self.assertIn("不安全路径", str(ctx.exception))
+        self.assertFalse(out.exists())
+
+    def test_07_extracted_tree_versions_and_delete_list(self) -> None:
+        old_dir = self.tmp / "old"
+        new_dir = self.tmp / "new"
+        _write_tree(
+            old_dir,
+            {"SimulTranslate.exe": b"old exe", "keep.txt": b"same", "old path/旧文件.txt": b"old"},
+        )
+        _write_tree(
+            new_dir,
+            {"SimulTranslate.exe": b"new exe", "keep.txt": b"same", "new.txt": b"new"},
+        )
+        patch_path = self.tmp / "patch.zip"
+        self._run_make(
+            from_dir=old_dir,
+            build_dir=new_dir,
+            from_version="1.9.0",
+            to_version="1.10.0",
+            out=patch_path,
+        )
+        extract_dir = self.tmp / "extracted"
+        src = extract_zip(patch_path, extract_dir)
+        self.assertEqual(src, extract_dir / "SimulTranslate")
+        validated_src, manifest = update_patch.validate_extracted_patch(
+            src.parent, current_version="v1.9.0", target_version="1.10.0"
+        )
+        self.assertEqual(validated_src, src)
+        self.assertEqual(manifest.deletions, ("old path/旧文件.txt",))
+        self.assertEqual(manifest.files, ("SimulTranslate.exe", "new.txt"))
+        with self.assertRaises(PatchError) as ctx:
+            update_patch.validate_extracted_patch(
+                src.parent, current_version="1.8.0", target_version="1.10.0"
+            )
+        self.assertIn("来源版本不匹配", str(ctx.exception))
+        with self.assertRaises(PatchError) as ctx:
+            update_patch.validate_extracted_patch(
+                src.parent, current_version="1.9.0", target_version="1.10.1"
+            )
+        self.assertIn("目标版本不匹配", str(ctx.exception))
+
+        extra = src / "extra-undeclared.txt"
+        extra.write_bytes(b"extra")
+        with self.assertRaises(PatchError) as ctx:
+            update_patch.validate_extracted_patch(
+                src.parent, current_version="1.9.0", target_version="1.10.0"
+            )
+        self.assertIn("未声明文件", str(ctx.exception))
+        extra.unlink()
+        (src / "new.txt").unlink()
+        with self.assertRaises(PatchError) as ctx:
+            update_patch.validate_extracted_patch(
+                src.parent, current_version="1.9.0", target_version="1.10.0"
+            )
+        self.assertIn("缺少清单文件", str(ctx.exception))
+
+        delete_list = self.tmp / "nested" / "delete-list.txt"
+        written = update_patch.write_delete_list(
+            delete_list, ["旧文件.txt", "old path/file with space.txt", "plain.txt"]
+        )
+        self.assertEqual(written, delete_list)
+        self.assertEqual(
+            delete_list.read_bytes().decode("utf-8"),
+            "旧文件.txt\nold path\\file with space.txt\nplain.txt\n",
+        )
+        empty_list = self.tmp / "empty-delete-list.txt"
+        update_patch.write_delete_list(empty_list, [])
+        self.assertEqual(empty_list.read_bytes(), b"")
+        with self.assertRaises(PatchError):
+            update_patch.write_delete_list(delete_list, ["../evil.txt"])
+        self.assertEqual(
+            update_patch.validate_relative_path("_internal/旧文件 & 空格.txt"),
+            "_internal/旧文件 & 空格.txt",
+        )
+
+
+class _IncrementalHandler(BaseHTTPRequestHandler):
+    """增量更新本地假 GitHub：Release 列表、完整包、补丁包及各自 .sha256。"""
+
+    releases: list = []
+    full_bytes: bytes = b""
+    patch_bytes: bytes = b""
+    hits: list[str] = []
+    patch_status: int = 200
+    patch_body: bytes | None = None
+    patch_sha_status: int = 200
+    patch_sha_body: bytes | None = None
+
+    def _send(self, status: int, content_type: str, body: bytes) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def do_GET(self) -> None:  # noqa: N802
+        path = urlsplit(self.path).path
+        type(self).hits.append(path)
+        if path == "/releases":
+            self._send(
+                200,
+                "application/json",
+                json.dumps(type(self).releases, ensure_ascii=False).encode("utf-8"),
+            )
+        elif path == "/full.zip":
+            self._send(200, "application/zip", type(self).full_bytes)
+        elif path == "/full.zip.sha256":
+            digest = hashlib.sha256(type(self).full_bytes).hexdigest()
+            self._send(
+                200,
+                "text/plain; charset=utf-8",
+                f"{digest}  SimulTranslate-v1.10.0-win64.zip\n".encode("ascii"),
+            )
+        elif path == "/patch.zip":
+            body = (
+                type(self).patch_body
+                if type(self).patch_body is not None
+                else type(self).patch_bytes
+            )
+            self._send(type(self).patch_status, "application/zip", body)
+        elif path == "/patch.zip.sha256":
+            if type(self).patch_sha_body is not None:
+                body = type(self).patch_sha_body
+            else:
+                payload = (
+                    type(self).patch_body
+                    if type(self).patch_body is not None
+                    else type(self).patch_bytes
+                )
+                digest = hashlib.sha256(payload).hexdigest()
+                body = f"{digest}  patch.zip\n".encode("ascii")
+            self._send(type(self).patch_sha_status, "text/plain; charset=utf-8", body)
+        else:
+            self._send(404, "text/plain; charset=utf-8", b"not found")
+
+    def log_message(self, fmt: str, *args) -> None:  # noqa: A003
+        pass
+
+
+class IncrementalUpdateTest(unittest.TestCase):
+    """增量更新：补丁识别 / 缓存、优先应用、失败回退完整包、替换脚本删除列表。"""
+
+    OLD = "1.9.0"
+    NEW = "1.10.0"
+    OTHER = "1.8.0"
+    OLD_FILES = {
+        "SimulTranslate.exe": b"old exe v1.9.0",
+        "_internal/app/update.py": b"old update code",
+        "_internal/data.txt": b"unchanged data",
+        "_internal/old_to_delete.txt": b"old only file",
+        "_internal/old dir/旧文件 & 空格.txt": b"old unicode file",
+    }
+    NEW_FILES = {
+        "SimulTranslate.exe": b"new exe v1.10.0",
+        "_internal/app/update.py": b"new update code",
+        "_internal/data.txt": b"unchanged data",
+        "_internal/new_module.txt": b"new module",
+    }
+    PATCH_FIELDS = (
+        "patch_name",
+        "patch_url",
+        "patch_size",
+        "patch_sha256_url",
+        "patch_sha256",
+        "patch_from_version",
+        "patch_to_version",
+    )
+    PATCH_STRING_FIELDS = tuple(field for field in PATCH_FIELDS if field != "patch_size")
+
+    @staticmethod
+    def _with_bad_from_version(patch_bytes: bytes) -> bytes:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(io.BytesIO(patch_bytes)) as src:
+            with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as dst:
+                for info in src.infolist():
+                    data = src.read(info.filename)
+                    if info.filename == "patch-manifest.json":
+                        manifest = json.loads(data.decode("utf-8"))
+                        manifest["from_version"] = "0.0.1"
+                        data = json.dumps(manifest, ensure_ascii=False).encode("utf-8")
+                    dst.writestr(info.filename, data)
+        return buf.getvalue()
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmp = Path(tempfile.mkdtemp(prefix="simul-incremental-update-test-"))
+        cls.old_root = cls.tmp / "fixtures" / "old"
+        cls.new_root = cls.tmp / "fixtures" / "new"
+        _write_tree(cls.old_root, cls.OLD_FILES)
+        _write_tree(cls.new_root, cls.NEW_FILES)
+        cls.patch_name = f"SimulTranslate-v{cls.NEW}-from-v{cls.OLD}-patch.zip"
+        patch_path = cls.tmp / "fixtures" / cls.patch_name
+        with contextlib.redirect_stdout(io.StringIO()):
+            cls.patch_result = make_patch_tool.make_patch(
+                from_dir=cls.old_root,
+                build_dir=cls.new_root,
+                from_version=cls.OLD,
+                to_version=cls.NEW,
+                out=patch_path,
+            )
+        cls.patch_bytes = patch_path.read_bytes()
+        cls.patch_manifest = cls.patch_result.manifest
+        cls.full_bytes = _zip_tree_bytes(cls.new_root)
+        cls.bad_manifest_patch = cls._with_bad_from_version(cls.patch_bytes)
+        _IncrementalHandler.full_bytes = cls.full_bytes
+        _IncrementalHandler.patch_bytes = cls.patch_bytes
+        _IncrementalHandler.releases = []
+        _IncrementalHandler.hits = []
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), _IncrementalHandler)
+        cls.base = f"http://127.0.0.1:{cls.server.server_address[1]}"
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.server.shutdown()
+        cls.server.server_close()
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def setUp(self) -> None:
+        self._reset_handler()
+
+    @staticmethod
+    def _reset_handler() -> None:
+        _IncrementalHandler.releases = []
+        _IncrementalHandler.hits = []
+        _IncrementalHandler.patch_status = 200
+        _IncrementalHandler.patch_body = None
+        _IncrementalHandler.patch_sha_status = 200
+        _IncrementalHandler.patch_sha_body = None
+
+    def _set_release(self, *releases: dict) -> None:
+        _IncrementalHandler.releases = list(releases)
+
+    def _release(
+        self,
+        target: str | None = None,
+        *,
+        prerelease: bool = False,
+        with_patch: bool = True,
+        patch_from: str | None = None,
+        with_patch_sidecar: bool = True,
+        with_full_sidecar: bool = True,
+    ) -> dict:
+        target = target or self.NEW
+        patch_from = patch_from or self.OLD
+        full_name = f"SimulTranslate-v{target}-win64.zip"
+        patch_name = f"SimulTranslate-v{target}-from-v{patch_from}-patch.zip"
+        assets: list[dict] = []
+        # 伴随资产故意排在 zip 前面：不能被 _pick_asset / 补丁匹配误认成安装包
+        if with_patch and with_patch_sidecar:
+            assets.append(
+                {
+                    "name": patch_name + ".sha256",
+                    "browser_download_url": self.base + "/patch.zip.sha256",
+                    "size": 90,
+                }
+            )
+        if with_full_sidecar:
+            assets.append(
+                {
+                    "name": full_name + ".sha256",
+                    "browser_download_url": self.base + "/full.zip.sha256",
+                    "size": 90,
+                }
+            )
+        if with_patch:
+            assets.append(
+                {
+                    "name": patch_name,
+                    "browser_download_url": self.base + "/patch.zip",
+                    "size": len(self.patch_bytes),
+                }
+            )
+        assets.append(
+            {
+                "name": full_name,
+                "browser_download_url": self.base + "/full.zip",
+                "size": len(self.full_bytes),
+            }
+        )
+        return {
+            "tag_name": "v" + target,
+            "name": "v" + target,
+            "body": f"v{target} 说明",
+            "draft": False,
+            "prerelease": prerelease,
+            "published_at": "2026-12-18T00:00:00Z",
+            "assets": assets,
+        }
+
+    def _check(
+        self,
+        current: str | None = None,
+        *,
+        channel: str = "stable",
+        use_cache: bool = False,
+        cache: Path | None = None,
+        api_url: str | None = None,
+    ):
+        return check_for_update(
+            api_url=api_url or (self.base + "/releases"),
+            timeout=5.0,
+            use_cache=use_cache,
+            cache_path=cache or (self.tmp / f"cache-{self._testMethodName}.json"),
+            current_version=current or self.OLD,
+            channel=channel,
+        )
+
+    def _make_app(self, name: str) -> Path:
+        app_dir = self.tmp / "apps" / name
+        _write_tree(app_dir, self.OLD_FILES)
+        return app_dir
+
+    @staticmethod
+    def _cleanup_launch(batch: Path, temp_root: Path) -> None:
+        try:
+            batch.unlink(missing_ok=True)
+        except OSError:
+            pass
+        shutil.rmtree(temp_root, ignore_errors=True)
+
+    def _install(self, info: ReleaseInfo, app_dir: Path, cache_dir: Path | None = None):
+        """用假的 _launch_batch 跑 install_update，返回结果与记录；测试结束自动清理。"""
+        calls: list[dict] = []
+
+        def fake_launch(batch: Path, **kwargs) -> None:
+            calls.append({"batch": batch, **kwargs})
+            self.addCleanup(self._cleanup_launch, batch, kwargs["temp_root"])
+
+        with (
+            mock.patch.object(update_module, "VERSION", self.OLD),
+            mock.patch.object(update_module, "_launch_batch", side_effect=fake_launch),
+        ):
+            result = update_module.install_update(
+                info,
+                relaunch=False,
+                app_dir=app_dir,
+                exe_path=app_dir / "SimulTranslate.exe",
+                download_cache_dir=cache_dir,
+            )
+        return result, calls
+
+    # ------------------------------------------------------------------ 检查更新 / 缓存
+    def test_01_release_check_populates_matching_patch_fields(self) -> None:
+        self._set_release(self._release())
+        _IncrementalHandler.hits = []
+        info = self._check(current=self.OLD)
+        self.assertIsNotNone(info)
+        assert info is not None
+        self.assertEqual(info.version, self.NEW)
+        self.assertEqual(info.asset_name, f"SimulTranslate-v{self.NEW}-win64.zip")
+        self.assertEqual(info.asset_url, self.base + "/full.zip")
+        self.assertEqual(info.sha256_url, self.base + "/full.zip.sha256")
+        self.assertEqual(info.patch_name, self.patch_name)
+        self.assertEqual(info.patch_url, self.base + "/patch.zip")
+        self.assertEqual(info.patch_size, len(self.patch_bytes))
+        self.assertEqual(info.patch_sha256_url, self.base + "/patch.zip.sha256")
+        self.assertEqual(info.patch_sha256, "")
+        self.assertEqual(info.patch_from_version, self.OLD)
+        self.assertEqual(info.patch_to_version, self.NEW)
+        self.assertEqual(info.sha256, "")
+        # 检查阶段只请求 Release API，不下载补丁 / 完整包 / 校验文件
+        self.assertEqual(_IncrementalHandler.hits, ["/releases"])
+        # 当前版本写成带 v 的形式也能规范化后匹配同一资产
+        info_v = self._check(current="v" + self.OLD, cache=self.tmp / "cache-v-prefix.json")
+        assert info_v is not None
+        self.assertEqual(info_v.patch_name, self.patch_name)
+        self.assertEqual(info_v.patch_from_version, self.OLD)
+
+    def test_02_patch_fields_empty_when_current_version_is_not_from(self) -> None:
+        self._set_release(self._release())
+        info = self._check(current=self.OTHER)
+        self.assertIsNotNone(info)
+        assert info is not None
+        self.assertEqual(info.version, self.NEW)
+        self.assertEqual(info.asset_name, f"SimulTranslate-v{self.NEW}-win64.zip")
+        self.assertEqual(info.sha256_url, self.base + "/full.zip.sha256")
+        for field in self.PATCH_STRING_FIELDS:
+            self.assertEqual(getattr(info, field), "", field)
+        self.assertEqual(info.patch_size, 0)
+
+    def test_03_prerelease_version_patch_name_is_matched_exactly(self) -> None:
+        p_from = "1.9.0-beta.1"
+        p_to = "1.10.0-beta.2"
+        self._set_release(self._release(target=p_to, prerelease=True, patch_from=p_from))
+        info = self._check(current=p_from, channel="beta")
+        self.assertIsNotNone(info)
+        assert info is not None
+        self.assertEqual(info.version, p_to)
+        self.assertEqual(
+            info.patch_name,
+            f"SimulTranslate-v{p_to}-from-v{p_from}-patch.zip",
+        )
+        self.assertEqual(info.patch_from_version, p_from)
+        self.assertEqual(info.patch_to_version, p_to)
+        self.assertEqual(info.asset_name, f"SimulTranslate-v{p_to}-win64.zip")
+
+    def test_04_cache_roundtrip_legacy_and_version_mismatch(self) -> None:
+        self._set_release(self._release())
+        cache = self.tmp / "patch-cache.json"
+        info = self._check(current=self.OLD, cache=cache, use_cache=False)
+        assert info is not None
+        self.assertEqual(info.patch_name, self.patch_name)
+        raw = json.loads(cache.read_text(encoding="utf-8"))
+        for field in self.PATCH_FIELDS:
+            self.assertEqual(raw["release"][field], getattr(info, field), field)
+        # 命中缓存不访问网络，全部补丁字段原样带回
+        cached = check_for_update(
+            api_url="http://127.0.0.1:9/releases",
+            timeout=1.0,
+            use_cache=True,
+            cache_path=cache,
+            current_version=self.OLD,
+        )
+        self.assertEqual(cached, info)
+
+        # 旧版本写下的缓存没有任何补丁字段：按空值读取，完整包仍可更新
+        legacy_raw = json.loads(cache.read_text(encoding="utf-8"))
+        for field in self.PATCH_FIELDS:
+            legacy_raw["release"].pop(field, None)
+        legacy_cache = self.tmp / "legacy-patch-cache.json"
+        legacy_cache.write_text(json.dumps(legacy_raw), encoding="utf-8")
+        legacy = check_for_update(
+            api_url="http://127.0.0.1:9/releases",
+            timeout=1.0,
+            use_cache=True,
+            cache_path=legacy_cache,
+            current_version=self.OLD,
+        )
+        assert legacy is not None
+        self.assertEqual(legacy.asset_name, f"SimulTranslate-v{self.NEW}-win64.zip")
+        self.assertEqual(legacy.patch_name, "")
+        self.assertEqual(legacy.patch_url, "")
+        self.assertEqual(legacy.patch_size, 0)
+        self.assertEqual(legacy.patch_from_version, "")
+        restored = _release_from_dict(legacy_raw["release"])
+        self.assertEqual(restored, legacy)
+
+        # 缓存写入时的来源版本与本次调用不同：不能误用该补丁，只保留完整包
+        mismatched = check_for_update(
+            api_url="http://127.0.0.1:9/releases",
+            timeout=1.0,
+            use_cache=True,
+            cache_path=cache,
+            current_version=self.OTHER,
+        )
+        assert mismatched is not None
+        self.assertEqual(mismatched.version, self.NEW)
+        self.assertEqual(mismatched.asset_name, f"SimulTranslate-v{self.NEW}-win64.zip")
+        for field in self.PATCH_STRING_FIELDS:
+            self.assertEqual(getattr(mismatched, field), "", field)
+        self.assertEqual(mismatched.patch_size, 0)
+
+    def test_05_sha256_sidecars_are_never_selected_as_full_or_patch(self) -> None:
+        release = self._release(with_patch=False)
+        patch_sidecar = {
+            "name": self.patch_name + ".sha256",
+            "browser_download_url": self.base + "/patch.zip.sha256",
+            "size": 90,
+        }
+        release["assets"].insert(0, patch_sidecar)
+        self._set_release(release)
+        info = self._check(current=self.OLD)
+        assert info is not None
+        self.assertEqual(info.asset_name, f"SimulTranslate-v{self.NEW}-win64.zip")
+        self.assertEqual(info.sha256_url, self.base + "/full.zip.sha256")
+        self.assertFalse(info.asset_name.lower().endswith(".sha256"))
+        self.assertEqual(info.patch_name, "")
+        self.assertEqual(info.patch_url, "")
+        self.assertEqual(info.patch_sha256_url, "")
+        self.assertEqual(info.patch_size, 0)
+        # 即使只有大写的补丁伴随资产，也不能被当成补丁 zip
+        release["assets"][0] = dict(patch_sidecar, name=patch_sidecar["name"].upper())
+        self._set_release(release)
+        again = self._check(current=self.OLD, cache=self.tmp / "sidecar-only-check.json")
+        assert again is not None
+        self.assertEqual(again.patch_name, "")
+        self.assertEqual(again.asset_name, f"SimulTranslate-v{self.NEW}-win64.zip")
+
+    # ------------------------------------------------------------------ 安装：优先补丁 / 回退 / 缓存
+    def test_06_install_uses_patch_only_and_writes_delete_list(self) -> None:
+        self._set_release(self._release())
+        info = self._check(current=self.OLD)
+        assert info is not None
+        self.assertEqual(info.patch_name, self.patch_name)
+        _IncrementalHandler.hits = []
+        app_dir = self._make_app("patch app 中文 & 空格")
+        result, calls = self._install(info, app_dir)
+        self.assertEqual(len(calls), 1)
+        call = calls[0]
+        self.assertEqual(result, call["batch"])
+        temp_root = call["temp_root"]
+        src = call["src"]
+        self.assertEqual(src, temp_root / "extracted" / "SimulTranslate")
+        self.assertEqual(call["app_dir"], app_dir)
+        self.assertEqual(call["exe"], app_dir / "SimulTranslate.exe")
+        self.assertFalse(call["relaunch"])
+        self.assertEqual(call["delete_list"], temp_root / "delete-list.txt")
+
+        # 解压树只有补丁内的变更 / 新增文件；未变文件和待删除旧文件都不在树中
+        self.assertEqual(
+            sorted(p.relative_to(src).as_posix() for p in src.rglob("*") if p.is_file()),
+            ["SimulTranslate.exe", "_internal/app/update.py", "_internal/new_module.txt"],
+        )
+        self.assertEqual(
+            (src / "_internal/app/update.py").read_bytes(),
+            self.NEW_FILES["_internal/app/update.py"],
+        )
+        self.assertEqual(
+            (src / "_internal/new_module.txt").read_bytes(),
+            self.NEW_FILES["_internal/new_module.txt"],
+        )
+        self.assertEqual(
+            (src / "SimulTranslate.exe").read_bytes(), self.NEW_FILES["SimulTranslate.exe"]
+        )
+        self.assertFalse((src / "_internal/data.txt").exists(), "未变文件不应在补丁中")
+
+        expected_deletions = list(self.patch_manifest.deletions)
+        expected_delete_lines = [rel.replace("/", "\\") for rel in expected_deletions]
+        delete_list = call["delete_list"]
+        self.assertTrue(delete_list.is_file())
+        self.assertEqual(
+            delete_list.read_text(encoding="utf-8").splitlines(), expected_delete_lines
+        )
+        self.assertEqual(
+            delete_list.read_bytes().decode("utf-8"),
+            "".join(rel + "\n" for rel in expected_delete_lines),
+        )
+        self.assertIn("_internal/old dir/旧文件 & 空格.txt", expected_deletions)
+        template = call["batch"].read_bytes().decode("ascii")
+        self.assertIn("SIMUL_UPD_DELETE", template)
+        # 只下载补丁和它的校验文件，不请求完整包或完整包 sidecar
+        hits = set(_IncrementalHandler.hits)
+        self.assertEqual(hits, {"/patch.zip", "/patch.zip.sha256"})
+        self.assertNotIn("/full.zip", hits)
+        self.assertNotIn("/full.zip.sha256", hits)
+
+    def test_07_patch_failures_fall_back_to_full_package(self) -> None:
+        corrupt_body = b"this is not a zip file"
+        cases: dict[str, dict] = {
+            "patch-404": {"patch_status": 404, "patch_body": b"not found"},
+            "corrupt-zip": {"patch_body": corrupt_body},
+            "bad-manifest": {"patch_body": self.bad_manifest_patch},
+            "checksum-mismatch": {
+                "patch_sha_body": ("0" * 64 + "  patch.zip\n").encode("ascii")
+            },
+        }
+        for label, fault in cases.items():
+            with self.subTest(label=label):
+                self._reset_handler()
+                self._set_release(self._release())
+                info = self._check(
+                    current=self.OLD, cache=self.tmp / f"fallback-{label}.json"
+                )
+                assert info is not None
+                self.assertEqual(info.patch_name, self.patch_name)
+                if "patch_status" in fault:
+                    _IncrementalHandler.patch_status = fault["patch_status"]
+                if fault.get("patch_body") is not None:
+                    _IncrementalHandler.patch_body = fault["patch_body"]
+                    info = replace(info, patch_size=len(fault["patch_body"]))
+                if fault.get("patch_sha_body") is not None:
+                    _IncrementalHandler.patch_sha_body = fault["patch_sha_body"]
+                _IncrementalHandler.hits = []
+                app_dir = self._make_app(f"fallback-{label}")
+                with self.assertLogs(update_module.logger, level="WARNING") as logs:
+                    result, calls = self._install(info, app_dir)
+                self.assertEqual(len(calls), 1, label)
+                call = calls[0]
+                self.assertEqual(result, call["batch"])
+                self.assertIsNone(call.get("delete_list"), "回退到完整包后不能再带补丁删除列表")
+                self.assertEqual(call["src"], call["temp_root"] / "extracted" / "SimulTranslate")
+                full_src = call["src"]
+                self.assertEqual(
+                    (full_src / "_internal/data.txt").read_bytes(),
+                    self.NEW_FILES["_internal/data.txt"],
+                    "回退后应解压完整包（含未变文件）",
+                )
+                self.assertEqual(
+                    (full_src / "_internal/new_module.txt").read_bytes(),
+                    self.NEW_FILES["_internal/new_module.txt"],
+                )
+                self.assertFalse((full_src.parent / "patch-manifest.json").exists())
+                self.assertFalse((call["temp_root"] / "patch").exists())
+                self.assertFalse((call["temp_root"] / "delete-list.txt").exists())
+                hits = set(_IncrementalHandler.hits)
+                self.assertIn("/full.zip", hits)
+                self.assertIn("/full.zip.sha256", hits)
+                self.assertIn("/patch.zip", hits)
+                self.assertTrue(
+                    any("增量更新失败" in line and "回退" in line for line in logs.output),
+                    logs.output,
+                )
+                # 源码含已删除旧文件的完整包中也不应包含补丁清单
+                self.assertFalse(any(p.name == "patch-manifest.json" for p in full_src.rglob("*")))
+
+    def test_08_no_patch_fields_keeps_existing_full_flow(self) -> None:
+        self._set_release(self._release(with_patch=False))
+        info = self._check(current=self.OLD)
+        assert info is not None
+        self.assertEqual(info.patch_name, "")
+        self.assertEqual(info.patch_url, "")
+        _IncrementalHandler.hits = []
+        app_dir = self._make_app("no-patch-full")
+        result, calls = self._install(info, app_dir)
+        self.assertEqual(len(calls), 1)
+        call = calls[0]
+        self.assertEqual(result, call["batch"])
+        self.assertIsNone(call.get("delete_list"))
+        self.assertEqual(
+            (call["src"] / "_internal/data.txt").read_bytes(),
+            self.NEW_FILES["_internal/data.txt"],
+        )
+        self.assertEqual(
+            (call["src"] / "SimulTranslate.exe").read_bytes(),
+            self.NEW_FILES["SimulTranslate.exe"],
+        )
+        self.assertFalse((call["temp_root"] / "delete-list.txt").exists())
+        hits = set(_IncrementalHandler.hits)
+        self.assertEqual(hits, {"/full.zip", "/full.zip.sha256"})
+        self.assertNotIn("/patch.zip", hits)
+        self.assertNotIn("/patch.zip.sha256", hits)
+
+    def test_09_cache_keeps_full_and_patch_files_separate_and_reuses_patch(self) -> None:
+        self._set_release(self._release())
+        info = self._check(current=self.OLD)
+        assert info is not None
+        self.assertNotEqual(info.patch_name, info.asset_name)
+        cache_dir = self.tmp / "download-cache-mixed"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        stale_patch = cache_dir / "SimulTranslate-v1.7.0-from-v1.6.0-patch.zip"
+        stale_patch.write_bytes(b"stale patch")
+        stale_full = cache_dir / "SimulTranslate-v1.2.0-win64.zip"
+        stale_full.write_bytes(b"stale full")
+        current_full = cache_dir / info.asset_name
+        current_full.write_bytes(b"existing full cache that patch flow must not delete")
+        current_patch = cache_dir / info.patch_name
+
+        _IncrementalHandler.hits = []
+        app1 = self._make_app("cache-patch-1")
+        result1, calls1 = self._install(info, app1, cache_dir=cache_dir)
+        self.assertEqual(len(calls1), 1)
+        self.assertEqual(result1, calls1[0]["batch"])
+        self.assertTrue(current_patch.is_file())
+        self.assertEqual(current_patch.read_bytes(), self.patch_bytes)
+        self.assertEqual(
+            current_full.read_bytes(),
+            b"existing full cache that patch flow must not delete",
+        )
+        self.assertFalse(stale_patch.exists(), "旧补丁缓存应清理")
+        self.assertTrue(stale_full.exists(), "补丁流程不应清理 / 删除完整包缓存")
+        self.assertEqual(
+            _IncrementalHandler.hits, ["/patch.zip", "/patch.zip.sha256"]
+        )
+
+        # 第二次安装：补丁已校验并在缓存中，只重新取 sidecar，不再下载补丁 zip
+        _IncrementalHandler.hits = []
+        app2 = self._make_app("cache-patch-2")
+        result2, calls2 = self._install(info, app2, cache_dir=cache_dir)
+        self.assertEqual(len(calls2), 1)
+        self.assertEqual(result2, calls2[0]["batch"])
+        self.assertEqual(_IncrementalHandler.hits, ["/patch.zip.sha256"])
+        self.assertEqual(current_patch.read_bytes(), self.patch_bytes)
+        self.assertEqual(
+            current_full.read_bytes(),
+            b"existing full cache that patch flow must not delete",
+        )
+        self.assertTrue(stale_full.exists())
+        for call in (calls1[0], calls2[0]):
+            self.assertEqual(call["src"], call["temp_root"] / "extracted" / "SimulTranslate")
+            self.assertFalse((call["src"] / "_internal/data.txt").exists())
+            self.assertTrue(call["delete_list"].is_file())
+
+    # ------------------------------------------------------------------ 替换脚本模板 / 实际删除
+    def test_10_batch_template_has_delete_list_and_stays_ascii(self) -> None:
+        batch = write_updater_batch()
+        self.addCleanup(lambda: batch.unlink(missing_ok=True))
+        text = batch.read_bytes().decode("ascii")
+        self.assertIn("SIMUL_UPD_DELETE", text)
+        self.assertIn('for /f "usebackq delims=" %%F in ("%SIMUL_UPD_DELETE%")', text)
+        self.assertIn('del /f /q "%SIMUL_UPD_DST%\\%%F"', text)
+        self.assertIn("if %RC% GEQ 8 goto keep", text)
+        self.assertIn("robocopy exit=", text)
+        self.assertIn("ping 127.0.0.1 -n 2", text)
+        self.assertLess(text.index("del /f /q"), text.index('start "" "%SIMUL_UPD_EXE%"'))
+        self.assertLess(text.index("if %RC% GEQ 8 goto keep"), text.index("del /f /q"))
+
+    def test_11_real_batch_overlays_then_deletes_removed_files(self) -> None:
+        app_dir = self._make_app("real patch batch 中文")
+        kept = app_dir / "_internal" / "用户保留.txt"
+        kept.write_bytes(b"not in delete list")
+        temp_root = self.tmp / "batch-work"
+        temp_root.mkdir(parents=True, exist_ok=True)
+        self.addCleanup(shutil.rmtree, temp_root, ignore_errors=True)
+        delete_list = update_patch.write_delete_list(
+            temp_root / "delete-list.txt", self.patch_manifest.deletions
+        )
+        batch = write_updater_batch()
+        self.addCleanup(lambda: batch.unlink(missing_ok=True))
+        # 用不存在的唯一 exe 名，避免等待本机正在运行的其它 SimulTranslate.exe
+        unique_exe = app_dir / f"SimulPatchBatchTest-{os.getpid()}.exe"
+        update_module._launch_batch(
+            batch,
+            src=self.new_root,
+            app_dir=app_dir,
+            exe=unique_exe,
+            relaunch=False,
+            temp_root=temp_root,
+            delete_list=delete_list,
+        )
+        deadline = time.time() + 12
+        while time.time() < deadline:
+            removed_ok = all(
+                not (app_dir / rel).exists() for rel in self.patch_manifest.deletions
+            )
+            overlay_ok = (app_dir / "_internal" / "new_module.txt").is_file()
+            if removed_ok and overlay_ok and not temp_root.exists():
+                break
+            time.sleep(0.1)
+        self.assertTrue(
+            (app_dir / "_internal" / "new_module.txt").is_file(), "替换脚本未覆盖新增文件"
+        )
+        self.assertEqual(
+            (app_dir / "_internal" / "app" / "update.py").read_bytes(),
+            self.NEW_FILES["_internal/app/update.py"],
+        )
+        self.assertEqual(
+            (app_dir / "SimulTranslate.exe").read_bytes(),
+            self.NEW_FILES["SimulTranslate.exe"],
+        )
+        for rel in self.patch_manifest.deletions:
+            self.assertFalse((app_dir / rel).exists(), f"删除列表中的旧文件仍存在：{rel}")
+        self.assertEqual(
+            (app_dir / "_internal" / "data.txt").read_bytes(),
+            self.OLD_FILES["_internal/data.txt"],
+            "未在补丁 / 删除列表中的旧文件应保持（覆盖式更新，不清空目录）",
+        )
+        self.assertEqual(kept.read_bytes(), b"not in delete list")
+        self.assertTrue(
+            (app_dir / "_internal" / "old dir").is_dir(),
+            "只删除文件，不要求删除已空目录",
+        )
+        self.assertFalse(temp_root.exists(), "成功替换后脚本应清理临时目录")
+        self.assertFalse(batch.exists(), "脚本结束时应删除自身")
 
 
 if __name__ == "__main__":

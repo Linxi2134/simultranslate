@@ -118,7 +118,7 @@ def sign_if_configured(path: Path) -> bool:
         return False
     if not Path(pfx).is_file():
         raise ReleaseError(f"代码签名证书不存在：{pfx}")
-    signtool = os.environ.get("SIMUL_SIGNTOOL", "").strip() or shutil.which("signtool.exe") or shutil.which("signtool")
+    signtool = os.environ.get("SIMUL_SIGNTOOL", "").strip() or _find_signtool()
     if not signtool:
         raise ReleaseError("已配置 SIMUL_SIGN_PFX，但找不到 signtool.exe（请安装 Windows SDK 或设置 SIMUL_SIGNTOOL）")
     if not path.is_file():
@@ -138,6 +138,32 @@ def sign_if_configured(path: Path) -> bool:
         raise ReleaseError(f"signtool 签名失败（退出码 {result.returncode}）：{path.name}")
     log(f"[sign] 已签名 {path.name}")
     return True
+
+
+def _find_signtool() -> str:
+    """找 signtool.exe：PATH → Windows Kits（10/11 的 x64 目录，取最新版本）。"""
+    found = shutil.which("signtool.exe") or shutil.which("signtool")
+    if found:
+        return found
+    roots: list[Path] = []
+    for env_name in ("ProgramFiles(x86)", "ProgramFiles"):
+        base = os.environ.get(env_name, "")
+        if base:
+            roots.append(Path(base) / "Windows Kits" / "10" / "bin")
+            roots.append(Path(base) / "Windows Kits" / "11" / "bin")
+    for root in roots:
+        try:
+            if not root.is_dir():
+                continue
+            # 版本目录名称可排序（10.0.26100.0）；取字典序最大的几个
+            for ver_dir in sorted(root.iterdir(), reverse=True):
+                for arch in ("x64", "x86"):
+                    cand = ver_dir / arch / "signtool.exe"
+                    if cand.is_file():
+                        return str(cand)
+        except OSError:
+            continue
+    return ""
 
 
 def pyinstaller_command() -> list[str]:
