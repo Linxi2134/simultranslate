@@ -3,15 +3,19 @@
 与 ScreenPanel 的“覆盖模式”不同：面板覆盖整个选区；本覆盖层按 OCR 段落逐块绘制，
 只遮住文字块，页面图片、留白、其它控件仍可见。
 
+**纯渲染层**：窗口使用 ``WindowTransparentForInput`` + ``WindowDoesNotAcceptFocus``
+（Windows 上对应 ``WS_EX_TRANSPARENT | WS_EX_NOACTIVATE``），不接收鼠标/键盘、不抢焦点，
+点击/滚轮/拖动都会落到原窗口。隐藏/刷新改由主窗口的「隐藏覆盖层」/「覆盖原文」按钮完成。
+
 坐标：``TranslatedLine.box`` 是选区内的物理像素；窗口放在选区逻辑坐标处，绘制时按
 ``dpr`` 换算到窗口局部坐标。背景色从截图对应区域采样，深浅文字自动取反色。
 """
 from __future__ import annotations
 
 import numpy as np
-from PySide6.QtCore import QRect, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen, QRegion
-from PySide6.QtWidgets import QMenu, QWidget
+from PySide6.QtCore import QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
+from PySide6.QtWidgets import QWidget
 
 from app.models import ScreenRegion, TranslatedLine
 from app.ui import theme
@@ -25,25 +29,30 @@ def _is_heading(text: str) -> bool:
 
 
 class OverlayWindow(QWidget):
-    """无边框、置顶、透明的段落覆盖层。右键刷新/关闭，Esc 关闭。"""
+    """无边框、置顶、透明、**鼠标穿透**的段落覆盖层（只渲染，不接收输入）。"""
 
     refreshRequested = Signal()
     closed = Signal()
+    visibilityChanged = Signal(bool)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._capture_excluded = False
-        self._click_through = False
+        #: 始终为 True：覆盖层只渲染，鼠标/键盘事件交给下层原窗口
+        self._click_through = True
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.Tool
             | Qt.WindowType.NoDropShadowWindowHint
+            | Qt.WindowType.WindowTransparentForInput
+            | Qt.WindowType.WindowDoesNotAcceptFocus
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
-        self.setCursor(Qt.CursorShape.ArrowCursor)
-        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._region: ScreenRegion | None = None
         self._lines: list[TranslatedLine] = []
         self._image = None
@@ -61,13 +70,11 @@ class OverlayWindow(QWidget):
         self._image = image
         lx, ly, lw, lh = region.logical_rect()
         self.setGeometry(int(lx), int(ly), max(40, int(lw)), max(40, int(lh)))
-        self._update_mask()
+        self.clearMask()  # 不再按文字块设 mask：整窗都是鼠标穿透的纯渲染层
         was_visible = self.isVisible()
         self.show()
         if not was_visible:
             self.raise_()
-            self.activateWindow()
-            self.setFocus(Qt.FocusReason.OtherFocusReason)
         self._apply_capture_exclusion()
         self.update()
 
@@ -91,32 +98,18 @@ class OverlayWindow(QWidget):
         return self._capture_excluded
 
     def set_click_through(self, on: bool) -> None:
-        """持续覆盖模式：整层鼠标穿透，页面可正常滚动/点击。"""
-        self._click_through = bool(on)
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, bool(on))
-        self.setFocusPolicy(
-            Qt.FocusPolicy.NoFocus if on else Qt.FocusPolicy.StrongFocus
-        )
+        """兼容旧调用；覆盖层永远是纯渲染/鼠标穿透（传入 False 也不会关闭穿透）。
+
+        旧版一次性覆盖层会按文字块设 mask 并接受右键/Esc，用户点击译文时点到的是覆盖层；
+        从 v1.11.0 起覆盖层始终使用 ``WindowTransparentForInput``，只负责画，不接收输入。
+        """
+        self._click_through = True
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
 
     def _update_mask(self) -> None:
-        """只让文字块接收鼠标，页面其它区域可正常点击/滚动。"""
-        region = self._region
-        if region is None:
-            self.clearMask()
-            return
-        dpr = region.dpr or 1.0
-        mask = QRegion()
-        for line in self._lines:
-            x1, y1, x2, y2 = line.box
-            rect = QRect(
-                int(x1 / dpr) - 4,
-                int(y1 / dpr) - 4,
-                max(8, int((x2 - x1) / dpr) + 8),
-                max(8, int((y2 - y1) / dpr) + 8),
-            )
-            mask = mask.united(QRegion(rect))
-        if not mask.isEmpty():
-            self.setMask(mask)
+        """兼容旧调用：不再按文字块设 mask（整窗鼠标穿透，见模块说明）。"""
+        self.clearMask()
 
     def clear(self) -> None:
         self._lines = []
@@ -206,27 +199,14 @@ class OverlayWindow(QWidget):
         f.setBold(heading)
         return f
 
-    # ------------------------------------------------------------------ 交互
-    def mousePressEvent(self, event) -> None:  # noqa: N802
-        if event.button() == Qt.MouseButton.RightButton:
-            menu = QMenu(self)
-            act_refresh = menu.addAction("重新识别并覆盖")
-            act_hide = menu.addAction("隐藏覆盖层")
-            act = menu.exec(event.globalPosition().toPoint())
-            if act is act_refresh:
-                self.refreshRequested.emit()
-            elif act is act_hide:
-                self.hide()
-            event.accept()
-            return
-        super().mousePressEvent(event)
+    # ------------------------------------------------------------------ 生命周期
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self.visibilityChanged.emit(True)
 
-    def keyPressEvent(self, event) -> None:  # noqa: N802
-        if event.key() == Qt.Key.Key_Escape:
-            self.hide()
-            event.accept()
-            return
-        super().keyPressEvent(event)
+    def hideEvent(self, event) -> None:  # noqa: N802
+        super().hideEvent(event)
+        self.visibilityChanged.emit(False)
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self.closed.emit()

@@ -214,8 +214,10 @@ EN_MESSAGES: dict[str, str] = {
         "(does not use the floating panel)"
     ),
     "覆盖原文（沉浸式）": "Cover Original (Immersive)",
-    "把译文直接画在每个原文段落上，只遮住文字块": (
-        "Draw the translation directly over each source paragraph, covering only the text blocks"
+    "把译文直接画在每个原文段落上，只遮住文字块；覆盖层是纯渲染层，鼠标穿透，点击/滚动仍作用于原窗口。再点一次可重新识别并覆盖。": (
+        "Draw the translation directly over each source paragraph, covering only the text blocks. The overlay is "
+        "render-only and click-through: clicks and scrolling go to the original window. Click again to re-recognize "
+        "and cover."
     ),
     "高质量：NLLB-600M（本地推荐）": "High quality: NLLB-600M (local, recommended)",
     "在线·快：B站 Index-Translate-2B": "Online · Fast: Bilibili Index-Translate-2B",
@@ -237,12 +239,23 @@ EN_MESSAGES: dict[str, str] = {
     "显示悬浮面板": "Show Floating Panel",
     "隐藏悬浮面板": "Hide Floating Panel",
     "显示 / 隐藏屏幕翻译的悬浮结果面板": "Show or hide the floating screen translation panel",
+    "隐藏覆盖层": "Hide Overlay",
+    "隐藏纯渲染覆盖层（覆盖层鼠标穿透，不能用右键/Esc 关闭）；隐藏后可再点「覆盖原文（沉浸式）」重新生成": (
+        "Hide the render-only overlay (it is click-through, so right-click/Esc cannot close it); after hiding, "
+        "click Cover Original (Immersive) again to regenerate"
+    ),
+    "覆盖层已隐藏": "Overlay hidden",
     "面板覆盖原文（整块不透明）": "Panel covers original text (opaque)",
+    "面板覆盖整个选区显示译文；覆盖时为纯渲染层（鼠标穿透，点击/滚动仍作用于原窗口）。用主窗口「隐藏悬浮面板」或取消勾选退出覆盖": (
+        "The panel covers the whole selected region with the translation; in cover mode it is a render-only, "
+        "click-through layer (clicks and scrolling go to the original window). Use Hide Floating Panel in the "
+        "main window or uncheck this option to leave cover mode"
+    ),
     "面板显示识别原文": "Panel shows recognized source text",
     "持续覆盖（随屏幕刷新）": "Continuous Overlay (refreshes with the screen)",
-    "用覆盖层代替悬浮面板，按刷新间隔自动更新；覆盖层鼠标穿透，页面可正常滚动": (
+    "用覆盖层代替悬浮面板，按刷新间隔自动更新；覆盖层纯显示、鼠标穿透（点击/滚动仍作用于原窗口）": (
         "Use an overlay instead of the floating panel, updated automatically at the refresh interval; the overlay "
-        "is click-through so the page scrolls normally"
+        "is render-only and click-through (clicks and scrolling go to the original window)"
     ),
     "开始": "Start",
     "最近 OCR 结果": "Recent OCR Results",

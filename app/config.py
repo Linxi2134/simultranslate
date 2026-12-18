@@ -13,7 +13,7 @@ from pathlib import Path
 
 APP_NAME = "SimulTranslate"
 APP_NAME_CN = "同传小译"
-VERSION = "1.10.0"
+VERSION = "1.11.0"
 
 #: 允许的界面主题 id（真正调色板在 app.ui.theme；这里只做配置校验，避免导入 Qt）
 ALLOWED_THEMES = frozenset({

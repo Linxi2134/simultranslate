@@ -120,6 +120,7 @@ class ScreenPanel(QWidget):
         self._lines: list[TranslatedLine] = []
         self._rows: list[_LineRow] = []
         self._cover = False
+        self._render_only = False
         self._stay_on_top = True
         self._style_font = 20
         self._style_opacity = 0.92
@@ -336,6 +337,9 @@ class ScreenPanel(QWidget):
 
     def set_cover(self, cover: bool) -> None:
         self._cover = bool(cover)
+        # 「面板覆盖原文」是纯渲染层：整窗鼠标穿透，点击/滚轮落到原窗口。
+        # 隐藏/取消覆盖仍可在主窗口「隐藏悬浮面板」或取消勾选完成。
+        self.set_render_only(self._cover)
         self._btn_original.setEnabled(not self._cover)
         if self._cover:
             self._btn_original.setChecked(False)
@@ -349,6 +353,24 @@ class ScreenPanel(QWidget):
     @property
     def cover(self) -> bool:
         return self._cover
+
+    def set_render_only(self, on: bool = True) -> None:
+        """覆盖模式下让面板只渲染不接收输入（Windows 上为 WS_EX_TRANSPARENT）。"""
+        on = bool(on)
+        if on == self._render_only:
+            return
+        self._render_only = on
+        was_visible = self.isVisible()
+        self.setWindowFlag(Qt.WindowType.WindowTransparentForInput, on)
+        self.setWindowFlag(Qt.WindowType.WindowDoesNotAcceptFocus, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        if was_visible:
+            self.show()  # 修改窗口 flag 后需要重新 show
+            self.raise_()
+
+    @property
+    def render_only(self) -> bool:
+        return self._render_only
 
     def set_style(self, font_size: int | None = None, opacity: float | None = None,
                   show_original: bool | None = None) -> None:
@@ -504,12 +526,14 @@ class ScreenPanel(QWidget):
             self.move(x, y)
             self._title.setVisible(False)
             self._btn_original.setVisible(False)
+            self._btn_close.setVisible(False)  # 纯渲染层不接收鼠标，关闭用主窗口按钮
             self._header_line.setVisible(False)
             self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
             return
 
         self._title.setVisible(True)
         self._btn_original.setVisible(True)
+        self._btn_close.setVisible(True)
         self._header_line.setVisible(True)
         self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
 

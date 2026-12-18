@@ -91,10 +91,10 @@ jobs:
         run: |
           python tests/smoke_ui.py --no-hotkeys --offscreen --shots "${{ runner.temp }}/shots"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Run Qt-only unit tests (first-run wizard / splash / i18n)
+      - name: Run Qt-only unit tests (first-run wizard / splash / i18n / click-through)
         shell: pwsh
         run: |
-          python -m unittest tests.test_first_run tests.test_splash tests.test_i18n
+          python -m unittest tests.test_first_run tests.test_splash tests.test_i18n tests.test_click_through
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Run first-run wizard tests (Qt only)
         shell: pwsh

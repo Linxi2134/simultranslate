@@ -819,6 +819,7 @@ class MainWindow(QMainWindow):
         self.reader.overlayRequested.connect(self._on_reader_overlay)
         self.overlay = OverlayWindow()
         self.overlay.refreshRequested.connect(self._on_overlay_translate)
+        self.overlay.visibilityChanged.connect(self._on_overlay_visibility_changed)
         self._reader_pending = False
         self._overlay_pending = False
         self._continuous_overlay = False
@@ -1669,7 +1670,10 @@ class MainWindow(QMainWindow):
         self.btn_overlay = QPushButton("覆盖原文（沉浸式）", region_card)
         self.btn_overlay.setObjectName("GhostBtn")
         self.btn_overlay.setMinimumHeight(BTN_H)
-        self.btn_overlay.setToolTip("把译文直接画在每个原文段落上，只遮住文字块")
+        self.btn_overlay.setToolTip(
+            "把译文直接画在每个原文段落上，只遮住文字块；覆盖层是纯渲染层，鼠标穿透，"
+            "点击/滚动仍作用于原窗口。再点一次可重新识别并覆盖。"
+        )
         self.btn_overlay.clicked.connect(self._on_overlay_translate)
 
         reader_row = QHBoxLayout()
@@ -1728,15 +1732,31 @@ class MainWindow(QMainWindow):
         # 面板开关放在状态行右侧：单独占一行时下面会空出一大块
         status_row.addStretch(1)
         status_row.addWidget(self.btn_panel, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.btn_overlay_hide = QPushButton("隐藏覆盖层", param_card)
+        self.btn_overlay_hide.setObjectName("GhostBtn")
+        self.btn_overlay_hide.setMinimumHeight(26)
+        self.btn_overlay_hide.setToolTip(
+            "隐藏纯渲染覆盖层（覆盖层鼠标穿透，不能用右键/Esc 关闭）；"
+            "隐藏后可再点「覆盖原文（沉浸式）」重新生成"
+        )
+        # 只在覆盖层可见时出现/可用：没有覆盖层时不占位，也不显示一个看起来能点的禁用按钮
+        self.btn_overlay_hide.setEnabled(False)
+        self.btn_overlay_hide.setVisible(False)
+        self.btn_overlay_hide.clicked.connect(self.hide_overlay)
+        status_row.addWidget(self.btn_overlay_hide, 0, Qt.AlignmentFlag.AlignVCenter)
         param_lay.addLayout(status_row)
 
         self.cb_screen_cover = QCheckBox("面板覆盖原文（整块不透明）", param_card)
+        self.cb_screen_cover.setToolTip(
+            "面板覆盖整个选区显示译文；覆盖时为纯渲染层（鼠标穿透，点击/滚动仍作用于原窗口）。"
+            "用主窗口「隐藏悬浮面板」或取消勾选退出覆盖"
+        )
         param_lay.addWidget(self.cb_screen_cover)
         self.cb_screen_orig = QCheckBox("面板显示识别原文", param_card)
         param_lay.addWidget(self.cb_screen_orig)
         self.cb_continuous = QCheckBox("持续覆盖（随屏幕刷新）", param_card)
         self.cb_continuous.setToolTip(
-            "用覆盖层代替悬浮面板，按刷新间隔自动更新；覆盖层鼠标穿透，页面可正常滚动"
+            "用覆盖层代替悬浮面板，按刷新间隔自动更新；覆盖层纯显示、鼠标穿透（点击/滚动仍作用于原窗口）"
         )
         param_lay.addWidget(self.cb_continuous)
         self.cb_screen_cover.toggled.connect(self._on_cover_toggled)
@@ -4018,6 +4038,27 @@ class MainWindow(QMainWindow):
         if image is None and self.screen is not None:
             image = getattr(self.screen, "last_image", None)
         self.overlay.set_content(self._region, list(self.reader._lines), image)
+
+    def _on_overlay_visibility_changed(self, visible: bool) -> None:
+        """覆盖层纯渲染、不接收输入；用主窗口按钮给它一个隐藏出口。"""
+        btn = getattr(self, "btn_overlay_hide", None)
+        if btn is not None:
+            btn.setEnabled(bool(visible))
+            btn.setVisible(bool(visible))
+
+    def hide_overlay(self) -> None:
+        """隐藏覆盖层（持续覆盖模式下同时停止屏幕翻译）。"""
+        try:
+            if self._continuous_overlay:
+                self._direct_stop_screen()
+                self.log("已隐藏覆盖层（持续覆盖已停止）")
+                return
+            self._overlay_pending = False
+            self.overlay.clear()
+            self.screen_status.setText(self._tr_dynamic("覆盖层已隐藏"))
+            self.log("已隐藏覆盖层")
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"隐藏覆盖层失败：{exc}")
 
     def _on_overlay_translate(self) -> None:
         """沉浸式覆盖：抓取一次，把译文画到原文段落位置。"""

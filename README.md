@@ -39,11 +39,11 @@ GitHub: <https://github.com/Linxi2134/simultranslate>
 - **区域预设**：把当前选区保存为命名预设，随时一键切换；重新框选或应用预设会自动退出窗口捕捉模式
 - 默认使用 NLLB 高质量引擎，译文更准确；也可切到快速引擎降低 CPU 占用
 - **整页阅读模式**：框选文章后一键抓取，按段落翻译成可滚动文章（仅译文/双语、调字号、复制、置顶、重新识别），比悬浮面板更适合长文
-- **沉浸式覆盖层**：译文按 OCR 段落直接画在原文位置，只遮住文字块，页面图片/留白/其它控件仍可见；右键刷新/隐藏，Esc 关闭
-- **持续覆盖**：勾选后按刷新间隔自动 OCR + 翻译 + 更新覆盖层；覆盖层鼠标穿透，页面可正常滚动
-- **面板覆盖模式**：整个选区一块不透明面板只显示译文，适合视频字幕
+- **沉浸式覆盖层**：译文按 OCR 段落直接画在原文位置，只遮住文字块，页面图片/留白/其它控件仍可见；**纯渲染、鼠标穿透**（点击/滚动仍作用于原窗口）；隐藏/刷新用主窗口「隐藏覆盖层」/ 再点一次「覆盖原文」
+- **持续覆盖**：勾选后按刷新间隔自动 OCR + 翻译 + 更新覆盖层；覆盖层纯显示、鼠标穿透（点击/滚动仍作用于原窗口）
+- **面板覆盖模式**：整个选区一块不透明面板只显示译文，适合视频字幕；覆盖时同样是纯渲染层（鼠标穿透），用主窗口「隐藏悬浮面板」或取消勾选退出
 - 原文/译文对照、字号/透明度可调、区域记忆
-- **面板可拖动**（按住拖动、双击复位、右键菜单），位置自动记住
+- **面板可拖动**（普通模式按住拖动、双击复位、右键菜单），位置自动记住；覆盖模式为纯渲染不拖动
 - 面板/字幕压到选区上时会自动避让，不会把译文再翻译一遍
 
 ![屏幕翻译](docs/img/screen_translate.png)
@@ -62,7 +62,7 @@ GitHub: <https://github.com/Linxi2134/simultranslate>
 - **更新后显示更新日志**：更新并重启后首次启动弹出「更新内容 · vX」对话框（Markdown 排版）；同一版本只显示一次；设置页「查看更新日志」随时可看；全新安装首轮不弹
 - **更新通道**：设置页可选「稳定版（推荐）/ 测试版（含预发布）」；stable 只提示正式版，beta 也接受预发布版（语义版本排序）
 - **启动加载动画**：启动时先显示主题色 Splash（图标、版本、呼吸声波、不定进度条与状态行），主窗口就绪后淡出；`--offscreen` 不显示
-- **英文界面（实验性）**：设置页「界面语言」默认 **跟随系统**（Windows 界面语言为英文 → English，其余 → 中文），也可手动选 中文 / English（重启生效）；451→488 条静态文案 + 42 条动态模板，运行时状态、按钮、模型 chip、更新/热键/延迟等也会随语言切换；日志、识别文本/设备名与少量弹窗仍为中文
+- **英文界面（实验性）**：设置页「界面语言」默认 **跟随系统**（Windows 界面语言为英文 → English，其余 → 中文），也可手动选 中文 / English（重启生效）；451→492 条静态文案 + 42 条动态模板，运行时状态、按钮、模型 chip、更新/热键/延迟等也会随语言切换；日志、识别文本/设备名与少量弹窗仍为中文
 - **安装程序**：Release 提供 `SimulTranslate-vX.Y.Z-setup.exe`（Inno Setup，每用户安装、可选桌面快捷方式、带卸载项，不含模型）；也可继续用绿色 zip
 - 主窗口：模型准备状态、运行时长、已翻译句数、平均延迟、RTF、字幕表、日志、GPU 状态
 - **界面**：Windows 11 Fluent 风格，Segoe UI Variable 字体、4px 栅格、浅色/深色/跟随系统三档；标题栏、导航、卡片、表格、复选框全部重做，主窗口、字幕窗、屏幕面板、阅读窗、覆盖层、框选遮罩共用一套设计语言
@@ -210,7 +210,7 @@ python -m venv .venv
 
 ### 直接运行 EXE（不需要 Python）
 
-1. 从 [Releases](https://github.com/Linxi2134/simultranslate/releases) 下载 `SimulTranslate-v1.10.0-win64.zip`（发布页附同名 `.sha256`，可自行校验），或下载 `SimulTranslate-v1.10.0-setup.exe` 安装程序
+1. 从 [Releases](https://github.com/Linxi2134/simultranslate/releases) 下载 `SimulTranslate-v1.11.0-win64.zip`（发布页附同名 `.sha256`，可自行校验），或下载 `SimulTranslate-v1.11.0-setup.exe` 安装程序
 2. 绿色包解压到任意目录，双击 `SimulTranslate.exe`；安装程序则按向导完成（默认装到 `%LOCALAPPDATA%\Programs\SimulTranslate`，可创建桌面快捷方式），开始菜单/桌面图标使用新图标
 3. 首次运行若没有模型，会自动提示；打开侧栏「模型」页点「下载全部缺失」即可（也可先运行 `下载模型.bat`，或执行 `tools\fetch_models.py --all`）
 
@@ -302,7 +302,7 @@ EXE 只打包程序与 OCR 模型，不包含 1.1GB 翻译/识别模型（模型
 
 ### 屏幕翻译
 1. 按 `Ctrl+Alt+S` 或点「框选区域」，拖住字幕/文档区域松开，自动开始翻译
-2. 译文悬浮在选区旁边；**按住面板可拖动位置**（普通/覆盖模式都可拖，双击恢复贴边或对齐选区，右键菜单可跟随选区/关闭）；**Ctrl+滚轮缩放字号**；拖右下角调整面板大小；位置和尺寸会记住
+2. 译文悬浮在选区旁边；**按住面板可拖动位置**（普通模式可拖，双击恢复贴边或对齐选区，右键菜单可跟随选区/关闭；覆盖模式为纯渲染不可拖）；**Ctrl+滚轮缩放字号**；拖右下角调整面板大小；位置和尺寸会记住
 3. 可开启「覆盖原文」、调刷新间隔（默认 1.0s）与字号；翻译引擎默认 NLLB，可改 Opus-MT 降低 CPU 占用
 4. `Ctrl+Alt+T` 立即翻译一次；`Ctrl+Alt+P` 显示/隐藏面板
 
@@ -344,10 +344,12 @@ EXE 只打包程序与 OCR 模型，不包含 1.1GB 翻译/识别模型（模型
 2. 从原截图边缘采样背景色，用同色块盖住原文
 3. 把译文按字号自适应画进对应段落框，标题自动加粗
 
-交互：
-- **右键**：重新识别并覆盖 / 隐藏覆盖层
-- **Esc**：关闭
-- 覆盖层固定在选区位置，不随网页滚动；页面滚动后按右键刷新，或关闭后重新点按钮
+交互（**纯渲染，不接收鼠标/键盘、不抢焦点**）：
+- 覆盖层只负责显示：鼠标点击、拖动、滚轮都落到下面的原窗口，可以照常操作网页/文档
+- **隐藏**：覆盖层显示后，屏幕翻译页「显示与控制」状态行会出现「隐藏覆盖层」按钮（持续覆盖时点它会停止屏幕翻译；没显示覆盖层时按钮隐藏）
+- **重新识别并覆盖**：再点一次「覆盖原文（沉浸式）」；阅读窗口里的「覆盖原文」也是纯渲染
+- 覆盖层固定在选区位置，不随网页滚动；页面滚动后点「覆盖原文（沉浸式）」刷新，或先「隐藏覆盖层」再重开
+- Windows 上覆盖层/覆盖面板使用 `WindowTransparentForInput`（`WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_LAYERED`），不会激活窗口或抢走输入焦点
 
 ![覆盖层](docs/img/overlay.png)
 
@@ -358,7 +360,7 @@ EXE 只打包程序与 OCR 模型，不包含 1.1GB 翻译/识别模型（模型
 1. 框选区域
 2. 勾选「持续覆盖（随屏幕刷新）」→ 点「开始」
 3. 每隔「刷新间隔」重新截图/OCR/翻译，覆盖层自动更新；页面滚动后译文会跟着新内容刷新
-4. 覆盖层鼠标穿透，可以正常滚动/点击原页面；停止时取消勾选或点「停止」
+4. 覆盖层纯显示、鼠标穿透，可以正常滚动/点击原页面；停止时取消勾选、点「停止」，或点覆盖层显示后出现的「隐藏覆盖层」
 
 实现上会用 Windows `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` 把覆盖层从自己的截图中排除，因此不会把译文再 OCR/翻译一遍；不支持该 API 的系统会退化为抓图时短暂隐藏覆盖层。
 
@@ -418,7 +420,7 @@ app/
   single_instance.py      单实例（QSharedMemory + QLocalServer）
   diagnostics.py          诊断信息收集与 zip 导出（路径脱敏）
   whats_new.py            「更新后显示更新日志」状态与 CHANGELOG 提取
-  i18n.py                 界面英文翻译（488 条 + 42 动态模板）、控件 walker、系统语言探测
+  i18n.py                 界面英文翻译（492 条 + 42 动态模板）、控件 walker、系统语言探测
   update.py               检查更新 / 下载校验 / 完整包与增量补丁安装
   update_patch.py         增量补丁清单解析校验、解压树校验、删除列表
   engine/
@@ -508,6 +510,7 @@ pyproject.toml            ruff 静态检查配置
 .venv\Scripts\python.exe -X utf8 -m unittest tests.test_ocr_lang tests.test_first_run
 .venv\Scripts\python.exe -X utf8 -m unittest tests.test_window_audio tests.test_theme_palettes tests.test_i18n
 .venv\Scripts\python.exe -X utf8 -m unittest tests.test_splash tests.test_update   :: 启动画面 / 更新通道 / 更新日志
+.venv\Scripts\python.exe -X utf8 -m unittest tests.test_click_through            :: 覆盖原文纯渲染 / 鼠标穿透（本机 Windows 含真实点击）
 .venv\Scripts\ruff.exe check app tools tests                    :: 静态检查（ruff）
 .venv\Scripts\python.exe -X utf8 tools\release.py --help        :: 发布脚本
 .venv\Scripts\python.exe -X utf8 tools\build_installer.py        :: Inno Setup 安装包（先有 dist\SimulTranslate）

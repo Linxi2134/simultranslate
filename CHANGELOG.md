@@ -4,6 +4,19 @@
 每次推送递增版本号（修复 → 修订号，新功能 → 次版本号，不兼容变更 → 主版本号）；
 版本号以 `app/config.py` 中的 `VERSION` 为准，发布时与 Git 标签 `vX.Y.Z` 保持一致。
 
+## [1.11.0] - 2026-12-18
+
+### 覆盖原文的屏幕翻译：只渲染，鼠标仍点原窗口
+
+按用户要求，把「覆盖原文」的屏幕翻译改成**纯显示层**：译文照常画在原文上，但鼠标点击、拖动、滚轮都落到下面的原窗口，覆盖层不抢焦点。
+
+- **沉浸式覆盖层（OverlayWindow）**：始终使用 `Qt.WindowTransparentForInput | WindowDoesNotAcceptFocus`（Windows 上为 `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_LAYERED`）+ `WA_ShowWithoutActivating` / `WA_TransparentForMouseEvents`；不再按文字块设 mask、不再 `activateWindow()/setFocus()`，右键菜单与 Esc 处理移除。**一次性覆盖与持续覆盖现在都是真·鼠标穿透**——此前「持续覆盖」只设了 Qt 属性，在 Windows 顶层窗口上没有 `WS_EX_TRANSPARENT`，实际并不能穿透；一次性覆盖更是会接住点击/焦点。
+- **面板覆盖原文（整块不透明）**：`ScreenPanel.set_render_only(True)` 在 cover 模式切到同样的透明输入样式（退出覆盖时恢复交互并清除 `WS_EX_TRANSPARENT`）；覆盖时隐藏标题/「原文」/关闭按钮，不再是可点击的交互层。
+- **新的隐藏/刷新出口**：屏幕翻译页「显示与控制」新增 **「隐藏覆盖层」** 按钮（覆盖层可见时才出现/可用，平时隐藏；持续覆盖时点它会停止屏幕翻译）。覆盖层不再响应右键/Esc；再点一次「覆盖原文（沉浸式）」可重新识别并覆盖。面板覆盖用主窗口「隐藏悬浮面板」或取消勾选退出。
+- 新增 `OverlayWindow.visibilityChanged(bool)`，主窗口借此联动按钮；`set_click_through()` 保留为兼容旧调用（始终为穿透）；`_update_mask()` 现在只清 mask。
+- **真实输入验证**：新增 `tests/test_click_through.py`（10 项）——Windows 交互式桌面下用 `SetCursorPos` + 真实 `mouse_event` 先点压在目标窗口上方的覆盖层/覆盖面板，断言下层窗口收到点击且成为前台、`WindowFromPoint` 命中下层窗口、显示覆盖层前后原窗口焦点不变、exstyle 带 `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`、退出覆盖后 transparent 位清除；offscreen/CI 下真实输入与 exstyle 用例自动 skip（其余 flags/主窗口联动仍跑）。`tests.test_click_through` 已加入 CI `ui-smoke` job。
+- 文档：README 覆盖原文交互说明由「右键刷新 / Esc 关闭」改为纯渲染 + 主窗口控制；ARCH/README/CONTRIBUTING 更新；i18n 488 → 492 条（新增「隐藏覆盖层」「覆盖层已隐藏」及新 tooltip）。
+
 ## [1.10.0] - 2026-12-18
 
 补齐上一版标注为「未做 / 实验性 / 部分」的项目：演示 GIF 换新、界面语言默认跟随系统、英文动态文案、文件级增量更新、自签名代码签名。
