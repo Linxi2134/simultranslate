@@ -300,22 +300,26 @@ def publish(version: str, notes: str, *, dry_run: bool = False) -> str:
     """
     tag = f"v{version}"
     zip_path, sha_path = asset_paths(version)
+    # 注意：_gh() 会自动在参数前加 "gh"，这里不要再带 "gh"
     create_cmd = [
-        "gh", "release", "create", tag, str(zip_path), str(sha_path),
+        "release", "create", tag, str(zip_path), str(sha_path),
         "--repo", GITHUB_REPO, "--title", tag, "--notes-file", "<说明文件>", "--verify-tag",
     ]
     upload_cmd = [
-        "gh", "release", "upload", tag, str(zip_path), str(sha_path),
+        "release", "upload", tag, str(zip_path), str(sha_path),
         "--repo", GITHUB_REPO, "--clobber",
     ]
     edit_cmd = [
-        "gh", "release", "edit", tag, "--repo", GITHUB_REPO, "--title", tag, "--notes-file", "<说明文件>",
+        "release", "edit", tag, "--repo", GITHUB_REPO, "--title", tag, "--notes-file", "<说明文件>",
     ]
     if dry_run:
         log("[dry-run] 将检查 gh CLI 与登录状态：gh auth status")
         log(f"[dry-run] 将确认标签 {tag} 已存在且已推送到 origin（git ls-remote --tags origin）")
-        log("[dry-run] Release 不存在时将执行：" + " ".join(create_cmd))
-        log("[dry-run] Release 已存在时将执行：" + " ".join(edit_cmd) + " 然后 " + " ".join(upload_cmd))
+        log("[dry-run] Release 不存在时将执行：gh " + " ".join(create_cmd))
+        log(
+            "[dry-run] Release 已存在时将执行：gh " + " ".join(edit_cmd)
+            + " 然后 gh " + " ".join(upload_cmd)
+        )
         log(f"[dry-run] 预计 Release 地址：https://github.com/{GITHUB_REPO}/releases/tag/{tag}")
         return f"https://github.com/{GITHUB_REPO}/releases/tag/{tag}"
 
